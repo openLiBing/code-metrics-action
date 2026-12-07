@@ -52,7 +52,7 @@ inputs:
       validation:
         required_message: ""
   repository:
-    description: "扫描目标仓标识（与 checkout 参数同名，两种形态）：完整 .git URL（如 https://gitcode.com/owner/repo.git，GitCode 形态）或 owner/name 短写（GitHub checkout 同口径）。非空时作为上报 gitUrl：完整 URL 剥内嵌凭证与尾部斜杠；短写按扫描根 git remote 的 host 拼完整 URL（推断不出按平台上下文兜底）。缺省时从扫描根 git remote 推断（单仓既有行为）"
+    description: "扫描目标仓标识（与 checkout 参数同名，两种形态）：完整 .git URL（如 https://gitcode.com/owner/repo.git，GitCode 形态）或 owner/name 短写（GitHub checkout 同口径）。非空时作为上报 gitUrl：完整 URL 剥内嵌凭证与尾部斜杠；短写按扫描根 git remote 的 host 拼完整 URL（推断不出按平台上下文兜底）。非上述两种形态即报错。缺省时从扫描根 git remote 推断（单仓既有行为）"
     required: false
     default: ""
     layout:
@@ -64,7 +64,7 @@ inputs:
       validation:
         required_message: ""
   ref:
-    description: "扫描目标仓引用（与 checkout 参数同名，支持分支 / tag / commitId 三形态）。非空时上报 branchName 使用该值，优先级最高（优先于 git 推断链与平台分支兜底）。缺省推断链：分支名 → detached 精确匹配 tag 名 → 短 sha（commitId 形态）→ 平台分支兜底（单仓既有链路）"
+    description: "扫描目标仓引用（与 checkout 参数同名，支持分支 / tag / commitId 三形态）。非空时上报 branchName 使用该值，优先级最高（并短路 git 推断）。缺省推断链：分支名 → detached 精确匹配 tag 名 → 短 sha（commitId 形态）→ 平台分支兜底；其中 tag / 短 sha 归因仅在多仓显式模式（repository 或 path 提供）启用，单仓模式 detached HEAD 保持平台目标分支兜底（v1.0.6 行为）"
     required: false
     default: ""
     layout:
@@ -76,7 +76,7 @@ inputs:
       validation:
         required_message: ""
   path:
-    description: "源码扫描根目录，相对 workspace 的路径（与 checkout 参数同名）。缺省 './'（与 checkout path 缺省落工作区根对齐；'./' 与 '.' 视同未提供，GitCode 注入 default 不影响缺省即推断语义）。目录不存在即报错，不静默扫描错误目录；显式传入仅用于非约定布局（如 monorepo 子路径）"
+    description: "源码扫描根目录，相对 workspace 的路径（与 checkout 参数同名）。缺省 './'（与 checkout path 缺省落工作区根对齐；'./' 与 '.' 视同未提供，GitCode 注入 default 不影响缺省即推断语义）。目录不存在或解析到工作区外即报错，不静默扫描错误目录；显式传入仅用于非约定布局（如 monorepo 子路径）"
     required: false
     default: ""
     layout:

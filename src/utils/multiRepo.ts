@@ -50,6 +50,27 @@ function isFullGitUrl(input: string) {
 }
 
 /**
+ * 判定非 URL 形态的 repository 是否为合法 owner/name 短写。
+ * 拼错（如 `owner`、`owner/name/extra`、`./x`）时若直接拼 host 会产出畸形 URL，
+ * 错误延后到上报/OBS 阶段且难以定位，因此在入口 fail-fast。
+ */
+function isValidRepoShortName(input: string) {
+  // 段首禁止 '.'（排除 './x'、'../x' 这类路径写法）；其余字符沿用 owner/name 常见字符集
+  return /^[A-Za-z0-9_-][\w.-]*\/[A-Za-z0-9_-][\w.-]*$/.test(String(input || '').trim());
+}
+
+/**
+ * 判定路径是否位于工作区内（扫描根边界校验，防 path: '/' 或 '../..' 扫描工作区外文件）。
+ * 基于 path.relative 判断，避免 `/ws-evil` 被 `/ws` 前缀匹配误放行；调用方须先 realpath 消解符号链接。
+ */
+function isWithinWorkspace(resolvedPath: string, workspaceRoot: string) {
+  const child = path.resolve(resolvedPath);
+  const root = path.resolve(workspaceRoot);
+  const rel = path.relative(root, child);
+  return rel === '' || (!rel.startsWith('..' + path.sep) && rel !== '..' && !path.isAbsolute(rel));
+}
+
+/**
  * 从完整 git URL 提取 host（供 owner/name 短写拼完整 URL）：
  * https://gitcode.com/o/r.git → gitcode.com；git@host:path → host。
  * 解析失败返回空串，由调用方按平台上下文兜底。
@@ -93,22 +114,33 @@ function resolveGitUrl(repositoryInput: string, inferredUrl: string, isGitHub: b
 /**
  * 派生上报 branchName（ref 缺省时的推断链决策纯函数，git 原始输出由调用方采集）：
  * 1. abbrev-ref 非字面量 HEAD → 分支名（分支形态）；
- * 2. detached 且 describe --tags --exact-match 命中 → tag 名（tag 形态）；
- * 3. detached 无 tag → rev-parse --short HEAD → 短 sha（commitId 形态）；
- * 4. 全空 → 平台上下文分支兜底（单仓既有链路保留）。
+ * 2. detached 且允许 detached 推断（多仓显式模式）时：精确匹配 tag 名 → 短 sha（commitId 形态）；
+ * 3. 其余（含单仓模式的 detached HEAD）→ 平台上下文分支兜底。
+ *
+ * allowDetachedInference 默认 false：GitHub/GitCode 的 pull_request 事件检出 PR 合并提交（detached、无 tag），
+ * 单仓模式必须保持 v1.0.6「回落平台目标分支」的行为，否则既有单仓 PR 扫描会把 branchName 静默改为短 sha。
+ * 仅多仓模式（repository 或 path 显式提供）才按 tag/短 sha 归因。
  */
-function resolveRefFromGit(abbrevRef: string, tagName: string, shortSha: string, ciBranch: string) {
+function resolveRefFromGit(
+  abbrevRef: string,
+  tagName: string,
+  shortSha: string,
+  ciBranch: string,
+  allowDetachedInference = false
+) {
   const ref = String(abbrevRef || '').trim();
   if (ref && ref !== 'HEAD') {
     return ref;
   }
-  const tag = String(tagName || '').trim();
-  if (tag) {
-    return tag;
-  }
-  const sha = String(shortSha || '').trim();
-  if (sha) {
-    return sha;
+  if (allowDetachedInference) {
+    const tag = String(tagName || '').trim();
+    if (tag) {
+      return tag;
+    }
+    const sha = String(shortSha || '').trim();
+    if (sha) {
+      return sha;
+    }
   }
   return String(ciBranch || '').trim();
 }
@@ -129,6 +161,8 @@ module.exports = {
   resolveSourceDir,
   extractCleanGitUrl,
   isFullGitUrl,
+  isValidRepoShortName,
+  isWithinWorkspace,
   extractHostFromGitUrl,
   resolveGitUrl,
   resolveRefFromGit,

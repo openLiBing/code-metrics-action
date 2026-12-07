@@ -58795,7 +58795,7 @@ const fs = __nccwpck_require__(9896);
 const os = __nccwpck_require__(857);
 const { execSync, execFile, execFileSync } = __nccwpck_require__(5317);
 const { sanitize } = __nccwpck_require__(3262);
-const { normalizePathInput, extractCleanGitUrl, resolveGitUrl, resolveRefFromGit, deriveCommitId } = __nccwpck_require__(3316);
+const { normalizePathInput, resolveSourceDir, extractCleanGitUrl, isFullGitUrl, isValidRepoShortName, isWithinWorkspace, resolveGitUrl, resolveRefFromGit, deriveCommitId } = __nccwpck_require__(3316);
 const { IS_GITHUB, ciEnv, resolveCiBranch, resolveRepoUrlFromEnv, setCiOutput } = __nccwpck_require__(42);
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 const summary_1 = __nccwpck_require__(8633);
@@ -58893,13 +58893,28 @@ async function run() {
         const refInput = getInput('ref').trim();
         // path：显式扫描根目录（'./' 与 '.' 归一化为未提供，见 multiRepo.ts 说明）
         const pathInput = normalizePathInput(getInput('path'));
+        // 多仓显式模式判定：repository 或 path 显式提供时成立。
+        // 决定 detached HEAD 是否允许 tag/短 sha 归因——单仓模式（两者都缺省）须保持 v1.0.6 平台分支兜底，
+        // 否则 GitHub/GitCode pull_request 检出 merge commit（detached、无 tag）会把 branchName 静默改为短 sha
+        const multiRepoMode = !!(repositoryInput || pathInput);
+        // repository 形态入口校验：只接受完整 git URL 或 owner/name 短写，拼错即失败（避免畸形 URL 延后到上报阶段）
+        if (repositoryInput && !isFullGitUrl(repositoryInput) && !isValidRepoShortName(repositoryInput)) {
+            throw new Error(`repository 仅支持完整 git URL 或 owner/name 短写，实际输入: ${sanitize(repositoryInput)}`);
+        }
         // 扫描根派生：path 归一化后非空（显式覆盖）> './'（单仓既有行为，与 checkout path 缺省落工作区根对齐）
-        const sourceDir = pathInput || './';
+        const sourceDir = resolveSourceDir(pathInput);
         if (pathInput) {
             // fail-fast：显式扫描根不存在即失败，不静默回退扫描错误目录
             const resolvedScanRoot = path.resolve(pathInput);
             if (!fs.existsSync(resolvedScanRoot) || !fs.statSync(resolvedScanRoot).isDirectory()) {
                 throw new Error(`path 目录不存在或不是目录: ${pathInput}`);
+            }
+            // 边界校验：扫描根必须位于工作区内（防 path: '/' 或 '../..' 扫描并上传工作区外文件）
+            // realpath 消解符号链接后再比较，避免链接绕过；workspace 根以进程 cwd 为准（CI runner 即工作区）
+            const workspaceRoot = fs.realpathSync(process.cwd());
+            const realScanRoot = fs.realpathSync(resolvedScanRoot);
+            if (!isWithinWorkspace(realScanRoot, workspaceRoot)) {
+                throw new Error(`path 必须位于工作区(${workspaceRoot})内，实际解析为: ${realScanRoot}`);
             }
         }
         const excludeDirs = getInput('exclude-dirs')
@@ -58956,10 +58971,6 @@ async function run() {
         if (!gitRoot) {
             core.warning(`未在 sourceDir(${sourceDir}) 的上级目录找到 .git，将使用工作区根目录的 git remote，可能与被扫描仓库不一致`);
         }
-        // git 推断链原始输出采集（决策纯函数在 multiRepo.ts；ref 推断链 = 分支→tag→短sha→平台兜底）
-        let abbrevRef = '';
-        let tagName = '';
-        let shortSha = '';
         try {
             const remoteUrl = execSync('git remote get-url origin', { encoding: 'utf8', cwd: gitCwd }).trim();
             // 清洗掉 url 中可能存在的内嵌凭证（任意 scheme 的 userinfo，如 http://user:pass@host/），
@@ -58969,31 +58980,46 @@ async function run() {
         catch (e) {
             core.warning(`从 git 命令获取仓库 remote 失败: ${e.message}`);
         }
-        try {
-            abbrevRef = execSync('git rev-parse --abbrev-ref HEAD', { encoding: 'utf8', cwd: gitCwd }).trim();
+        // 多仓模式归因可观测性：输入与扫描根不在目标仓时，若 commitId 只能回落平台 sha 须显式提示
+        if (multiRepoMode || refInput) {
+            core.info(`多仓模式输入: repository=${sanitize(repositoryInput) || '(推断)'} ` +
+                `ref=${sanitize(refInput) || '(推断)'} path=${sanitize(pathInput) || './'}`);
         }
-        catch (e) {
-            core.warning(`从 git 命令获取引用失败: ${e.message}`);
+        if (!gitRoot && (multiRepoMode || refInput)) {
+            core.warning('多仓模式未找到扫描根 .git，commitId 将回落平台触发 sha，可能不代表目标仓');
         }
-        // detached HEAD（checkout 了 tag / commitId）时依次尝试 tag 名与短 sha（commit 形态归因）
-        if (abbrevRef === 'HEAD') {
+        // git 推断链原始输出采集（决策纯函数在 multiRepo.ts；ref 推断链 = 分支→tag→短sha→平台兜底）
+        let abbrevRef = '';
+        let tagName = '';
+        let shortSha = '';
+        // ref 显式传入时整条推断链短路（结果会被 ref 覆盖），省去 3 次 git 子进程
+        if (!refInput) {
             try {
-                tagName = execSync('git describe --tags --exact-match', { encoding: 'utf8', cwd: gitCwd }).trim();
+                abbrevRef = execSync('git rev-parse --abbrev-ref HEAD', { encoding: 'utf8', cwd: gitCwd }).trim();
             }
             catch (e) {
-                core.warning('当前为 detached HEAD 且无精确匹配 tag，尝试短 sha 归因');
+                core.warning(`从 git 命令获取引用失败: ${e.message}`);
             }
-            if (!tagName) {
+            // detached HEAD（checkout 了 tag / commitId）时依次尝试 tag 名与短 sha（commit 形态归因）
+            if (abbrevRef === 'HEAD') {
                 try {
-                    shortSha = execSync('git rev-parse --short HEAD', { encoding: 'utf8', cwd: gitCwd }).trim();
+                    tagName = execSync('git describe --tags --exact-match', { encoding: 'utf8', cwd: gitCwd }).trim();
                 }
                 catch (e) {
-                    core.warning(`当前为 detached HEAD 且无法获取短 sha: ${e.message}`);
+                    core.warning(`当前为 detached HEAD 且无精确匹配 tag（${e.message}），尝试短 sha 归因`);
+                }
+                if (!tagName) {
+                    try {
+                        shortSha = execSync('git rev-parse --short HEAD', { encoding: 'utf8', cwd: gitCwd }).trim();
+                    }
+                    catch (e) {
+                        core.warning(`当前为 detached HEAD 且无法获取短 sha: ${e.message}`);
+                    }
                 }
             }
         }
-        // 推断链决策：分支名 → tag 名 → 短 sha（commitId 形态）→ 平台上下文分支兜底（单仓既有链路保留）
-        branchName = resolveRefFromGit(abbrevRef, tagName, shortSha, ciBranch);
+        // 推断链决策：分支名 → tag 名 → 短 sha（仅多仓显式模式）→ 平台上下文分支兜底（单仓既有链路保留）
+        branchName = resolveRefFromGit(abbrevRef, tagName, shortSha, ciBranch, multiRepoMode);
         // repository 显式覆盖（完整 URL 归一化 / owner/name 短写拼 host），非空时优先于推断
         gitUrl = resolveGitUrl(repositoryInput, gitUrl, IS_GITHUB);
         // GitHub 兜底：git 命令不可用时（如浅克隆异常），用平台上下文拼仓库地址（仅推断模式）
@@ -59014,7 +59040,8 @@ async function run() {
                 core.warning(`获取扫描根 HEAD 失败，commitId 回落平台触发 sha: ${e.message}`);
             }
         }
-        // repository 字段已移除：单仓模式下工作流所在仓 git_url 即扫描仓，后端从 gitUrl 提取 owner/repo 拼接流水线链接；
+        // payload 的 repository 字段已移除（勿与 v1.0.7 新增的同名输入混淆）：
+        // 单仓模式下工作流所在仓 git_url 即扫描仓，后端从 gitUrl 提取 owner/repo 拼接流水线链接；
         // 多仓模式（repository 非空）下 gitUrl 已被显式覆盖为目标仓 URL
         // pipelineRunId / runNumber / commitId / pipelineName：
         // 按已判定的平台只读取对应变量（GitHub: GITHUB_*，GitCode: ATOMGIT_*）
@@ -60624,6 +60651,25 @@ function isFullGitUrl(input) {
     return /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(input) || /^git@[\w.-]+:/.test(input);
 }
 /**
+ * 判定非 URL 形态的 repository 是否为合法 owner/name 短写。
+ * 拼错（如 `owner`、`owner/name/extra`、`./x`）时若直接拼 host 会产出畸形 URL，
+ * 错误延后到上报/OBS 阶段且难以定位，因此在入口 fail-fast。
+ */
+function isValidRepoShortName(input) {
+    // 段首禁止 '.'（排除 './x'、'../x' 这类路径写法）；其余字符沿用 owner/name 常见字符集
+    return /^[A-Za-z0-9_-][\w.-]*\/[A-Za-z0-9_-][\w.-]*$/.test(String(input || '').trim());
+}
+/**
+ * 判定路径是否位于工作区内（扫描根边界校验，防 path: '/' 或 '../..' 扫描工作区外文件）。
+ * 基于 path.relative 判断，避免 `/ws-evil` 被 `/ws` 前缀匹配误放行；调用方须先 realpath 消解符号链接。
+ */
+function isWithinWorkspace(resolvedPath, workspaceRoot) {
+    const child = path.resolve(resolvedPath);
+    const root = path.resolve(workspaceRoot);
+    const rel = path.relative(root, child);
+    return rel === '' || (!rel.startsWith('..' + path.sep) && rel !== '..' && !path.isAbsolute(rel));
+}
+/**
  * 从完整 git URL 提取 host（供 owner/name 短写拼完整 URL）：
  * https://gitcode.com/o/r.git → gitcode.com；git@host:path → host。
  * 解析失败返回空串，由调用方按平台上下文兜底。
@@ -60665,22 +60711,27 @@ function resolveGitUrl(repositoryInput, inferredUrl, isGitHub) {
 /**
  * 派生上报 branchName（ref 缺省时的推断链决策纯函数，git 原始输出由调用方采集）：
  * 1. abbrev-ref 非字面量 HEAD → 分支名（分支形态）；
- * 2. detached 且 describe --tags --exact-match 命中 → tag 名（tag 形态）；
- * 3. detached 无 tag → rev-parse --short HEAD → 短 sha（commitId 形态）；
- * 4. 全空 → 平台上下文分支兜底（单仓既有链路保留）。
+ * 2. detached 且允许 detached 推断（多仓显式模式）时：精确匹配 tag 名 → 短 sha（commitId 形态）；
+ * 3. 其余（含单仓模式的 detached HEAD）→ 平台上下文分支兜底。
+ *
+ * allowDetachedInference 默认 false：GitHub/GitCode 的 pull_request 事件检出 PR 合并提交（detached、无 tag），
+ * 单仓模式必须保持 v1.0.6「回落平台目标分支」的行为，否则既有单仓 PR 扫描会把 branchName 静默改为短 sha。
+ * 仅多仓模式（repository 或 path 显式提供）才按 tag/短 sha 归因。
  */
-function resolveRefFromGit(abbrevRef, tagName, shortSha, ciBranch) {
+function resolveRefFromGit(abbrevRef, tagName, shortSha, ciBranch, allowDetachedInference = false) {
     const ref = String(abbrevRef || '').trim();
     if (ref && ref !== 'HEAD') {
         return ref;
     }
-    const tag = String(tagName || '').trim();
-    if (tag) {
-        return tag;
-    }
-    const sha = String(shortSha || '').trim();
-    if (sha) {
-        return sha;
+    if (allowDetachedInference) {
+        const tag = String(tagName || '').trim();
+        if (tag) {
+            return tag;
+        }
+        const sha = String(shortSha || '').trim();
+        if (sha) {
+            return sha;
+        }
     }
     return String(ciBranch || '').trim();
 }
@@ -60699,6 +60750,8 @@ module.exports = {
     resolveSourceDir,
     extractCleanGitUrl,
     isFullGitUrl,
+    isValidRepoShortName,
+    isWithinWorkspace,
     extractHostFromGitUrl,
     resolveGitUrl,
     resolveRefFromGit,

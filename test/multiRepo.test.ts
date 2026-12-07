@@ -10,6 +10,8 @@ const {
   resolveSourceDir,
   extractCleanGitUrl,
   isFullGitUrl,
+  isValidRepoShortName,
+  isWithinWorkspace,
   extractHostFromGitUrl,
   resolveGitUrl,
   resolveRefFromGit,
@@ -47,6 +49,28 @@ test('isFullGitUrl：完整 URL（scheme:// 与 git@ scp 语法）与 owner/name
   expect(isFullGitUrl('openlibing/repo-a')).toBe(false);
   expect(isFullGitUrl('repo-a')).toBe(false);
   expect(isFullGitUrl('')).toBe(false);
+});
+
+test('isValidRepoShortName：仅接受 owner/name 两段短写（拼错即入口报错）', () => {
+  expect(isValidRepoShortName('openlibing/repo-a')).toBe(true);
+  expect(isValidRepoShortName('openlibing-test/repo.b')).toBe(true);
+  expect(isValidRepoShortName(' owner/name ')).toBe(true);
+  expect(isValidRepoShortName('owner')).toBe(false);
+  expect(isValidRepoShortName('owner/name/extra')).toBe(false);
+  expect(isValidRepoShortName('./x')).toBe(false);
+  expect(isValidRepoShortName('https://gitcode.com/o/r.git')).toBe(false);
+  expect(isValidRepoShortName('')).toBe(false);
+});
+
+test('isWithinWorkspace：扫描根必须在工作区内（防 path: / 或 ../.. 越界扫描）', () => {
+  const root = '/ws/workspace';
+  expect(isWithinWorkspace('/ws/workspace', root)).toBe(true);
+  expect(isWithinWorkspace('/ws/workspace/repo-a', root)).toBe(true);
+  expect(isWithinWorkspace('/ws/workspace/a/b', root)).toBe(true);
+  // 同前缀兄弟目录不得被前缀匹配误放行
+  expect(isWithinWorkspace('/ws/workspace-evil', root)).toBe(false);
+  expect(isWithinWorkspace('/ws', root)).toBe(false);
+  expect(isWithinWorkspace('/', root)).toBe(false);
 });
 
 test('extractHostFromGitUrl：从完整 URL 提取 host（短写拼 host 的依据）', () => {
@@ -91,15 +115,21 @@ test('resolveRefFromGit：分支形态优先（abbrev-ref 非字面量 HEAD）',
   expect(resolveRefFromGit('feature/x', '', 'abc1234', 'main')).toBe('feature/x');
 });
 
-test('resolveRefFromGit：tag 形态（detached + describe --exact-match 命中）', () => {
-  expect(resolveRefFromGit('HEAD', 'v1.0.7', '', 'main')).toBe('v1.0.7');
+test('resolveRefFromGit：tag 形态（多仓显式模式 + detached + describe --exact-match 命中）', () => {
+  expect(resolveRefFromGit('HEAD', 'v1.0.7', '', 'main', true)).toBe('v1.0.7');
 });
 
-test('resolveRefFromGit：commit 形态（detached 无 tag → 短 sha 归因）', () => {
-  // 2026-12-07 E2E 实测：checkout 裸 sha 时旧链路回落平台分支（错值），新增短 sha 形态归因
-  expect(resolveRefFromGit('HEAD', '', '6e6b19f', 'main')).toBe('6e6b19f');
+test('resolveRefFromGit：commit 形态（多仓显式模式 detached 无 tag → 短 sha 归因）', () => {
+  // 2026-12-07 E2E 实测：checkout 裸 sha 时旧链路回落平台分支（错值），多仓模式新增短 sha 形态归因
+  expect(resolveRefFromGit('HEAD', '', '6e6b19f', 'main', true)).toBe('6e6b19f');
   // tag 与短 sha 同时给出时 tag 优先（推断顺序）
-  expect(resolveRefFromGit('HEAD', 'v1.0.7', '6e6b19f', 'main')).toBe('v1.0.7');
+  expect(resolveRefFromGit('HEAD', 'v1.0.7', '6e6b19f', 'main', true)).toBe('v1.0.7');
+});
+
+test('resolveRefFromGit：单仓模式（allow=false）detached HEAD 回落平台分支，保持 v1.0.6 行为', () => {
+  // GitHub/GitCode pull_request 检出 merge commit（detached、无 tag）：不得把 branchName 静默改为短 sha
+  expect(resolveRefFromGit('HEAD', 'v1.0.7', '6e6b19f', 'main')).toBe('main');
+  expect(resolveRefFromGit('HEAD', '', '6e6b19f', 'main', false)).toBe('main');
 });
 
 test('resolveRefFromGit：全空 / 字面量 HEAD 回落平台上下文分支（单仓既有链路保留）', () => {
@@ -107,6 +137,8 @@ test('resolveRefFromGit：全空 / 字面量 HEAD 回落平台上下文分支（
   expect(resolveRefFromGit('HEAD', '', '', 'main')).toBe('main');
   // 平台分支也为空（本地 node dist 冒烟场景）
   expect(resolveRefFromGit('HEAD', '', '', '')).toBe('');
+  // 多仓模式无 tag/短 sha 时同样回落平台分支
+  expect(resolveRefFromGit('HEAD', '', '', 'main', true)).toBe('main');
 });
 
 test('deriveCommitId：无条件扫描根真实 HEAD 优先（单仓模式与平台 sha 同值，零回归）', () => {
