@@ -134,7 +134,7 @@ jobs:
 | `ref`        | 目标仓引用（分支 / tag / commitId 三形态）。非空时上报 branchName 使用该值（优先级最高）；缺省推断链：分支名 → tag 名 → 短 sha → 平台分支兜底（tag 名归因始终启用；短 sha 仅多仓/目标仓模式启用，单仓自扫 detached HEAD 无精确 tag 时保持平台目标分支兜底） |
 | `path`       | 扫描根目录。缺省 `'./'`（与 checkout `path` 缺省落工作区根对齐；`'./'` 与 `'.'` 视同未提供）；目录不存在或解析到工作区外即报错，不静默扫描错误目录                                                                                                          |
 
-**关键约定**：标准多仓模板 `path` 可缺省不写（checkout 缺省落工作区根 `./`，矩阵 job 级隔离——多 job 互不共享目录）；显式使用子目录布局时（同 job 多仓、或私有插件仓本地引用），`path` 须与 checkout 的 `path` 一致并传给插件。标准形态（checkout 落工作区根）插件输入可全缺省走推断。**多仓/目标仓模式判定**（决定短 sha 归因是否启用）= `repository` 显式提供，或扫描根 git remote 可解析为完整 URL 且与流水线所在仓不同；仅 `path` 显式不算，remote 不可解析（本地路径、`file://`、非标准 scp）或平台仓标识非 `owner/repo` 形态时保守按单仓处理。双平台接入形态（按平台各用最优）：
+**关键约定**：标准多仓模板 `path` 可缺省不写（checkout 缺省落工作区根 `./`，矩阵 job 级隔离——多 job 互不共享目录）；显式使用子目录布局时（同 job 多仓、或私有插件仓本地引用），`path` 须与 checkout 的 `path` 一致并传给插件。标准形态（checkout 落工作区根）插件输入可全缺省走推断。**多仓/目标仓模式判定**（决定短 sha 归因是否启用）= `repository` 显式提供，或扫描根 git remote 可解析为完整 URL 且与流水线所在仓不同；仅 `path` 显式不算，remote 不可解析（本地路径、`file://`、非标准 scp）或平台仓标识非 `owner/repo` 形态时保守按单仓处理。双平台接入形态（GitCode 用静态 include；GitHub 提供静态 include 与动态矩阵两种选择，按仓数量与变更频率取用）：
 
 - **GitCode：静态 `matrix.include` 人工维护**（`repository` 直存完整 `.git` URL，YAML 即唯一真源）：
 
@@ -145,7 +145,7 @@ jobs:
     workflow_dispatch:
 
   permissions:
-    repository: read # 仅本流水线所在仓的读权限（跨仓私有仓须显式传 token）
+    repository: read # 仅本流水线所在仓的读权限（跨仓私有仓不可依赖此 token，见下方说明）
     id-token: write # OIDC 免密认证必需
 
   jobs:
@@ -163,15 +163,48 @@ jobs:
           with:
             repository: ${{ matrix.repository }}
             ref: ${{ matrix.ref }}
-            # token: ${{ secrets.GC_TOKEN }} # 列表含私有仓时统一加此行（对公开仓同样有效）
         - name: code-metrics-scan
           uses: openlibing/code-metrics-action@v1.0.7
           # 插件输入全缺省：gitUrl / branchName / commitId 从扫描根 git 元数据推断即目标仓
   ```
 
-  说明：公开仓匿名 checkout 即可；列表含私有仓时统一加 `token: ${{ secrets.GC_TOKEN }}`（对公开仓同样有效；**不能用流水线内置 token**——`permissions: repository: read` 注入的 token 仅对本流水线所在仓有效，跨仓访问私有仓会失败，2026-12-07 实测）；GitCode 仅默认分支注册 workflow（迭代须合入默认分支或 dispatch `ref: main`）。GitCode 不支持 `fromJSON` 动态矩阵，job/step name 禁止表达式，网页 job 名会拼接矩阵值（含 URL，已确认接受）。
+  说明：公开仓匿名 checkout 即可；**不能用流水线内置 token 跨仓访问私有仓**——`permissions: repository: read` 注入的 token 仅对本流水线所在仓有效，跨仓访问私有仓会失败（2026-12-07 实测），私有仓场景由执行方自行配置跨仓读取凭证（不在示例中展示）；GitCode 仅默认分支注册 workflow（迭代须合入默认分支或 dispatch `ref: main`）。GitCode 不支持 `fromJSON` 动态矩阵，job/step name 禁止表达式，网页 job 名会拼接矩阵值（含 URL，已确认接受）。
 
-- **GitHub：`repos.json` + 前置 job + `fromJSON` 动态矩阵**（改扫描范围只动 JSON 文件）：
+- **GitHub：方式一——静态 `matrix.include` 人工维护**（与 GitCode 形态一致，YAML 即唯一真源；仓数少或变更不频繁时首选）：
+
+  ```yaml
+  name: multi-repo-metrics-scan
+
+  on:
+    workflow_dispatch:
+
+  permissions:
+    contents: read
+    id-token: write # OIDC 免密认证必需
+
+  jobs:
+    metrics-scan:
+      runs-on: ubuntu-latest
+      strategy:
+        fail-fast: false # 单仓失败不中断其余仓
+        matrix:
+          include: # 扫描范围在此直接维护；repository = owner/name 短写；ref 必填（分支/tag/commitId 均可）；path 缺省不写（checkout 落 ./）
+            - repository: openlibing/openlibing-cicd
+              ref: master
+      steps:
+        - name: checkout-target # actions/checkout 的 repository 只接受 owner/name 短写
+          uses: actions/checkout@v4
+          with:
+            repository: ${{ matrix.repository }}
+            ref: ${{ matrix.ref }}
+        - name: code-metrics-scan
+          uses: openlibing/code-metrics-action@v1.0.7
+          # 插件输入全缺省：gitUrl / branchName / commitId 从扫描根 git 元数据推断即目标仓
+  ```
+
+  说明：与 GitCode 版的唯一差异是 `repository` 填 `owner/name` 短写（`actions/checkout` 只接受短写，完整 URL 会失败），`path` 同样缺省不写（落工作区根 `./`）。仓数量增长或希望集中管理扫描范围时，改用下面的动态矩阵形态。
+
+- **GitHub：方式二——`repos.json` + 前置 job + `fromJSON` 动态矩阵**（改扫描范围只动 JSON 文件，适合仓多、需集中管理）：
 
   ```yaml
   name: multi-repo-metrics-scan
@@ -193,7 +226,7 @@ jobs:
         - name: parse-repos
           id: parse
           run: |
-            MATRIX=$(node -e "const cfg=require('./scan-config/repos.json'); const re=/^[\w.-]+\/[\w.-]+$/, br=/^[\w.\/-]+$/; if(!cfg.repos.length) throw new Error('repos.json is empty'); cfg.repos.forEach(r=>{if(!re.test(r.repository)||!br.test(r.ref)) throw new Error('invalid repository/ref: '+JSON.stringify(r))}); process.stdout.write(JSON.stringify(cfg.repos.map(r=>({repo_name:r.repository.split('/').pop(), repository:r.repository, ref:r.ref}))))")
+            MATRIX=$(node -e "const cfg=require('./scan-config/repos.json'); const re=/^[\w.-]+\/[\w.-]+$/, br=/^[\w.\/-]+$/; if(!Array.isArray(cfg.repos)||cfg.repos.length===0) throw new Error('repos.json is empty'); if(cfg.repos.length>256) throw new Error('repos.json exceeds GitHub matrix limit (256)'); cfg.repos.forEach(r=>{if(!re.test(r.repository)||!br.test(r.ref)) throw new Error('invalid repository/ref: '+JSON.stringify(r))}); process.stdout.write(JSON.stringify(cfg.repos.map(r=>({repo_name:r.repository.split('/').pop(), repository:r.repository, ref:r.ref}))))")
             echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
     metrics-scan:
       needs: setup
@@ -210,7 +243,6 @@ jobs:
             repository: ${{ matrix.repository }}
             ref: ${{ matrix.ref }}
             # path 不写 → 落工作区根 ./（每个 job 独立 runner，job 级隔离）
-            token: ${{ secrets.ROBOT_TOKEN }} # 目标仓含私有仓时必需；公开仓可省略
         - name: code-metrics-scan
           uses: openlibing/code-metrics-action@v1.0.7
           # 插件输入全缺省：gitUrl / branchName / commitId 从扫描根 git 元数据推断即目标仓（与 GitCode 版一致）
