@@ -159,7 +159,7 @@ jobs:
           # 插件输入全缺省：gitUrl / branchName / commitId 从扫描根 git 元数据推断即目标仓
   ```
 
-  说明：公开仓匿名 checkout 即可；列表含私有仓时统一加 `token: ${{ secrets.GC_TOKEN }}`（对公开仓同样有效）；GitCode 仅默认分支注册 workflow（迭代须合入默认分支或 dispatch `ref: main`）。
+  说明：公开仓匿名 checkout 即可；列表含私有仓时统一加 `token: ${{ secrets.GC_TOKEN }}`（对公开仓同样有效；**不能用流水线内置 token**——`permissions: repository: read` 注入的 token 仅对本流水线所在仓有效，跨仓访问私有仓会失败，2026-12-07 实测）；GitCode 仅默认分支注册 workflow（迭代须合入默认分支或 dispatch `ref: main`）。
 
 - **GitHub：`repos.json` + 前置 job + `fromJSON` 动态矩阵**（改扫描范围只动 JSON 文件）：
 
