@@ -5,6 +5,7 @@ const fs = require('fs');
 const os = require('os');
 const { execSync, execFile, execFileSync } = require('child_process');
 const { sanitize } = require('./utils/sanitize');
+const { resolveSourceDir, extractCleanGitUrl, deriveCommitId } = require('./utils/multiRepo');
 const { IS_GITHUB, ciEnv, resolveCiBranch, resolveBranchName, resolveRepoUrlFromEnv, setCiOutput } = require('./utils/ciContext');
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 import { formatCstTime, buildSummaryMarkdown } from './utils/summary';
@@ -107,8 +108,23 @@ async function detectPipIndexUrl() {
 
 async function run() {
   try {
-    // 源代码目录固定为当前目录（线上环境由 checkout 步骤决定扫描内容）
-    const sourceDir = './';
+    // ===== 统一 CI 仓多仓批量模式输入（v1.0.7，全部 optional，缺省保持单仓既有行为）=====
+    // repo-url：扫描目标仓 git URL。非空时上报 gitUrl 使用该值；commitId 优先取扫描目录 git HEAD
+    const repoUrlInput = getInput('repo-url').trim();
+    // repo-branch：扫描目标仓分支名。非空时优先于 git 分支推断与平台分支兜底（双平台推断语义不同）
+    const repoBranchInput = getInput('repo-branch').trim();
+    // scan-root：显式扫描根目录，优先级最高（非约定布局才传）
+    const scanRootInput = getInput('scan-root').trim();
+
+    // 扫描根派生：scan-root > basename(repo-url) 去 .git（= 模板 checkout path 仓名约定）> './'（单仓既有行为）
+    const sourceDir = resolveSourceDir(scanRootInput, repoUrlInput);
+    if (scanRootInput) {
+      // fail-fast：显式扫描根不存在即失败，不静默回退扫描错误目录
+      const resolvedScanRoot = path.resolve(scanRootInput);
+      if (!fs.existsSync(resolvedScanRoot) || !fs.statSync(resolvedScanRoot).isDirectory()) {
+        throw new Error(`scan-root 目录不存在或不是目录: ${scanRootInput}`);
+      }
+    }
     const excludeDirs = getInput('exclude-dirs')
       ? getInput('exclude-dirs').split(',').map((s: any) => s.trim())
       : [];
@@ -158,6 +174,7 @@ async function run() {
     }
     let gitUrl = '';
     let branchName = '';
+    let targetHeadSha = '';
     const gitRoot = findGitRoot(sourceDir);
     const gitCwd = gitRoot || process.cwd();
     if (!gitRoot) {
@@ -166,8 +183,9 @@ async function run() {
     try {
       const remoteUrl = execSync('git remote get-url origin', { encoding: 'utf8', cwd: gitCwd }).trim();
       // 清洗掉 url 中可能存在的内嵌凭证（任意 scheme 的 userinfo，如 http://user:pass@host/），
-      // 保留 ssh://git@ 标准用户名（Ref #45 #66，与 sec-comp #38 已批准实施同款）
-      gitUrl = remoteUrl.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)(?!git@)[^@/]+@/, '$1');
+      // 保留 ssh://git@ 标准用户名（Ref #45 #66，与 sec-comp #38 已批准实施同款）；
+      // 统一走 extractCleanGitUrl，与 repo-url 显式输入同口径
+      gitUrl = extractCleanGitUrl(remoteUrl);
       branchName = execSync('git rev-parse --abbrev-ref HEAD', { encoding: 'utf8', cwd: gitCwd }).trim();
       // detached HEAD（如 checkout 了 tag）时尝试获取 tag 名
       if (branchName === 'HEAD') {
@@ -180,22 +198,39 @@ async function run() {
     } catch (e: any) {
       core.warning(`从 git 命令获取仓库信息失败: ${e.message}`);
     }
-    // GitHub 兜底：git 命令不可用时（如浅克隆异常），用平台上下文拼仓库地址
+    // 多仓模式：显式 repo-url 覆盖推断值（上报 gitUrl = 目标仓 URL，过同款凭证剥离口径）
+    if (repoUrlInput) {
+      gitUrl = extractCleanGitUrl(repoUrlInput);
+    }
+    // GitHub 兜底：git 命令不可用时（如浅克隆异常），用平台上下文拼仓库地址（仅单仓模式）
     if (!gitUrl) {
       gitUrl = resolveRepoUrlFromEnv();
     }
     // 游离 HEAD（GitHub PR 合并引用）与空值均回落到平台上下文分支（PR 事件为目标分支）
     branchName = resolveBranchName(branchName, ciBranch);
+    // 多仓模式：显式 repo-branch 最终覆盖（GitCode 检出分支名 / GitHub detached HEAD，双平台推断链不同）
+    if (repoBranchInput) {
+      branchName = repoBranchInput;
+    }
+    // 多仓模式 commitId：取扫描目录（目标仓）真实 HEAD，取不到回落平台触发 sha
+    if (repoUrlInput && gitRoot) {
+      try {
+        targetHeadSha = execSync('git rev-parse HEAD', { encoding: 'utf8', cwd: gitRoot }).trim();
+      } catch (e: any) {
+        core.warning(`获取目标仓 HEAD 失败，commitId 回落平台触发 sha: ${e.message}`);
+      }
+    }
 
-    // repository 字段已移除：写死 source-dir 后，工作流所在仓 git_url 即扫描仓，
-    // 后端从 gitUrl 提取 owner/repo 拼接流水线链接
+    // repository 字段已移除：单仓模式下工作流所在仓 git_url 即扫描仓，后端从 gitUrl 提取 owner/repo 拼接流水线链接；
+    // 多仓模式（repo-url 非空）下 gitUrl 已被显式覆盖为目标仓 URL
     // pipelineRunId / runNumber / commitId / pipelineName：
     // 按已判定的平台只读取对应变量（GitHub: GITHUB_*，GitCode: ATOMGIT_*）
     const pipelineRunId = ciEnv('runId');
     // runNumber 从环境变量获取，仅作记录
     const runNumber = ciEnv('runNumber');
-    // commitId：触发本次工作流的提交 SHA，口径与 CodeQL 上报（openlibing-upload-sarif）一致
-    const commitId = ciEnv('sha');
+    // commitId：单仓模式 = 触发本次工作流的提交 SHA（口径与 CodeQL 上报 openlibing-upload-sarif 一致）；
+    // 多仓模式 = 目标仓真实 HEAD（targetHeadSha），取不到回落平台触发 sha（可溯源流水线）
+    const commitId = deriveCommitId(repoUrlInput, targetHeadSha, ciEnv('sha'));
     // pipelineName：流水线名称，供度量数据下钻页展示来源流水线
     const pipelineName = ciEnv('workflow');
 
