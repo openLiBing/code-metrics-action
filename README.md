@@ -134,7 +134,7 @@ jobs:
 | `ref`        | 目标仓引用（分支 / tag / commitId 三形态）。非空时上报 branchName 使用该值（优先级最高）；缺省推断链：分支名 → tag 名 → 短 sha → 平台分支兜底（tag 名归因始终启用；短 sha 仅多仓/目标仓模式启用，单仓自扫 detached HEAD 无精确 tag 时保持平台目标分支兜底） |
 | `path`       | 扫描根目录。缺省 `'./'`（与 checkout `path` 缺省落工作区根对齐；`'./'` 与 `'.'` 视同未提供）；目录不存在或解析到工作区外即报错，不静默扫描错误目录                                                                                                          |
 
-**关键约定**：标准多仓模板 `path` 可缺省不写（checkout 缺省落工作区根 `./`，矩阵 job 级隔离——多 job 互不共享目录）；多仓场景把目标仓检出到子目录时（如 GitHub 模板），`path` 须与 checkout 的 `path` 一致并传给插件。标准形态（checkout 落工作区根）插件输入可全缺省走推断。**多仓/目标仓模式判定**（决定短 sha 归因是否启用）= `repository` 显式提供，或扫描根 git remote 可解析为完整 URL 且与流水线所在仓不同；仅 `path` 显式不算，remote 不可解析（本地路径、`file://`、非标准 scp）或平台仓标识非 `owner/repo` 形态时保守按单仓处理。双平台接入形态（按平台各用最优）：
+**关键约定**：标准多仓模板 `path` 可缺省不写（checkout 缺省落工作区根 `./`，矩阵 job 级隔离——多 job 互不共享目录）；显式使用子目录布局时（同 job 多仓、或私有插件仓本地引用），`path` 须与 checkout 的 `path` 一致并传给插件。标准形态（checkout 落工作区根）插件输入可全缺省走推断。**多仓/目标仓模式判定**（决定短 sha 归因是否启用）= `repository` 显式提供，或扫描根 git remote 可解析为完整 URL 且与流水线所在仓不同；仅 `path` 显式不算，remote 不可解析（本地路径、`file://`、非标准 scp）或平台仓标识非 `owner/repo` 形态时保守按单仓处理。双平台接入形态（按平台各用最优）：
 
 - **GitCode：静态 `matrix.include` 人工维护**（`repository` 直存完整 `.git` URL，YAML 即唯一真源）：
 
@@ -193,7 +193,7 @@ jobs:
         - name: parse-repos
           id: parse
           run: |
-            MATRIX=$(node -e "const cfg=require('./scan-config/repos.json'); const re=/^https:\/\/[\w.-]+\/[\w.-]+\/[\w.-]+\.git$/, br=/^[\w.\/-]+$/, pa=/^[\w.-]+$/; cfg.repos.forEach(r=>{if(!re.test(r.repo)||!br.test(r.branch)||!pa.test(r.path)) throw new Error('invalid repo/branch/path: '+JSON.stringify(r))}); const name=r=>r.repo.split('/').pop().replace(/\.git$/,''); cfg.repos.forEach(r=>{const n=name(r); if(n!==r.path) throw new Error('repo name/path mismatch: '+JSON.stringify(r))}); process.stdout.write(JSON.stringify({include:cfg.repos.map(r=>({repo_name:name(r), repository:r.repo.replace(/^https:\/\/[^\/]+\//,'').replace(/\.git$/,''), ref:r.branch, path:r.path}))}))")
+            MATRIX=$(node -e "const cfg=require('./scan-config/repos.json'); const re=/^https:\/\/[\w.-]+\/[\w.-]+\/[\w.-]+\.git$/, br=/^[\w.\/-]+$/; cfg.repos.forEach(r=>{if(!re.test(r.repo)||!br.test(r.branch)) throw new Error('invalid repo/branch: '+JSON.stringify(r))}); const name=r=>r.repo.split('/').pop().replace(/\.git$/,''); process.stdout.write(JSON.stringify({include:cfg.repos.map(r=>({repo_name:name(r), repository:r.repo.replace(/^https:\/\/[^\/]+\//,'').replace(/\.git$/,''), ref:r.branch}))}))")
             echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
     metrics-scan:
       needs: setup
@@ -208,31 +208,27 @@ jobs:
           with:
             repository: ${{ matrix.repository }}
             ref: ${{ matrix.ref }}
-            path: ${{ matrix.path }}
-            token: ${{ secrets.ROBOT_TOKEN }} # 私仓必需；公开仓可省略
+            # path 不写 → 落工作区根 ./（每个 job 独立 runner，job 级隔离）
+            token: ${{ secrets.ROBOT_TOKEN }} # 目标仓含私有仓时必需；公开仓可省略
         - name: code-metrics-scan
           uses: openlibing/code-metrics-action@v1.0.7
-          with:
-            repository: ${{ matrix.repository }} # 短写：插件按扫描根 remote 的 host 拼完整 URL 归因
-            ref: ${{ matrix.ref }}
-            path: ${{ matrix.path }}
+          # 插件输入全缺省：gitUrl / branchName / commitId 从扫描根 git 元数据推断即目标仓（与 GitCode 版一致）
   ```
 
-  配套 `scan-config/repos.json`（`repo` 存完整 URL，`path` 为 checkout 子目录且须与仓名一致；`branch` 支持分支 / tag / commitId）：
+  配套 `scan-config/repos.json`（`repo` 存完整 URL，`branch` 支持分支 / tag / commitId；setup 派生 `repository` 短写与 `repo_name` 展示名）：
 
   ```json
   {
     "repos": [
       {
         "repo": "https://github.com/openlibing/openlibing-cicd.git",
-        "branch": "master",
-        "path": "openlibing-cicd"
+        "branch": "master"
       }
     ]
   }
   ```
 
-  说明：setup 把完整 URL 派生为 `repository` 短写（`owner/name`）与 `repo_name`（展示名），以同时满足 actions/checkout（只吃短写）与插件（短写拼 host）两方口径。GitHub 动态模板把目标仓检出到子目录，插件 `path` 必须与 checkout 一致（`repository` / `ref` 可缺省，由扫描根 `.git` 推断归因）。
+  说明：setup 把完整 URL 派生为 `repository` 短写（`owner/name`）与 `repo_name`（展示名），以同时满足 actions/checkout（只吃短写）与插件（短写拼 host）两方口径。正式版本假设**插件仓为公开仓**——`uses: openlibing/code-metrics-action@v1.0.7` 远程引用，目标仓不传 `path`（落工作区根 `./`），插件三输入全缺省，步骤链与 GitCode 版同形。若插件仓为私有仓（GitHub 不允许跨仓远程引用私有 action），需先 checkout 到子目录再本地 `uses: ./.xxx`，此时目标仓必须检出到另一子目录并显式传 `path`（否则插件源码会被计入扫描），属非默认形态。
 
 **平台约束**：服务端按**分支**注册扫描记录——`ref` 为 tag 或 commitId 时，checkout 与插件归因字段（gitUrl / branchName / commitId）均正确，但上报会收到「当前分支未录入平台」提示、不新建记录；需按 tag/commit 维度归档时请先在平台建立对应分支视图。
 
