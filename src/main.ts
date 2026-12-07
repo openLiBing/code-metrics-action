@@ -127,8 +127,9 @@ async function run() {
     const refInput = getInput('ref').trim();
     // path：显式扫描根目录（'./' 与 '.' 归一化为未提供，见 multiRepo.ts 说明）
     const pathInput = normalizePathInput(getInput('path'));
-    // 多仓显式模式判定：repository 或 path 显式提供时成立（插件入口直接可见的多仓信号）
-    const multiRepoMode = !!(repositoryInput || pathInput);
+    // 显式输入判定（仅用于日志/提示，不参与归因门控）：repository 或 path 显式提供时成立。
+    // 注意 path 不是「多仓归因」信号（见 multiRepo.ts shouldAllowDetachedInference：单仓 monorepo 传 path 不算多仓）
+    const explicitInputMode = !!(repositoryInput || pathInput);
 
     // repository 形态入口校验：只接受完整 git URL 或 owner/name 短写，拼错即失败（避免畸形 URL 延后到上报阶段）
     // 错误信息先剥凭证再 sanitize，防输入内嵌凭证进入日志（Ref #45 #64）
@@ -143,13 +144,26 @@ async function run() {
     if (pathInput) {
       // fail-fast：显式扫描根不存在即失败，不静默回退扫描错误目录（只回显用户输入，不落绝对路径，Ref #60）
       const resolvedScanRoot = path.resolve(pathInput);
-      if (!fs.existsSync(resolvedScanRoot) || !fs.statSync(resolvedScanRoot).isDirectory()) {
+      // stat/realpath 的原生异常可能带 runner 绝对路径（EACCES/ELOOP/TOCTOU），统一转成只含用户输入的提示
+      let scanRootUsable = false;
+      try {
+        scanRootUsable = fs.existsSync(resolvedScanRoot) && fs.statSync(resolvedScanRoot).isDirectory();
+      } catch (e) {
+        scanRootUsable = false;
+      }
+      if (!scanRootUsable) {
         throw new Error(`path 目录不存在或不是目录: ${sanitize(pathInput)}`);
       }
       // 边界校验：扫描根必须位于工作区内（防 path: '/' 或 '../..' 扫描并上传工作区外文件）
       // realpath 消解符号链接后再比较，避免链接绕过；workspace 根以进程 cwd 为准（CI runner 即工作区）
-      const workspaceRoot = fs.realpathSync(process.cwd());
-      const realScanRoot = fs.realpathSync(resolvedScanRoot);
+      let workspaceRoot = '';
+      let realScanRoot = '';
+      try {
+        workspaceRoot = fs.realpathSync(process.cwd());
+        realScanRoot = fs.realpathSync(resolvedScanRoot);
+      } catch (e) {
+        throw new Error(`path 无法解析（权限不足或符号链接异常）: ${sanitize(pathInput)}`);
+      }
       if (!isWithinWorkspace(realScanRoot, workspaceRoot)) {
         // 不输出 runner 绝对路径（Ref #60），只提示相对 workspace 的输入值
         throw new Error(`path 必须位于工作区内（不允许 '../' 或绝对路径越界）: ${sanitize(pathInput)}`);
@@ -220,13 +234,13 @@ async function run() {
     }
     // 多仓模式归因可观测性：输入与扫描根不在目标仓时，若 commitId 只能回落平台 sha 须显式提示
     // repository 可能内嵌凭证，先剥凭证再 sanitize（Ref #45 #64）
-    if (multiRepoMode || refInput) {
+    if (explicitInputMode || refInput) {
       core.info(
         `多仓模式输入: repository=${sanitize(extractCleanGitUrl(repositoryInput)) || '(推断)'} ` +
           `ref=${sanitize(refInput) || '(推断)'} path=${sanitize(pathInput) || './'}`
       );
     }
-    if (!gitRoot && (multiRepoMode || refInput)) {
+    if (!gitRoot && (explicitInputMode || refInput)) {
       core.warning('多仓模式未找到扫描根 .git，commitId 将回落平台触发 sha，可能不代表目标仓');
     }
     // git 推断链原始输出采集（决策纯函数在 multiRepo.ts；ref 推断链 = 分支→tag→短sha→平台兜底）

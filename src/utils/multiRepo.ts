@@ -41,7 +41,8 @@ function resolveSourceDir(pathInput: any) {
  */
 function extractCleanGitUrl(url: string) {
   const value = String(url || '');
-  return value.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)(?!git@)[^@/]+@/, '$1');
+  // userinfo 段贪婪匹配到最后一个 '@'（密码含未编码 '@' 时也能整段剥除），保留 ssh://git@ 标准用户名
+  return value.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)(?!git@)[^/]*@/, '$1');
 }
 
 /**
@@ -65,8 +66,17 @@ function isFullGitUrl(input: string) {
  * 错误延后到上报/OBS 阶段且难以定位，因此在入口 fail-fast。
  */
 function isValidRepoShortName(input: string) {
-  // 段首禁止 '.'（排除 './x'、'../x' 这类路径写法）；其余字符沿用 owner/name 常见字符集
-  return /^[A-Za-z0-9_-][\w.-]*\/[A-Za-z0-9_-][\w.-]*$/.test(String(input || '').trim());
+  const segments = String(input || '')
+    .trim()
+    .split('/');
+  // 必须恰好 owner/name 两段；段允许以 '.' 开头（如社区健康文件仓 owner/.github），
+  // 但排除 '.'/'..' 路径段与空段（即 './x'、'../x' 这类路径写法在此判非法）
+  if (segments.length !== 2) {
+    return false;
+  }
+  return segments.every(
+    (seg) => seg !== '.' && seg !== '..' && /^[A-Za-z0-9._-][\w.-]*$/.test(seg)
+  );
 }
 
 /**
@@ -109,7 +119,8 @@ function isWithinWorkspace(resolvedPath: string, workspaceRoot: string) {
  */
 function extractHostFromGitUrl(url: string) {
   const value = String(url || '').trim();
-  const httpMatch = value.match(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/(?:[^@/]+@)?([^/:?#]+)/);
+  // 保留端口（自建 GitCode/GHES 常见 host:port），只剔 userinfo
+  const httpMatch = value.match(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/(?:[^@/]+@)?([^/?#]+)/);
   if (httpMatch) {
     return httpMatch[1];
   }
@@ -184,7 +195,7 @@ function resolveRefFromGit(
  * 1. repository 显式提供 → 多仓模式，允许；
  * 2. 扫描根 git remote 与流水线所在仓（平台上下文）不同 → 目标仓模式，允许
  *    （覆盖插件输入全缺省的 GitCode 标准模板）；
- * 3. 任一侧不可判定（remote 缺失 / 平台上下文为空）→ 保守关闭，优先保证单仓 PR 归因正确。
+ * 3. 任一侧不可判定（remote 缺失 / 平台上下文为空或非 owner/repo 形态）→ 保守关闭，优先保证单仓 PR 归因正确。
  * 注意：仅 path 显式不算多仓信号——单仓 monorepo 传 path 时 PR 事件仍须回落平台目标分支。
  */
 function shouldAllowDetachedInference(
@@ -195,7 +206,12 @@ function shouldAllowDetachedInference(
   if (hasExplicitRepository) {
     return true;
   }
-  return !!inferredUrl && !!platformRepo && !isRepoUrlOf(inferredUrl, platformRepo);
+  const repo = String(platformRepo || '').trim();
+  // 平台仓标识必须是 owner/repo 形态；异常形态（如误配完整 URL）视为不可判定，保守关闭
+  if (!/^[^/]+\/[^/]+$/.test(repo)) {
+    return false;
+  }
+  return !!inferredUrl && !isRepoUrlOf(inferredUrl, repo);
 }
 
 /**

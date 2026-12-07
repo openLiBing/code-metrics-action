@@ -58894,8 +58894,9 @@ async function run() {
         const refInput = getInput('ref').trim();
         // path：显式扫描根目录（'./' 与 '.' 归一化为未提供，见 multiRepo.ts 说明）
         const pathInput = normalizePathInput(getInput('path'));
-        // 多仓显式模式判定：repository 或 path 显式提供时成立（插件入口直接可见的多仓信号）
-        const multiRepoMode = !!(repositoryInput || pathInput);
+        // 显式输入判定（仅用于日志/提示，不参与归因门控）：repository 或 path 显式提供时成立。
+        // 注意 path 不是「多仓归因」信号（见 multiRepo.ts shouldAllowDetachedInference：单仓 monorepo 传 path 不算多仓）
+        const explicitInputMode = !!(repositoryInput || pathInput);
         // repository 形态入口校验：只接受完整 git URL 或 owner/name 短写，拼错即失败（避免畸形 URL 延后到上报阶段）
         // 错误信息先剥凭证再 sanitize，防输入内嵌凭证进入日志（Ref #45 #64）
         if (repositoryInput && !isFullGitUrl(repositoryInput) && !isValidRepoShortName(repositoryInput)) {
@@ -58906,13 +58907,28 @@ async function run() {
         if (pathInput) {
             // fail-fast：显式扫描根不存在即失败，不静默回退扫描错误目录（只回显用户输入，不落绝对路径，Ref #60）
             const resolvedScanRoot = path.resolve(pathInput);
-            if (!fs.existsSync(resolvedScanRoot) || !fs.statSync(resolvedScanRoot).isDirectory()) {
+            // stat/realpath 的原生异常可能带 runner 绝对路径（EACCES/ELOOP/TOCTOU），统一转成只含用户输入的提示
+            let scanRootUsable = false;
+            try {
+                scanRootUsable = fs.existsSync(resolvedScanRoot) && fs.statSync(resolvedScanRoot).isDirectory();
+            }
+            catch (e) {
+                scanRootUsable = false;
+            }
+            if (!scanRootUsable) {
                 throw new Error(`path 目录不存在或不是目录: ${sanitize(pathInput)}`);
             }
             // 边界校验：扫描根必须位于工作区内（防 path: '/' 或 '../..' 扫描并上传工作区外文件）
             // realpath 消解符号链接后再比较，避免链接绕过；workspace 根以进程 cwd 为准（CI runner 即工作区）
-            const workspaceRoot = fs.realpathSync(process.cwd());
-            const realScanRoot = fs.realpathSync(resolvedScanRoot);
+            let workspaceRoot = '';
+            let realScanRoot = '';
+            try {
+                workspaceRoot = fs.realpathSync(process.cwd());
+                realScanRoot = fs.realpathSync(resolvedScanRoot);
+            }
+            catch (e) {
+                throw new Error(`path 无法解析（权限不足或符号链接异常）: ${sanitize(pathInput)}`);
+            }
             if (!isWithinWorkspace(realScanRoot, workspaceRoot)) {
                 // 不输出 runner 绝对路径（Ref #60），只提示相对 workspace 的输入值
                 throw new Error(`path 必须位于工作区内（不允许 '../' 或绝对路径越界）: ${sanitize(pathInput)}`);
@@ -58983,11 +58999,11 @@ async function run() {
         }
         // 多仓模式归因可观测性：输入与扫描根不在目标仓时，若 commitId 只能回落平台 sha 须显式提示
         // repository 可能内嵌凭证，先剥凭证再 sanitize（Ref #45 #64）
-        if (multiRepoMode || refInput) {
+        if (explicitInputMode || refInput) {
             core.info(`多仓模式输入: repository=${sanitize(extractCleanGitUrl(repositoryInput)) || '(推断)'} ` +
                 `ref=${sanitize(refInput) || '(推断)'} path=${sanitize(pathInput) || './'}`);
         }
-        if (!gitRoot && (multiRepoMode || refInput)) {
+        if (!gitRoot && (explicitInputMode || refInput)) {
             core.warning('多仓模式未找到扫描根 .git，commitId 将回落平台触发 sha，可能不代表目标仓');
         }
         // git 推断链原始输出采集（决策纯函数在 multiRepo.ts；ref 推断链 = 分支→tag→短sha→平台兜底）
@@ -60654,7 +60670,8 @@ function resolveSourceDir(pathInput) {
  */
 function extractCleanGitUrl(url) {
     const value = String(url || '');
-    return value.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)(?!git@)[^@/]+@/, '$1');
+    // userinfo 段贪婪匹配到最后一个 '@'（密码含未编码 '@' 时也能整段剥除），保留 ssh://git@ 标准用户名
+    return value.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)(?!git@)[^/]*@/, '$1');
 }
 /**
  * 判定 repository 输入是否为完整 git URL（含 scheme:// 或 git@host: scp 语法）。
@@ -60676,8 +60693,15 @@ function isFullGitUrl(input) {
  * 错误延后到上报/OBS 阶段且难以定位，因此在入口 fail-fast。
  */
 function isValidRepoShortName(input) {
-    // 段首禁止 '.'（排除 './x'、'../x' 这类路径写法）；其余字符沿用 owner/name 常见字符集
-    return /^[A-Za-z0-9_-][\w.-]*\/[A-Za-z0-9_-][\w.-]*$/.test(String(input || '').trim());
+    const segments = String(input || '')
+        .trim()
+        .split('/');
+    // 必须恰好 owner/name 两段；段允许以 '.' 开头（如社区健康文件仓 owner/.github），
+    // 但排除 '.'/'..' 路径段与空段（即 './x'、'../x' 这类路径写法在此判非法）
+    if (segments.length !== 2) {
+        return false;
+    }
+    return segments.every((seg) => seg !== '.' && seg !== '..' && /^[A-Za-z0-9._-][\w.-]*$/.test(seg));
 }
 /**
  * 判定 git URL 是否指向指定 owner/repo（用于区分「单仓自扫」与「多仓目标仓」）。
@@ -60717,7 +60741,8 @@ function isWithinWorkspace(resolvedPath, workspaceRoot) {
  */
 function extractHostFromGitUrl(url) {
     const value = String(url || '').trim();
-    const httpMatch = value.match(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/(?:[^@/]+@)?([^/:?#]+)/);
+    // 保留端口（自建 GitCode/GHES 常见 host:port），只剔 userinfo
+    const httpMatch = value.match(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/(?:[^@/]+@)?([^/?#]+)/);
     if (httpMatch) {
         return httpMatch[1];
     }
@@ -60783,14 +60808,19 @@ function resolveRefFromGit(abbrevRef, tagName, shortSha, ciBranch, allowShortSha
  * 1. repository 显式提供 → 多仓模式，允许；
  * 2. 扫描根 git remote 与流水线所在仓（平台上下文）不同 → 目标仓模式，允许
  *    （覆盖插件输入全缺省的 GitCode 标准模板）；
- * 3. 任一侧不可判定（remote 缺失 / 平台上下文为空）→ 保守关闭，优先保证单仓 PR 归因正确。
+ * 3. 任一侧不可判定（remote 缺失 / 平台上下文为空或非 owner/repo 形态）→ 保守关闭，优先保证单仓 PR 归因正确。
  * 注意：仅 path 显式不算多仓信号——单仓 monorepo 传 path 时 PR 事件仍须回落平台目标分支。
  */
 function shouldAllowDetachedInference(hasExplicitRepository, inferredUrl, platformRepo) {
     if (hasExplicitRepository) {
         return true;
     }
-    return !!inferredUrl && !!platformRepo && !isRepoUrlOf(inferredUrl, platformRepo);
+    const repo = String(platformRepo || '').trim();
+    // 平台仓标识必须是 owner/repo 形态；异常形态（如误配完整 URL）视为不可判定，保守关闭
+    if (!/^[^/]+\/[^/]+$/.test(repo)) {
+        return false;
+    }
+    return !!inferredUrl && !isRepoUrlOf(inferredUrl, repo);
 }
 /**
  * 派生上报 commitId：无条件取扫描根（目标仓）git HEAD 真实提交

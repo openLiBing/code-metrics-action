@@ -50,6 +50,8 @@ test('isFullGitUrl：完整 URL（scheme:// 与 git@ scp 语法）与 owner/name
   expect(isFullGitUrl('git' + '@gitcode.com:openlibing/repo-a.git')).toBe(true);
   // 层级更深的地址（GitLab 子组等）同样合法
   expect(isFullGitUrl('https://gitlab.com/group/sub/repo.git')).toBe(true);
+  // 带 userinfo 的完整 URL（拼接书写避免 gitleaks 误报）
+  expect(isFullGitUrl('https://user:pass' + '@gitcode.com/openlibing/repo-a.git')).toBe(true);
   expect(isFullGitUrl('openlibing/repo-a')).toBe(false);
   expect(isFullGitUrl('repo-a')).toBe(false);
   expect(isFullGitUrl('')).toBe(false);
@@ -57,6 +59,8 @@ test('isFullGitUrl：完整 URL（scheme:// 与 git@ scp 语法）与 owner/name
   expect(isFullGitUrl('https://')).toBe(false);
   expect(isFullGitUrl('https://gitcode.com/')).toBe(false);
   expect(isFullGitUrl('https://gitcode.com/openlibing')).toBe(false);
+  // scp 形态同样要求 owner/repo 两段
+  expect(isFullGitUrl('git' + '@gitcode.com:openlibing')).toBe(false);
 });
 
 test('isValidRepoShortName：仅接受 owner/name 两段短写（拼错即入口报错）', () => {
@@ -65,7 +69,10 @@ test('isValidRepoShortName：仅接受 owner/name 两段短写（拼错即入口
   expect(isValidRepoShortName(' owner/name ')).toBe(true);
   expect(isValidRepoShortName('owner')).toBe(false);
   expect(isValidRepoShortName('owner/name/extra')).toBe(false);
+  // 段首允许 '.'（GitHub 社区健康文件仓 owner/.github 是真实仓名），但路径写法仍非法
+  expect(isValidRepoShortName('owner/.github')).toBe(true);
   expect(isValidRepoShortName('./x')).toBe(false);
+  expect(isValidRepoShortName('../x')).toBe(false);
   expect(isValidRepoShortName('https://gitcode.com/o/r.git')).toBe(false);
   expect(isValidRepoShortName('')).toBe(false);
 });
@@ -101,6 +108,10 @@ test('shouldAllowDetachedInference：repository 显式 → 允许；remote 与�
   // 4. 任一侧不可判定 → 保守关闭
   expect(shouldAllowDetachedInference(false, '', platformRepo)).toBe(false);
   expect(shouldAllowDetachedInference(false, 'https://gitcode.com/openlibing/openlibing-cicd.git', '')).toBe(false);
+  // 平台仓标识非 owner/repo 形态（如误配完整 URL）→ 不可判定，保守关闭
+  expect(
+    shouldAllowDetachedInference(false, 'https://gitcode.com/openlibing/openlibing-cicd.git', 'https://gitcode.com/o/r')
+  ).toBe(false);
 });
 
 test('isWithinWorkspace：扫描根必须在工作区内（防 path: / 或 ../.. 越界扫描）', () => {
@@ -117,6 +128,10 @@ test('isWithinWorkspace：扫描根必须在工作区内（防 path: / 或 ../..
 test('extractHostFromGitUrl：从完整 URL 提取 host（短写拼 host 的依据）', () => {
   expect(extractHostFromGitUrl('https://gitcode.com/openlibing/repo-a.git')).toBe('gitcode.com');
   expect(extractHostFromGitUrl('https://github.com/openlibing-test/repo-b.git/')).toBe('github.com');
+  // 自建平台常见 host:port，端口须保留，否则短写拼出的 URL 会指向错误端口
+  expect(extractHostFromGitUrl('https://gitcode.example.net:8443/openlibing/repo-a.git')).toBe(
+    'gitcode.example.net:8443'
+  );
   // 内嵌凭证不影响 host 提取；拼接书写避免 gitleaks 误报
   expect(extractHostFromGitUrl('https://user:pass' + '@gitcode.com/openlibing/repo-a.git')).toBe('gitcode.com');
   expect(extractHostFromGitUrl('git' + '@gitcode.com:openlibing/repo-a.git')).toBe('gitcode.com');
@@ -142,6 +157,10 @@ test('resolveGitUrl：repository 短写形态按扫描根 remote host 拼完整 
   // remote 推断的 host 可用时优先
   expect(resolveGitUrl('openlibing-test/repo-b', 'https://github.com/openlibing-test/other.git', true)).toBe('https://github.com/openlibing-test/repo-b');
   expect(resolveGitUrl('openlibing/repo-a', 'https://gitcode.com/openlibing/other.git', false)).toBe('https://gitcode.com/openlibing/repo-a');
+  // host 带端口时保留端口
+  expect(resolveGitUrl('openlibing/repo-a', 'https://gitcode.example.net:8443/openlibing/other.git', false)).toBe(
+    'https://gitcode.example.net:8443/openlibing/repo-a'
+  );
 });
 
 test('resolveGitUrl：短写 + remote 推断失败时按平台上下文兜底 host（GitHub→github.com，否则 gitcode.com）', () => {
@@ -212,4 +231,8 @@ test('extractCleanGitUrl：剥除 http(s) URL 内嵌 userinfo（repository 显�
   // 拼接书写避免 gitleaks email-address 规则误报（userinfo 用户名并非邮箱）
   expect(extractCleanGitUrl('http://user:pass' + '@gitcode.com/openlibing/repo-a.git')).toBe('http://gitcode.com/openlibing/repo-a.git');
   expect(extractCleanGitUrl('https://pat' + '@gitcode.com/openlibing/repo-b.git')).toBe('https://gitcode.com/openlibing/repo-b.git');
+  // 密码含未编码 '@' 时按最后一个 '@' 整段剥除，不得残留 userinfo 片段
+  expect(extractCleanGitUrl('https://user:p' + '@ss' + '@gitcode.com/openlibing/repo-a.git')).toBe(
+    'https://gitcode.com/openlibing/repo-a.git'
+  );
 });
