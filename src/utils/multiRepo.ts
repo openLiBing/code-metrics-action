@@ -13,13 +13,19 @@ const path = require('path');
 
 /**
  * 派生扫描根目录：
- * 1. scan-root 非空 → 原样返回（显式覆盖，目录存在性校验由调用方 fail-fast）；
+ * 1. scan-root 非空（'./' 与 '.' 视同未提供，见下方说明）→ 原样返回（显式覆盖，目录存在性校验由调用方 fail-fast）；
  * 2. repo-url 非空  → basename(repo-url) 去 .git 后缀（= 模板 checkout path 仓名约定，零配置）；
  * 3. 两者均空      → './'（单仓既有行为，工作区根）。
+ *
+ * './' 视同未提供的原因（2026-12-07 GitCode E2E 实测）：GitCode runner 会把 action.yml 声明的
+ * default 注入 INPUT_* 环境变量（GitHub 不注入）；若 scan-root 带 default './'，未传该输入时
+ * 会收到字面量 './'，短路 repo-url 派生链。'./' 本身就是派生链的兜底值而非有效覆盖值，
+ * 归一化后即使平台（或用户残留配置）注入 './' 也不影响派生。action.yml 侧已同步移除 default。
  */
 function resolveSourceDir(scanRootInput: string, repoUrlInput: string) {
   const scanRoot = String(scanRootInput || '').trim();
-  if (scanRoot) {
+  // './' 与 '.' 是派生链自身的兜底值，显式传入等价于未覆盖
+  if (scanRoot && scanRoot !== './' && scanRoot !== '.') {
     return scanRoot;
   }
   const repoUrl = String(repoUrlInput || '').trim();

@@ -21,6 +21,15 @@ test('resolveSourceDir：scan-root 缺省 + repo-url 非空时派生 basename �
   expect(resolveSourceDir('', 'git' + '@gitcode.com:openlibing/repo-d.git')).toBe('repo-d');
 });
 
+test('resolveSourceDir：scan-root 为 ./ 或 . 时视同未提供（GitCode 注入 action.yml default 的场景，不短路 repo-url 派生）', () => {
+  // 2026-12-07 GitCode E2E 实测：GitCode runner 把 action.yml default 注入 INPUT_* env，
+  // scan-root 若声明 default './'，未传时收到字面量 './' 会短路派生链（GitHub 不注入 default）
+  expect(resolveSourceDir('./', 'https://gitcode.com/openlibing/repo-a.git')).toBe('repo-a');
+  expect(resolveSourceDir(' . ', 'https://gitcode.com/openlibing/repo-b.git')).toBe('repo-b');
+  // repo-url 也为空时保持单仓既有行为
+  expect(resolveSourceDir('./', '')).toBe('./');
+});
+
 test('resolveSourceDir：repo-url basename 异常（纯空白 / 空）回落 ./（单仓既有行为）', () => {
   // 裸仓名 / owner-repo 简写按 basename 派生（与完整 URL 同语义），格式约束在 workflow 配置层不在插件层
   expect(resolveSourceDir('', '  ')).toBe('./');

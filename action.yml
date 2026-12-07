@@ -78,7 +78,7 @@ inputs:
   scan-root:
     description: "源码扫描根目录，相对 workspace 的路径（多仓批量模式目标仓 checkout 到子目录时使用）。缺省派生：repo-url 非空时 = basename(repo-url) 去 .git 后缀（与模板 checkout path 仓名约定一致，标准多仓模板零配置）；repo-url 为空时 = ./（单仓既有行为）。目录不存在即报错，不静默扫描错误目录"
     required: false
-    default: "./"
+    default: ""
     layout:
       type: "input"
       label: "扫描根目录（多仓模式）"
