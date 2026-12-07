@@ -16,6 +16,7 @@ const {
   extractHostFromGitUrl,
   resolveGitUrl,
   resolveRefFromGit,
+  shouldAllowDetachedInference,
   deriveCommitId
 } = require('../src/utils/multiRepo');
 
@@ -47,9 +48,15 @@ test('isFullGitUrl：完整 URL（scheme:// 与 git@ scp 语法）与 owner/name
   expect(isFullGitUrl('http://gitcode.com/openlibing/repo-a')).toBe(true);
   // 拼接书写避免 gitleaks email-address 规则误报（git@ 主机用户名并非邮箱）
   expect(isFullGitUrl('git' + '@gitcode.com:openlibing/repo-a.git')).toBe(true);
+  // 层级更深的地址（GitLab 子组等）同样合法
+  expect(isFullGitUrl('https://gitlab.com/group/sub/repo.git')).toBe(true);
   expect(isFullGitUrl('openlibing/repo-a')).toBe(false);
   expect(isFullGitUrl('repo-a')).toBe(false);
   expect(isFullGitUrl('')).toBe(false);
+  // 残缺 URL（无 host / 无 owner/repo 段）必须在入口判非法，避免原样进入上报
+  expect(isFullGitUrl('https://')).toBe(false);
+  expect(isFullGitUrl('https://gitcode.com/')).toBe(false);
+  expect(isFullGitUrl('https://gitcode.com/openlibing')).toBe(false);
 });
 
 test('isValidRepoShortName：仅接受 owner/name 两段短写（拼错即入口报错）', () => {
@@ -70,12 +77,30 @@ test('isRepoUrlOf：判定 git URL 是否指向指定 owner/repo（单仓自扫 
   expect(isRepoUrlOf('https://gitcode.com/openlibing-test/metrics-a.git', repo)).toBe(true);
   expect(isRepoUrlOf('ssh://git@gitcode.com/openlibing-test/metrics-a.git', repo)).toBe(true);
   expect(isRepoUrlOf('git@github.com:openlibing-test/metrics-a.git', repo)).toBe(true);
-  // 内嵌凭证、大小写、尾部斜杠均不影响判定
-  expect(isRepoUrlOf('https://user:pass@github.com/OpenLibing-Test/Metrics-A.git', repo)).toBe(true);
+  // 内嵌凭证、大小写、尾部斜杠均不影响判定（拼接书写避免 gitleaks email-address 规则误报）
+  expect(isRepoUrlOf('https://user:pass' + '@github.com/OpenLibing-Test/Metrics-A.git', repo)).toBe(true);
   // 不同仓 / 平台上下文缺失
   expect(isRepoUrlOf('https://github.com/openlibing-test/other', repo)).toBe(false);
   expect(isRepoUrlOf('https://github.com/openlibing-test/metrics-a', '')).toBe(false);
   expect(isRepoUrlOf('', repo)).toBe(false);
+});
+
+test('shouldAllowDetachedInference：repository 显式 → 允许；remote 与平台仓不同 → 允许；其余保守关闭', () => {
+  const platformRepo = 'openlibing-test/security-scan-test';
+  // 1. repository 显式提供：多仓模式（即使 remote 缺失或同仓）
+  expect(shouldAllowDetachedInference(true, '', '')).toBe(true);
+  expect(shouldAllowDetachedInference(true, 'https://gitcode.com/o/r.git', platformRepo)).toBe(true);
+  // 2. 插件输入全缺省 + 扫描根 remote 是目标仓（≠ 流水线所在仓）：目标仓模式
+  expect(
+    shouldAllowDetachedInference(false, 'https://gitcode.com/openlibing/openlibing-cicd.git', platformRepo)
+  ).toBe(true);
+  // 3. 单仓自扫（remote 即平台仓）：关闭，保证 PR 事件回落平台目标分支
+  expect(
+    shouldAllowDetachedInference(false, 'https://gitcode.com/openlibing-test/security-scan-test.git', platformRepo)
+  ).toBe(false);
+  // 4. 任一侧不可判定 → 保守关闭
+  expect(shouldAllowDetachedInference(false, '', platformRepo)).toBe(false);
+  expect(shouldAllowDetachedInference(false, 'https://gitcode.com/openlibing/openlibing-cicd.git', '')).toBe(false);
 });
 
 test('isWithinWorkspace：扫描根必须在工作区内（防 path: / 或 ../.. 越界扫描）', () => {
@@ -142,9 +167,16 @@ test('resolveRefFromGit：commit 形态（多仓显式模式 detached 无 tag �
   expect(resolveRefFromGit('HEAD', 'v1.0.7', '6e6b19f', 'main', true)).toBe('v1.0.7');
 });
 
-test('resolveRefFromGit：单仓模式（allow=false）detached HEAD 回落平台分支，保持 v1.0.6 行为', () => {
+test('resolveRefFromGit：tag 归因不受门控（保持 v1.0.6：detached 有精确 tag 时上报 tag）', () => {
+  // v1.0.6 实际逻辑：detached 时 describe --exact-match 命中即用 tag；该行为不能被多仓门控关闭，
+  // 否则单仓 tag 触发的扫描会从 tag 名回退为平台分支，属归因回归
+  expect(resolveRefFromGit('HEAD', 'v1.0.7', '', 'main')).toBe('v1.0.7');
+  expect(resolveRefFromGit('HEAD', 'v1.0.7', '6e6b19f', 'main', false)).toBe('v1.0.7');
+});
+
+test('resolveRefFromGit：单仓模式（allowShortSha=false）detached 无 tag 回落平台分支，保持 v1.0.6 行为', () => {
   // GitHub/GitCode pull_request 检出 merge commit（detached、无 tag）：不得把 branchName 静默改为短 sha
-  expect(resolveRefFromGit('HEAD', 'v1.0.7', '6e6b19f', 'main')).toBe('main');
+  expect(resolveRefFromGit('HEAD', '', '6e6b19f', 'main')).toBe('main');
   expect(resolveRefFromGit('HEAD', '', '6e6b19f', 'main', false)).toBe('main');
 });
 
