@@ -193,7 +193,7 @@ jobs:
         - name: parse-repos
           id: parse
           run: |
-            MATRIX=$(node -e "const cfg=require('./scan-config/repos.json'); const re=/^https:\/\/[\w.-]+\/[\w.-]+\/[\w.-]+\.git$/, br=/^[\w.\/-]+$/; cfg.repos.forEach(r=>{if(!re.test(r.repo)||!br.test(r.branch)) throw new Error('invalid repo/branch: '+JSON.stringify(r))}); const name=r=>r.repo.split('/').pop().replace(/\.git$/,''); process.stdout.write(JSON.stringify({include:cfg.repos.map(r=>({repo_name:name(r), repository:r.repo.replace(/^https:\/\/[^\/]+\//,'').replace(/\.git$/,''), ref:r.branch}))}))")
+            MATRIX=$(node -e "const cfg=require('./scan-config/repos.json'); const re=/^https:\/\/[\w.-]+\/[\w.-]+\/[\w.-]+\.git$/, br=/^[\w.\/-]+$/; if(!cfg.repos.length) throw new Error('repos.json is empty'); cfg.repos.forEach(r=>{if(!re.test(r.repo)||!br.test(r.branch)) throw new Error('invalid repo/branch: '+JSON.stringify(r))}); const name=r=>r.repo.split('/').pop().replace(/\.git$/,''); process.stdout.write(JSON.stringify(cfg.repos.map(r=>({repo_name:name(r), repository:r.repo.replace(/^https:\/\/[^\/]+\//,'').replace(/\.git$/,''), ref:r.branch}))))")
             echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
     metrics-scan:
       needs: setup
@@ -201,7 +201,8 @@ jobs:
       name: scan-${{ matrix.repo_name }} # GitHub 支持 name 表达式（GitCode 禁止），只展示仓名
       strategy:
         fail-fast: false
-        matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
+        matrix:
+          include: ${{ fromJSON(needs.setup.outputs.matrix) }} # 裸数组直接挂 include，无需 {"include": ...} 包装
       steps:
         - name: checkout-target # actions/checkout 只接受 owner/name 短写（完整 URL 会失败），由 setup 派生
           uses: actions/checkout@v4
@@ -228,7 +229,7 @@ jobs:
   }
   ```
 
-  说明：setup 把完整 URL 派生为 `repository` 短写（`owner/name`）与 `repo_name`（展示名），以同时满足 actions/checkout（只吃短写）与插件（短写拼 host）两方口径。正式版本假设**插件仓为公开仓**——`uses: openlibing/code-metrics-action@v1.0.7` 远程引用，目标仓不传 `path`（落工作区根 `./`），插件三输入全缺省，步骤链与 GitCode 版同形。若插件仓为私有仓（GitHub 不允许跨仓远程引用私有 action），需先 checkout 到子目录再本地 `uses: ./.xxx`，此时目标仓必须检出到另一子目录并显式传 `path`（否则插件源码会被计入扫描），属非默认形态。
+  说明：setup 把完整 URL 派生为 `repository` 短写（`owner/name`）与 `repo_name`（展示名），以同时满足 actions/checkout（只吃短写）与插件（短写拼 host）两方口径。setup 输出的是**条目数组**，scan job 用 `matrix.include: ${{ fromJSON(...) }}` 直接消费——数组不能整体赋给 `matrix`（`matrix` 必须是映射），挂到 `include` 键上即可免去 `{"include": ...}` 包装。正式版本假设**插件仓为公开仓**——`uses: openlibing/code-metrics-action@v1.0.7` 远程引用，目标仓不传 `path`（落工作区根 `./`），插件三输入全缺省，步骤链与 GitCode 版同形。若插件仓为私有仓（GitHub 不允许跨仓远程引用私有 action），需先 checkout 到子目录再本地 `uses: ./.xxx`，此时目标仓必须检出到另一子目录并显式传 `path`（否则插件源码会被计入扫描），属非默认形态。
 
 **平台约束**：服务端按**分支**注册扫描记录——`ref` 为 tag 或 commitId 时，checkout 与插件归因字段（gitUrl / branchName / commitId）均正确，但上报会收到「当前分支未录入平台」提示、不新建记录；需按 tag/commit 维度归档时请先在平台建立对应分支视图。
 
