@@ -11,6 +11,7 @@ const {
   extractCleanGitUrl,
   isFullGitUrl,
   isValidRepoShortName,
+  isRepoUrlOf,
   isWithinWorkspace,
   extractHostFromGitUrl,
   resolveGitUrl,
@@ -60,6 +61,21 @@ test('isValidRepoShortName：仅接受 owner/name 两段短写（拼错即入口
   expect(isValidRepoShortName('./x')).toBe(false);
   expect(isValidRepoShortName('https://gitcode.com/o/r.git')).toBe(false);
   expect(isValidRepoShortName('')).toBe(false);
+});
+
+test('isRepoUrlOf：判定 git URL 是否指向指定 owner/repo（单仓自扫 vs 多仓目标仓判别）', () => {
+  const repo = 'openlibing-test/metrics-a';
+  expect(isRepoUrlOf('https://github.com/openlibing-test/metrics-a', repo)).toBe(true);
+  expect(isRepoUrlOf('https://github.com/openlibing-test/metrics-a.git', repo)).toBe(true);
+  expect(isRepoUrlOf('https://gitcode.com/openlibing-test/metrics-a.git', repo)).toBe(true);
+  expect(isRepoUrlOf('ssh://git@gitcode.com/openlibing-test/metrics-a.git', repo)).toBe(true);
+  expect(isRepoUrlOf('git@github.com:openlibing-test/metrics-a.git', repo)).toBe(true);
+  // 内嵌凭证、大小写、尾部斜杠均不影响判定
+  expect(isRepoUrlOf('https://user:pass@github.com/OpenLibing-Test/Metrics-A.git', repo)).toBe(true);
+  // 不同仓 / 平台上下文缺失
+  expect(isRepoUrlOf('https://github.com/openlibing-test/other', repo)).toBe(false);
+  expect(isRepoUrlOf('https://github.com/openlibing-test/metrics-a', '')).toBe(false);
+  expect(isRepoUrlOf('', repo)).toBe(false);
 });
 
 test('isWithinWorkspace：扫描根必须在工作区内（防 path: / 或 ../.. 越界扫描）', () => {

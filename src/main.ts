@@ -11,6 +11,7 @@ const {
   extractCleanGitUrl,
   isFullGitUrl,
   isValidRepoShortName,
+  isRepoUrlOf,
   isWithinWorkspace,
   resolveGitUrl,
   resolveRefFromGit,
@@ -125,9 +126,7 @@ async function run() {
     const refInput = getInput('ref').trim();
     // path：显式扫描根目录（'./' 与 '.' 归一化为未提供，见 multiRepo.ts 说明）
     const pathInput = normalizePathInput(getInput('path'));
-    // 多仓显式模式判定：repository 或 path 显式提供时成立。
-    // 决定 detached HEAD 是否允许 tag/短 sha 归因——单仓模式（两者都缺省）须保持 v1.0.6 平台分支兜底，
-    // 否则 GitHub/GitCode pull_request 检出 merge commit（detached、无 tag）会把 branchName 静默改为短 sha
+    // 多仓显式模式判定：repository 或 path 显式提供时成立（插件入口直接可见的多仓信号）
     const multiRepoMode = !!(repositoryInput || pathInput);
 
     // repository 形态入口校验：只接受完整 git URL 或 owner/name 短写，拼错即失败（避免畸形 URL 延后到上报阶段）
@@ -251,8 +250,17 @@ async function run() {
         }
       }
     }
-    // 推断链决策：分支名 → tag 名 → 短 sha（仅多仓显式模式）→ 平台上下文分支兜底（单仓既有链路保留）
-    branchName = resolveRefFromGit(abbrevRef, tagName, shortSha, ciBranch, multiRepoMode);
+    // 单仓自扫判定：扫描根 remote 即流水线所在仓（平台上下文 ATOMGIT_REPOSITORY / GITHUB_REPOSITORY）。
+    // 决定 detached HEAD 是否允许 tag/短 sha 归因——单仓 PR 事件检出 merge commit（detached、无 tag）时
+    // 必须保持 v1.0.6 平台目标分支兜底；而多仓标准模板（插件输入全缺省、checkout 目标仓到工作区根）remote 不同，允许归因。
+    // 平台上下文取不到或 remote 缺失时退回 multiRepoMode 判定（保守：单仓不力启用短 sha）
+    const platformRepo = IS_GITHUB
+      ? ciEnv('repository')
+      : String(process.env.ATOMGIT_REPOSITORY || process.env.ATOMGIT_REPO || '').trim();
+    const allowDetachedInference =
+      multiRepoMode || (!!gitUrl && !!platformRepo && !isRepoUrlOf(gitUrl, platformRepo));
+    // 推断链决策：分支名 → tag 名 → 短 sha（仅多仓/目标仓模式）→ 平台上下文分支兜底（单仓既有链路保留）
+    branchName = resolveRefFromGit(abbrevRef, tagName, shortSha, ciBranch, allowDetachedInference);
     // repository 显式覆盖（完整 URL 归一化 / owner/name 短写拼 host），非空时优先于推断
     gitUrl = resolveGitUrl(repositoryInput, gitUrl, IS_GITHUB);
     // GitHub 兜底：git 命令不可用时（如浅克隆异常），用平台上下文拼仓库地址（仅推断模式）

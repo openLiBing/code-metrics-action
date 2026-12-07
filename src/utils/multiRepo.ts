@@ -60,6 +60,28 @@ function isValidRepoShortName(input: string) {
 }
 
 /**
+ * 判定 git URL 是否指向指定 owner/repo（用于区分「单仓自扫」与「多仓目标仓」）。
+ * 兼容 https://host/owner/repo(.git)、ssh://git@host/owner/repo、git@host:owner/repo 形态，
+ * 忽略内嵌凭证、尾部斜杠、`.git` 后缀与大小写。
+ */
+function isRepoUrlOf(url: string, ownerRepo: string) {
+  const repo = String(ownerRepo || '')
+    .trim()
+    .replace(/^\/+|\/+$/g, '')
+    .replace(/\.git$/i, '');
+  if (!repo) {
+    return false;
+  }
+  const value = extractCleanGitUrl(String(url || '').trim())
+    .replace(/\/+$/, '')
+    .replace(/\.git$/i, '');
+  const scp = value.match(/^git@[^/:?#]+:(.+)$/);
+  const http = value.match(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/]+\/(.+)$/);
+  const pathPart = scp ? scp[1] : http ? http[1] : '';
+  return pathPart.toLowerCase() === repo.toLowerCase();
+}
+
+/**
  * 判定路径是否位于工作区内（扫描根边界校验，防 path: '/' 或 '../..' 扫描工作区外文件）。
  * 基于 path.relative 判断，避免 `/ws-evil` 被 `/ws` 前缀匹配误放行；调用方须先 realpath 消解符号链接。
  */
@@ -162,6 +184,7 @@ module.exports = {
   extractCleanGitUrl,
   isFullGitUrl,
   isValidRepoShortName,
+  isRepoUrlOf,
   isWithinWorkspace,
   extractHostFromGitUrl,
   resolveGitUrl,

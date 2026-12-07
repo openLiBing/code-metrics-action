@@ -58795,7 +58795,7 @@ const fs = __nccwpck_require__(9896);
 const os = __nccwpck_require__(857);
 const { execSync, execFile, execFileSync } = __nccwpck_require__(5317);
 const { sanitize } = __nccwpck_require__(3262);
-const { normalizePathInput, resolveSourceDir, extractCleanGitUrl, isFullGitUrl, isValidRepoShortName, isWithinWorkspace, resolveGitUrl, resolveRefFromGit, deriveCommitId } = __nccwpck_require__(3316);
+const { normalizePathInput, resolveSourceDir, extractCleanGitUrl, isFullGitUrl, isValidRepoShortName, isRepoUrlOf, isWithinWorkspace, resolveGitUrl, resolveRefFromGit, deriveCommitId } = __nccwpck_require__(3316);
 const { IS_GITHUB, ciEnv, resolveCiBranch, resolveRepoUrlFromEnv, setCiOutput } = __nccwpck_require__(42);
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 const summary_1 = __nccwpck_require__(8633);
@@ -58893,9 +58893,7 @@ async function run() {
         const refInput = getInput('ref').trim();
         // path：显式扫描根目录（'./' 与 '.' 归一化为未提供，见 multiRepo.ts 说明）
         const pathInput = normalizePathInput(getInput('path'));
-        // 多仓显式模式判定：repository 或 path 显式提供时成立。
-        // 决定 detached HEAD 是否允许 tag/短 sha 归因——单仓模式（两者都缺省）须保持 v1.0.6 平台分支兜底，
-        // 否则 GitHub/GitCode pull_request 检出 merge commit（detached、无 tag）会把 branchName 静默改为短 sha
+        // 多仓显式模式判定：repository 或 path 显式提供时成立（插件入口直接可见的多仓信号）
         const multiRepoMode = !!(repositoryInput || pathInput);
         // repository 形态入口校验：只接受完整 git URL 或 owner/name 短写，拼错即失败（避免畸形 URL 延后到上报阶段）
         if (repositoryInput && !isFullGitUrl(repositoryInput) && !isValidRepoShortName(repositoryInput)) {
@@ -59018,8 +59016,16 @@ async function run() {
                 }
             }
         }
-        // 推断链决策：分支名 → tag 名 → 短 sha（仅多仓显式模式）→ 平台上下文分支兜底（单仓既有链路保留）
-        branchName = resolveRefFromGit(abbrevRef, tagName, shortSha, ciBranch, multiRepoMode);
+        // 单仓自扫判定：扫描根 remote 即流水线所在仓（平台上下文 ATOMGIT_REPOSITORY / GITHUB_REPOSITORY）。
+        // 决定 detached HEAD 是否允许 tag/短 sha 归因——单仓 PR 事件检出 merge commit（detached、无 tag）时
+        // 必须保持 v1.0.6 平台目标分支兜底；而多仓标准模板（插件输入全缺省、checkout 目标仓到工作区根）remote 不同，允许归因。
+        // 平台上下文取不到或 remote 缺失时退回 multiRepoMode 判定（保守：单仓不力启用短 sha）
+        const platformRepo = IS_GITHUB
+            ? ciEnv('repository')
+            : String(process.env.ATOMGIT_REPOSITORY || process.env.ATOMGIT_REPO || '').trim();
+        const allowDetachedInference = multiRepoMode || (!!gitUrl && !!platformRepo && !isRepoUrlOf(gitUrl, platformRepo));
+        // 推断链决策：分支名 → tag 名 → 短 sha（仅多仓/目标仓模式）→ 平台上下文分支兜底（单仓既有链路保留）
+        branchName = resolveRefFromGit(abbrevRef, tagName, shortSha, ciBranch, allowDetachedInference);
         // repository 显式覆盖（完整 URL 归一化 / owner/name 短写拼 host），非空时优先于推断
         gitUrl = resolveGitUrl(repositoryInput, gitUrl, IS_GITHUB);
         // GitHub 兜底：git 命令不可用时（如浅克隆异常），用平台上下文拼仓库地址（仅推断模式）
@@ -60660,6 +60666,27 @@ function isValidRepoShortName(input) {
     return /^[A-Za-z0-9_-][\w.-]*\/[A-Za-z0-9_-][\w.-]*$/.test(String(input || '').trim());
 }
 /**
+ * 判定 git URL 是否指向指定 owner/repo（用于区分「单仓自扫」与「多仓目标仓」）。
+ * 兼容 https://host/owner/repo(.git)、ssh://git@host/owner/repo、git@host:owner/repo 形态，
+ * 忽略内嵌凭证、尾部斜杠、`.git` 后缀与大小写。
+ */
+function isRepoUrlOf(url, ownerRepo) {
+    const repo = String(ownerRepo || '')
+        .trim()
+        .replace(/^\/+|\/+$/g, '')
+        .replace(/\.git$/i, '');
+    if (!repo) {
+        return false;
+    }
+    const value = extractCleanGitUrl(String(url || '').trim())
+        .replace(/\/+$/, '')
+        .replace(/\.git$/i, '');
+    const scp = value.match(/^git@[^/:?#]+:(.+)$/);
+    const http = value.match(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/]+\/(.+)$/);
+    const pathPart = scp ? scp[1] : http ? http[1] : '';
+    return pathPart.toLowerCase() === repo.toLowerCase();
+}
+/**
  * 判定路径是否位于工作区内（扫描根边界校验，防 path: '/' 或 '../..' 扫描工作区外文件）。
  * 基于 path.relative 判断，避免 `/ws-evil` 被 `/ws` 前缀匹配误放行；调用方须先 realpath 消解符号链接。
  */
@@ -60751,6 +60778,7 @@ module.exports = {
     extractCleanGitUrl,
     isFullGitUrl,
     isValidRepoShortName,
+    isRepoUrlOf,
     isWithinWorkspace,
     extractHostFromGitUrl,
     resolveGitUrl,
