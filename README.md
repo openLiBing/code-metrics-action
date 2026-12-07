@@ -193,7 +193,7 @@ jobs:
         - name: parse-repos
           id: parse
           run: |
-            MATRIX=$(node -e "const cfg=require('./scan-config/repos.json'); const re=/^https:\/\/[\w.-]+\/[\w.-]+\/[\w.-]+\.git$/, br=/^[\w.\/-]+$/; if(!cfg.repos.length) throw new Error('repos.json is empty'); cfg.repos.forEach(r=>{if(!re.test(r.repo)||!br.test(r.branch)) throw new Error('invalid repo/branch: '+JSON.stringify(r))}); const name=r=>r.repo.split('/').pop().replace(/\.git$/,''); process.stdout.write(JSON.stringify(cfg.repos.map(r=>({repo_name:name(r), repository:r.repo.replace(/^https:\/\/[^\/]+\//,'').replace(/\.git$/,''), ref:r.branch}))))")
+            MATRIX=$(node -e "const cfg=require('./scan-config/repos.json'); const re=/^[\w.-]+\/[\w.-]+$/, br=/^[\w.\/-]+$/; if(!cfg.repos.length) throw new Error('repos.json is empty'); cfg.repos.forEach(r=>{if(!re.test(r.repository)||!br.test(r.ref)) throw new Error('invalid repository/ref: '+JSON.stringify(r))}); process.stdout.write(JSON.stringify(cfg.repos.map(r=>({repo_name:r.repository.split('/').pop(), repository:r.repository, ref:r.ref}))))")
             echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
     metrics-scan:
       needs: setup
@@ -204,7 +204,7 @@ jobs:
         matrix:
           include: ${{ fromJSON(needs.setup.outputs.matrix) }} # 裸数组直接挂 include，无需 {"include": ...} 包装
       steps:
-        - name: checkout-target # actions/checkout 只接受 owner/name 短写（完整 URL 会失败），由 setup 派生
+        - name: checkout-target # repos.json 直存 owner/name 短写，setup 仅派生 repo_name 展示名
           uses: actions/checkout@v4
           with:
             repository: ${{ matrix.repository }}
@@ -216,20 +216,20 @@ jobs:
           # 插件输入全缺省：gitUrl / branchName / commitId 从扫描根 git 元数据推断即目标仓（与 GitCode 版一致）
   ```
 
-  配套 `scan-config/repos.json`（`repo` 存完整 URL，`branch` 支持分支 / tag / commitId；setup 派生 `repository` 短写与 `repo_name` 展示名）：
+  配套 `scan-config/repos.json`（字段与 checkout 步骤键名一致：`repository` 存 `owner/name` 短写，`ref` 支持分支 / tag / commitId；setup 仅派生 `repo_name` 展示名）：
 
   ```json
   {
     "repos": [
       {
-        "repo": "https://github.com/openlibing/openlibing-cicd.git",
-        "branch": "master"
+        "repository": "openlibing/openlibing-cicd",
+        "ref": "master"
       }
     ]
   }
   ```
 
-  说明：setup 把完整 URL 派生为 `repository` 短写（`owner/name`）与 `repo_name`（展示名），以同时满足 actions/checkout（只吃短写）与插件（短写拼 host）两方口径。setup 输出的是**条目数组**，scan job 用 `matrix.include: ${{ fromJSON(...) }}` 直接消费——数组不能整体赋给 `matrix`（`matrix` 必须是映射），挂到 `include` 键上即可免去 `{"include": ...}` 包装。正式版本假设**插件仓为公开仓**——`uses: openlibing/code-metrics-action@v1.0.7` 远程引用，目标仓不传 `path`（落工作区根 `./`），插件三输入全缺省，步骤链与 GitCode 版同形。若插件仓为私有仓（GitHub 不允许跨仓远程引用私有 action），需先 checkout 到子目录再本地 `uses: ./.xxx`，此时目标仓必须检出到另一子目录并显式传 `path`（否则插件源码会被计入扫描），属非默认形态。
+  说明：`repos.json` 条目直接使用 `repository` / `ref`（与 `actions/checkout` 的 `with` 键同名，可逐字段透传），`repository` 填 `owner/name` 短写（`actions/checkout` 只接受短写，完整 URL 会失败），setup 仅派生 `repo_name` 展示名。setup 输出的是**条目数组**，scan job 用 `matrix.include: ${{ fromJSON(...) }}` 直接消费——数组不能整体赋给 `matrix`（`matrix` 必须是映射），挂到 `include` 键上即可免去 `{"include": ...}` 包装。正式版本假设**插件仓为公开仓**——`uses: openlibing/code-metrics-action@v1.0.7` 远程引用，目标仓不传 `path`（落工作区根 `./`），插件三输入全缺省，步骤链与 GitCode 版同形。若插件仓为私有仓（GitHub 不允许跨仓远程引用私有 action），需先 checkout 到子目录再本地 `uses: ./.xxx`，此时目标仓必须检出到另一子目录并显式传 `path`（否则插件源码会被计入扫描），属非默认形态。
 
 **平台约束**：服务端按**分支**注册扫描记录——`ref` 为 tag 或 commitId 时，checkout 与插件归因字段（gitUrl / branchName / commitId）均正确，但上报会收到「当前分支未录入平台」提示、不新建记录；需按 tag/commit 维度归档时请先在平台建立对应分支视图。
 
