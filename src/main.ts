@@ -259,7 +259,7 @@ async function run() {
         try {
           tagName = execSync('git describe --tags --exact-match', { encoding: 'utf8', cwd: gitCwd }).trim();
         } catch (e: any) {
-          core.warning(`当前为 detached HEAD 且无精确匹配 tag（${e.message}），尝试短 sha 归因`);
+          core.warning(`当前为 detached HEAD 且无精确匹配 tag（${e.message}），采集短 sha 备用`);
         }
         if (!tagName) {
           try {

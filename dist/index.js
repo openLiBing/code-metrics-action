@@ -59024,7 +59024,7 @@ async function run() {
                     tagName = execSync('git describe --tags --exact-match', { encoding: 'utf8', cwd: gitCwd }).trim();
                 }
                 catch (e) {
-                    core.warning(`当前为 detached HEAD 且无精确匹配 tag（${e.message}），尝试短 sha 归因`);
+                    core.warning(`当前为 detached HEAD 且无精确匹配 tag（${e.message}），采集短 sha 备用`);
                 }
                 if (!tagName) {
                     try {
@@ -60808,7 +60808,7 @@ function resolveRefFromGit(abbrevRef, tagName, shortSha, ciBranch, allowShortSha
  * 1. repository 显式提供 → 多仓模式，允许；
  * 2. 扫描根 git remote 与流水线所在仓（平台上下文）不同 → 目标仓模式，允许
  *    （覆盖插件输入全缺省的 GitCode 标准模板）；
- * 3. 任一侧不可判定（remote 缺失 / 平台上下文为空或非 owner/repo 形态）→ 保守关闭，优先保证单仓 PR 归因正确。
+ * 3. 任一侧不可判定（remote 缺失或非标准 git URL / 平台上下文为空或非 owner/repo 形态）→ 保守关闭，优先保证单仓 PR 归因正确。
  * 注意：仅 path 显式不算多仓信号——单仓 monorepo 传 path 时 PR 事件仍须回落平台目标分支。
  */
 function shouldAllowDetachedInference(hasExplicitRepository, inferredUrl, platformRepo) {
@@ -60820,7 +60820,9 @@ function shouldAllowDetachedInference(hasExplicitRepository, inferredUrl, platfo
     if (!/^[^/]+\/[^/]+$/.test(repo)) {
         return false;
     }
-    return !!inferredUrl && !isRepoUrlOf(inferredUrl, repo);
+    // remote 必须是可解析的 git URL 才可与平台仓比较；本地路径 / file:// / 非标准 scp 等
+    // 不可解析值一律视为不可判定，保守关闭（否则 isRepoUrlOf 恒 false 会 fail-open 放开短 sha 归因）
+    return isFullGitUrl(inferredUrl) && !isRepoUrlOf(inferredUrl, repo);
 }
 /**
  * 派生上报 commitId：无条件取扫描根（目标仓）git HEAD 真实提交

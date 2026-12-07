@@ -112,6 +112,12 @@ test('shouldAllowDetachedInference：repository 显式 → 允许；remote 与�
   expect(
     shouldAllowDetachedInference(false, 'https://gitcode.com/openlibing/openlibing-cicd.git', 'https://gitcode.com/o/r')
   ).toBe(false);
+  // remote 非标准 git URL（本地路径 / file:// / 非 git@ scp）→ 不可判定，保守关闭（防 fail-open）
+  expect(shouldAllowDetachedInference(false, '/ws/repo-a', platformRepo)).toBe(false);
+  expect(shouldAllowDetachedInference(false, 'file:///ws/repo-a', platformRepo)).toBe(false);
+  expect(shouldAllowDetachedInference(false, 'deploy' + '@gitcode.com:openlibing/repo-a.git', platformRepo)).toBe(
+    false
+  );
 });
 
 test('isWithinWorkspace：扫描根必须在工作区内（防 path: / 或 ../.. 越界扫描）', () => {
