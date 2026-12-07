@@ -64,7 +64,7 @@ inputs:
       validation:
         required_message: ""
   ref:
-    description: "扫描目标仓引用（与 checkout 参数同名，支持分支 / tag / commitId 三形态）。非空时上报 branchName 使用该值，优先级最高（并短路 git 推断）。缺省推断链：分支名 → detached 精确匹配 tag 名（始终启用，保持 v1.0.6 行为）→ 短 sha（commitId 形态，仅多仓/目标仓模式）→ 平台分支兜底。多仓/目标仓模式 = repository 显式提供，或扫描根 git remote 与流水线所在仓不同；仅 path 显式不算。单仓自扫 detached HEAD 无精确 tag 时保持平台目标分支兜底（v1.0.6 行为）"
+    description: "扫描目标仓引用（与 checkout 参数同名，支持分支 / tag / commitId 三形态）。非空时上报 branchName 使用该值，优先级最高（并短路 git 推断）。缺省推断链：分支名 → detached 精确匹配 tag 名（始终启用，保持 v1.0.6 行为）→ 短 sha（commitId 形态，仅多仓/目标仓模式）→ 平台分支兜底。多仓/目标仓模式 = repository 显式提供，或扫描根 git remote 可解析为完整 URL 且与流水线所在仓不同；仅 path 显式不算，remote 不可解析（本地路径 / file:// 等）或平台仓标识非 owner/repo 形态时保守按单仓处理。单仓自扫 detached HEAD 无精确 tag 时保持平台目标分支兜底（v1.0.6 行为）"
     required: false
     default: ""
     layout:
