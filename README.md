@@ -126,17 +126,17 @@ jobs:
 
 除单仓模式（在目标仓自身配置 workflow）外，v1.0.7 起支持**统一 CI 仓**：在一个 CI 仓配置一条流水线，通过 `strategy.matrix` 并发扫描多个目标仓并准确上报——每个 job 的上报数据（gitUrl / branchName / commitId）归因到该 job 扫描的**目标仓**，而非 CI 仓。
 
-三个新增输入全部可选，**缺省时保持单仓既有行为**：
+三个新增输入全部可选、**命名与 checkout 参数一致**（`repository` / `ref` / `path`，矩阵字段可直接透传），缺省时保持单仓既有行为，且**缺省时优先从扫描根 git 元数据推断归因**（标准多仓形态 checkout 落工作区根 `./`，扫描根 `.git` 即目标仓，推断即正解，插件输入可全缺省）：
 
-| 输入          | 作用                                                                                           |
-| ------------- | ---------------------------------------------------------------------------------------------- |
-| `repo-url`    | 目标仓 git URL。非空时上报 gitUrl 使用该值；commitId 优先取扫描目录 git HEAD（目标仓真实提交） |
-| `repo-branch` | 目标仓分支名。非空时优先于 git 分支推断与平台分支兜底                                          |
-| `scan-root`   | 扫描根目录。缺省 = `basename(repo-url)` 去 `.git`（与 checkout `path` 仓名约定一致，零配置）   |
+| 输入         | 作用                                                                                                                                   |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `repository` | 目标仓标识（完整 `.git` URL 或 `owner/name` 短写）。非空时作为上报 gitUrl（短写按扫描根 remote 的 host 拼完整 URL）；缺省从扫描根 git remote 推断 |
+| `ref`        | 目标仓引用（分支 / tag / commitId 三形态）。非空时上报 branchName 使用该值（优先级最高）；缺省推断链：分支名 → tag 名 → 短 sha → 平台分支兜底        |
+| `path`       | 扫描根目录。缺省 `'./'`（与 checkout `path` 缺省落工作区根对齐；`'./'` 与 `'.'` 视同未提供）；目录不存在即报错，不静默扫描错误目录                   |
 
-**关键约定**：checkout 目标仓到「仓名」子目录（`path: <basename(repo)>`），插件即可零配置派生扫描根。双平台接入形态（按平台各用最优）：
+**关键约定**：标准多仓模板不写 `path`（checkout 缺省落工作区根 `./`，矩阵 job 级隔离——多 job 互不共享目录）；插件输入可全缺省走推断。双平台接入形态（按平台各用最优）：
 
-- **GitCode：静态 `matrix.include` 人工维护**（扫描范围直接维护在 YAML 中，YAML 即唯一真源）：
+- **GitCode：静态 `matrix.include` 人工维护**（`repository` 直存完整 `.git` URL，YAML 即唯一真源）：
 
   ```yaml
   jobs:
@@ -145,25 +145,18 @@ jobs:
       strategy:
         fail-fast: false # 单仓失败不中断其余仓
         matrix:
-          include: # 扫描范围在此直接维护；path = basename(repo) 仓名约定；branch 必填
-            - repo: openlibing/openlibing-cicd
-              branch: master
-              path: openlibing-cicd
+          include: # 扫描范围在此直接维护；repository = 完整 .git URL；ref 必填（分支/tag/commitId 均可）；path 缺省不写（checkout 落 ./）
+            - repository: https://gitcode.com/openlibing/openlibing-cicd.git
+              ref: master
       steps:
-        - name: marker # GitCode job 面板不显示矩阵值，此行是日志定位仓库的主通道
-          run: echo "=== code-metrics repo=${{ matrix.repo }} branch=${{ matrix.branch }} ==="
-        - name: checkout-target # repository 必须写完整 .git URL（裸 owner/repo 会 fetch 失败）
+        - name: checkout-target # repository 传完整 .git URL（裸 owner/repo 会 fetch 失败）
           uses: checkout
           with:
-            repository: https://gitcode.com/${{ matrix.repo }}.git
-            ref: ${{ matrix.branch }}
-            path: ${{ matrix.path }}
+            repository: ${{ matrix.repository }}
+            ref: ${{ matrix.ref }}
         - name: code-metrics-scan
           uses: openlibing/code-metrics-action@v1.0.7
-          with:
-            repo-url: https://gitcode.com/${{ matrix.repo }}.git
-            repo-branch: ${{ matrix.branch }}
-            # scan-root 缺省 = basename(repo-url) 去 .git = matrix.path，标准模板零配置
+          # 插件输入全缺省：gitUrl / branchName / commitId 从扫描根 git 元数据推断即目标仓
   ```
 
   说明：公开仓匿名 checkout 即可；列表含私有仓时统一加 `token: ${{ secrets.GC_TOKEN }}`（对公开仓同样有效）；GitCode 仅默认分支注册 workflow（迭代须合入默认分支或 dispatch `ref: main`）。
@@ -181,7 +174,7 @@ jobs:
         - name: parse-repos
           id: parse
           run: |
-            MATRIX=$(node -e "const cfg=require('./scan-config/repos.json'); const re=/^[\w.-]+\/[\w.-]+$/, br=/^[\w.\/-]+$/; cfg.repos.forEach(r=>{if(!re.test(r.repo)||!br.test(r.branch)) throw new Error('invalid repo/branch: '+r.repo)}); process.stdout.write(JSON.stringify({include:cfg.repos.map(r=>({repo:r.repo, branch:r.branch, path:r.repo.split('/').pop()}))}))")
+            MATRIX=$(node -e "const cfg=require('./scan-config/repos.json'); const re=/^[\w.-]+\/[\w.-]+$/, br=/^[\w.\/-]+$/; cfg.repos.forEach(r=>{if(!re.test(r.repo)||!br.test(r.branch)) throw new Error('invalid repo/branch: '+r.repo)}); process.stdout.write(JSON.stringify({include:cfg.repos.map(r=>({repository:r.repo, ref:r.branch, repo_name:r.repo.split('/').pop()}))}))")
             echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
     metrics-scan:
       needs: setup
@@ -190,22 +183,17 @@ jobs:
         fail-fast: false
         matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
       steps:
-        - name: marker
-          run: echo "=== code-metrics repo=${{ matrix.repo }} branch=${{ matrix.branch }} ==="
-        - name: checkout-target
+        - name: checkout-target # actions/checkout 只接受 owner/name 短写（完整 URL 会失败）
           uses: actions/checkout@v4
           with:
-            repository: ${{ matrix.repo }}
-            ref: ${{ matrix.branch }}
-            path: ${{ matrix.path }}
+            repository: ${{ matrix.repository }}
+            ref: ${{ matrix.ref }}
         - name: code-metrics-scan
           uses: openlibing/code-metrics-action@v1.0.7
-          with:
-            repo-url: https://github.com/${{ matrix.repo }}.git
-            repo-branch: ${{ matrix.branch }}
+          # repository 短写可显式传入（插件按 host 拼完整 URL 归因），也可全缺省走推断
   ```
 
-  配套 `scan-config/repos.json`：`{"repos": [{"repo": "owner/name", "branch": "master"}, ...]}`（`branch` 可省略，缺省跟目标仓默认分支）。
+  配套 `scan-config/repos.json`：`{"repos": [{"repo": "owner/name", "branch": "master"}, ...]}`（`branch` 可省略，缺省跟目标仓默认分支）。job 显示名可用 `name: scan-${{ matrix.repo_name }}` 只展示仓名。
 
 完整模板与平台限制（GitCode 不支持 `fromJSON` 动态矩阵、job/step name 禁止表达式等）见 `openlibing-docs/spec/code-metrics-action/task_design/multi-repo-batch-scan/`。
 
@@ -225,9 +213,9 @@ jobs:
 | exclude-dirs       | 否   | -                                                          | 排除目录/文件列表，逗号分隔，支持通配符，不填时除内置排除目录外默认全量扫描                                                                |
 | allowed-extensions | 否   | 50+ 常见代码扩展名，<br/>详情见「扫描范围」                | 允许的文件扩展名，逗号分隔。                                                                                                               |
 | output             | 否   | metrics.json                                               | 结果输出文件路径                                                                                                                           |
-| repo-url           | 否   | -                                                          | 扫描目标仓 git URL（多仓模式）。非空时上报 gitUrl 使用该值；commitId 优先取扫描目录 git HEAD（目标仓真实提交），取不到回落平台触发 sha     |
-| repo-branch        | 否   | -                                                          | 扫描目标仓分支名（多仓模式）。非空时优先于 git 分支推断与平台分支兜底（双平台推断语义不同：GitCode 检出分支名、GitHub 检出 detached HEAD） |
-| scan-root          | 否   | repo-url 非空时 = basename(repo-url) 去 .git；<br/>否则 ./ | 源码扫描根目录，相对 workspace 路径。目录不存在即报错，不静默扫描错误目录                                                                  |
+| repository         | 否   | -（推断）                                                 | 目标仓标识（多仓模式，与 checkout 参数同名）。完整 `.git` URL 或 `owner/name` 短写；非空时作为上报 gitUrl（短写按扫描根 remote host 拼完整 URL）；缺省从扫描根 git remote 推断                                          |
+| ref                | 否   | -（推断）                                                 | 目标仓引用（多仓模式，与 checkout 参数同名，分支 / tag / commitId 三形态）。非空时上报 branchName 使用该值；缺省推断链：分支名 → tag 名 → 短 sha → 平台分支兜底                                                    |
+| path               | 否   | ./                                                        | 源码扫描根目录，相对 workspace 路径（与 checkout 参数同名，'./' 与 '.' 视同未提供）。目录不存在即报错，不静默扫描错误目录                                                                  |
 | apig-app-key       | 否   | -                                                          | **已废弃**：APIG 网关 AppKey（AK）。请使用新的 OIDC 认证方式（见下方「上传认证」），无需任何凭证                                           |
 | apig-app-secret    | 否   | -                                                          | **已废弃**：APIG 网关 AppSecret（SK），与 apig-app-key 配套。请使用新的 OIDC 认证方式，无需任何凭证                                        |
 | obs-ak             | 否   | -                                                          | **已废弃**：OBS 访问密钥 AK。请使用新的 OIDC 认证方式，无需任何凭证                                                                        |

@@ -58795,8 +58795,8 @@ const fs = __nccwpck_require__(9896);
 const os = __nccwpck_require__(857);
 const { execSync, execFile, execFileSync } = __nccwpck_require__(5317);
 const { sanitize } = __nccwpck_require__(3262);
-const { resolveSourceDir, extractCleanGitUrl, deriveCommitId } = __nccwpck_require__(3316);
-const { IS_GITHUB, ciEnv, resolveCiBranch, resolveBranchName, resolveRepoUrlFromEnv, setCiOutput } = __nccwpck_require__(42);
+const { normalizePathInput, extractCleanGitUrl, resolveGitUrl, resolveRefFromGit, deriveCommitId } = __nccwpck_require__(3316);
+const { IS_GITHUB, ciEnv, resolveCiBranch, resolveRepoUrlFromEnv, setCiOutput } = __nccwpck_require__(42);
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 const summary_1 = __nccwpck_require__(8633);
 // 兼容下划线格式的环境变量名（CI 平台 env 块通常不支持连字符变量名）
@@ -58886,20 +58886,20 @@ async function detectPipIndexUrl() {
 }
 async function run() {
     try {
-        // ===== 统一 CI 仓多仓批量模式输入（v1.0.7，全部 optional，缺省保持单仓既有行为）=====
-        // repo-url：扫描目标仓 git URL。非空时上报 gitUrl 使用该值；commitId 优先取扫描目录 git HEAD
-        const repoUrlInput = getInput('repo-url').trim();
-        // repo-branch：扫描目标仓分支名。非空时优先于 git 分支推断与平台分支兜底（双平台推断语义不同）
-        const repoBranchInput = getInput('repo-branch').trim();
-        // scan-root：显式扫描根目录，优先级最高（非约定布局才传）
-        const scanRootInput = getInput('scan-root').trim();
-        // 扫描根派生：scan-root > basename(repo-url) 去 .git（= 模板 checkout path 仓名约定）> './'（单仓既有行为）
-        const sourceDir = resolveSourceDir(scanRootInput, repoUrlInput);
-        if (scanRootInput) {
+        // ===== 统一 CI 仓多仓批量模式输入（v1.0.7，与 checkout 参数同名，全部 optional，缺省保持单仓既有行为）=====
+        // repository：目标仓标识（完整 .git URL 或 owner/name 短写）。非空时作为上报 gitUrl（短写拼 host 成完整 URL）
+        const repositoryInput = getInput('repository').trim();
+        // ref：目标仓引用（分支 / tag / commitId 三形态）。非空时优先于 git 推断链与平台分支兜底
+        const refInput = getInput('ref').trim();
+        // path：显式扫描根目录（'./' 与 '.' 归一化为未提供，见 multiRepo.ts 说明）
+        const pathInput = normalizePathInput(getInput('path'));
+        // 扫描根派生：path 归一化后非空（显式覆盖）> './'（单仓既有行为，与 checkout path 缺省落工作区根对齐）
+        const sourceDir = pathInput || './';
+        if (pathInput) {
             // fail-fast：显式扫描根不存在即失败，不静默回退扫描错误目录
-            const resolvedScanRoot = path.resolve(scanRootInput);
+            const resolvedScanRoot = path.resolve(pathInput);
             if (!fs.existsSync(resolvedScanRoot) || !fs.statSync(resolvedScanRoot).isDirectory()) {
-                throw new Error(`scan-root 目录不存在或不是目录: ${scanRootInput}`);
+                throw new Error(`path 目录不存在或不是目录: ${pathInput}`);
             }
         }
         const excludeDirs = getInput('exclude-dirs')
@@ -58956,59 +58956,74 @@ async function run() {
         if (!gitRoot) {
             core.warning(`未在 sourceDir(${sourceDir}) 的上级目录找到 .git，将使用工作区根目录的 git remote，可能与被扫描仓库不一致`);
         }
+        // git 推断链原始输出采集（决策纯函数在 multiRepo.ts；ref 推断链 = 分支→tag→短sha→平台兜底）
+        let abbrevRef = '';
+        let tagName = '';
+        let shortSha = '';
         try {
             const remoteUrl = execSync('git remote get-url origin', { encoding: 'utf8', cwd: gitCwd }).trim();
             // 清洗掉 url 中可能存在的内嵌凭证（任意 scheme 的 userinfo，如 http://user:pass@host/），
-            // 保留 ssh://git@ 标准用户名（Ref #45 #66，与 sec-comp #38 已批准实施同款）；
-            // 统一走 extractCleanGitUrl，与 repo-url 显式输入同口径
+            // 保留 ssh://git@ 标准用户名（Ref #45 #66，与 sec-comp #38 已批准实施同款）
             gitUrl = extractCleanGitUrl(remoteUrl);
-            branchName = execSync('git rev-parse --abbrev-ref HEAD', { encoding: 'utf8', cwd: gitCwd }).trim();
-            // detached HEAD（如 checkout 了 tag）时尝试获取 tag 名
-            if (branchName === 'HEAD') {
+        }
+        catch (e) {
+            core.warning(`从 git 命令获取仓库 remote 失败: ${e.message}`);
+        }
+        try {
+            abbrevRef = execSync('git rev-parse --abbrev-ref HEAD', { encoding: 'utf8', cwd: gitCwd }).trim();
+        }
+        catch (e) {
+            core.warning(`从 git 命令获取引用失败: ${e.message}`);
+        }
+        // detached HEAD（checkout 了 tag / commitId）时依次尝试 tag 名与短 sha（commit 形态归因）
+        if (abbrevRef === 'HEAD') {
+            try {
+                tagName = execSync('git describe --tags --exact-match', { encoding: 'utf8', cwd: gitCwd }).trim();
+            }
+            catch (e) {
+                core.warning('当前为 detached HEAD 且无精确匹配 tag，尝试短 sha 归因');
+            }
+            if (!tagName) {
                 try {
-                    branchName = execSync('git describe --tags --exact-match', { encoding: 'utf8', cwd: gitCwd }).trim();
+                    shortSha = execSync('git rev-parse --short HEAD', { encoding: 'utf8', cwd: gitCwd }).trim();
                 }
                 catch (e) {
-                    core.warning('当前为 detached HEAD 且无法获取 tag 名');
+                    core.warning(`当前为 detached HEAD 且无法获取短 sha: ${e.message}`);
                 }
             }
         }
-        catch (e) {
-            core.warning(`从 git 命令获取仓库信息失败: ${e.message}`);
-        }
-        // 多仓模式：显式 repo-url 覆盖推断值（上报 gitUrl = 目标仓 URL，过同款凭证剥离口径）
-        if (repoUrlInput) {
-            gitUrl = extractCleanGitUrl(repoUrlInput);
-        }
-        // GitHub 兜底：git 命令不可用时（如浅克隆异常），用平台上下文拼仓库地址（仅单仓模式）
+        // 推断链决策：分支名 → tag 名 → 短 sha（commitId 形态）→ 平台上下文分支兜底（单仓既有链路保留）
+        branchName = resolveRefFromGit(abbrevRef, tagName, shortSha, ciBranch);
+        // repository 显式覆盖（完整 URL 归一化 / owner/name 短写拼 host），非空时优先于推断
+        gitUrl = resolveGitUrl(repositoryInput, gitUrl, IS_GITHUB);
+        // GitHub 兜底：git 命令不可用时（如浅克隆异常），用平台上下文拼仓库地址（仅推断模式）
         if (!gitUrl) {
             gitUrl = resolveRepoUrlFromEnv();
         }
-        // 游离 HEAD（GitHub PR 合并引用）与空值均回落到平台上下文分支（PR 事件为目标分支）
-        branchName = resolveBranchName(branchName, ciBranch);
-        // 多仓模式：显式 repo-branch 最终覆盖（GitCode 检出分支名 / GitHub detached HEAD，双平台推断链不同）
-        if (repoBranchInput) {
-            branchName = repoBranchInput;
+        // ref 显式覆盖优先级最高（分支 / tag / commitId 三形态直传）
+        if (refInput) {
+            branchName = refInput;
         }
-        // 多仓模式 commitId：取扫描目录（目标仓）真实 HEAD，取不到回落平台触发 sha
-        if (repoUrlInput && gitRoot) {
+        // commitId 无条件取扫描根（目标仓）真实 HEAD：多仓模式 = 目标仓提交；
+        // 单仓模式与平台触发 sha 同值，零回归。取不到回落平台触发 sha（可溯源流水线）
+        if (gitRoot) {
             try {
                 targetHeadSha = execSync('git rev-parse HEAD', { encoding: 'utf8', cwd: gitRoot }).trim();
             }
             catch (e) {
-                core.warning(`获取目标仓 HEAD 失败，commitId 回落平台触发 sha: ${e.message}`);
+                core.warning(`获取扫描根 HEAD 失败，commitId 回落平台触发 sha: ${e.message}`);
             }
         }
         // repository 字段已移除：单仓模式下工作流所在仓 git_url 即扫描仓，后端从 gitUrl 提取 owner/repo 拼接流水线链接；
-        // 多仓模式（repo-url 非空）下 gitUrl 已被显式覆盖为目标仓 URL
+        // 多仓模式（repository 非空）下 gitUrl 已被显式覆盖为目标仓 URL
         // pipelineRunId / runNumber / commitId / pipelineName：
         // 按已判定的平台只读取对应变量（GitHub: GITHUB_*，GitCode: ATOMGIT_*）
         const pipelineRunId = ciEnv('runId');
         // runNumber 从环境变量获取，仅作记录
         const runNumber = ciEnv('runNumber');
-        // commitId：单仓模式 = 触发本次工作流的提交 SHA（口径与 CodeQL 上报 openlibing-upload-sarif 一致）；
-        // 多仓模式 = 目标仓真实 HEAD（targetHeadSha），取不到回落平台触发 sha（可溯源流水线）
-        const commitId = deriveCommitId(repoUrlInput, targetHeadSha, ciEnv('sha'));
+        // commitId：无条件 = 扫描根真实提交（单仓与平台 sha 同值，口径与 CodeQL 上报 openlibing-upload-sarif 一致；
+        // 多仓 = 目标仓真实 HEAD），取不到回落平台触发 sha
+        const commitId = deriveCommitId(targetHeadSha, ciEnv('sha'));
         // pipelineName：流水线名称，供度量数据下钻页展示来源流水线
         const pipelineName = ciEnv('workflow');
         // 加载内置默认配置（配置文件能力已移除，运行参数统一由 action 输入覆盖）
@@ -60567,64 +60582,128 @@ const path = __nccwpck_require__(6928);
 /**
  * 统一 CI 仓多仓批量模式的输入派生（纯函数，供 main.ts 接线与单测覆盖）。
  *
- * 三个新增 action 输入（v1.0.7，全部 optional，缺省时保持单仓既有行为）：
- * - repo-url    ：扫描目标仓的 git URL。非空时上报 gitUrl 使用该值；commitId 优先取扫描目录 git HEAD；
- *                 scan-root 缺省时派生为 basename(repo-url) 去 .git（与模板 checkout path 仓名约定一致）。
- * - repo-branch ：扫描目标仓的分支名。非空时上报 branchName 使用该值，优先于 git 分支推断与平台分支兜底
- *                 （GitCode checkout 检出分支名、GitHub actions/checkout 检出 detached HEAD，双平台推断语义不同）。
- * - scan-root   ：源码扫描根目录。非空时优先级最高（非约定布局才显式覆盖）。
+ * 三个 action 输入（v1.0.7，命名与 checkout 插件参数一致，全部 optional）：
+ * - repository：目标仓标识两种形态——完整 .git URL（GitCode 形态）或 owner/name 短写（GitHub checkout 同口径）。
+ *               非空时作为上报 gitUrl（短写按扫描根 git remote 的 host 拼完整 URL）；缺省从 git remote 推断。
+ * - ref       ：目标仓引用（分支 / tag / commitId 三形态，与 checkout ref 语义对齐）。
+ *               非空时上报 branchName 使用该值；缺省走 分支→tag→短sha→平台分支 推断链。
+ * - path      ：源码扫描根目录（相对 workspace）。缺省 './'（与 checkout path 缺省落工作区根对齐）。
  */
 /**
- * 派生扫描根目录：
- * 1. scan-root 非空（'./' 与 '.' 视同未提供，见下方说明）→ 原样返回（显式覆盖，目录存在性校验由调用方 fail-fast）；
- * 2. repo-url 非空  → basename(repo-url) 去 .git 后缀（= 模板 checkout path 仓名约定，零配置）；
- * 3. 两者均空      → './'（单仓既有行为，工作区根）。
- *
- * './' 视同未提供的原因（2026-12-07 GitCode E2E 实测）：GitCode runner 会把 action.yml 声明的
- * default 注入 INPUT_* 环境变量（GitHub 不注入）；若 scan-root 带 default './'，未传该输入时
- * 会收到字面量 './'，短路 repo-url 派生链。'./' 本身就是派生链的兜底值而非有效覆盖值，
- * 归一化后即使平台（或用户残留配置）注入 './' 也不影响派生。action.yml 侧已同步移除 default。
+ * 归一化 path 输入：'./' 与 '.' 视同未提供。
+ * 原因（2026-12-07 GitCode E2E 实测）：GitCode runner 会把 action.yml 声明的 default
+ * 注入 INPUT_* 环境变量（GitHub 不注入）；'./' 本是派生链兜底值而非有效覆盖值，
+ * 归一化后即使平台（或用户残留配置）注入 './' 也不短路「缺省即推断」语义。
  */
-function resolveSourceDir(scanRootInput, repoUrlInput) {
-    const scanRoot = String(scanRootInput || '').trim();
-    // './' 与 '.' 是派生链自身的兜底值，显式传入等价于未覆盖
-    if (scanRoot && scanRoot !== './' && scanRoot !== '.') {
-        return scanRoot;
+function normalizePathInput(pathInput) {
+    const value = String(pathInput || '').trim();
+    if (!value || value === './' || value === '.') {
+        return '';
     }
-    const repoUrl = String(repoUrlInput || '').trim();
-    if (repoUrl) {
-        // 先 basename 再去 .git：basename 会忽略尾部斜杠，先 replace 会对 "xxx.git/" 漏匹配
-        const base = path.basename(repoUrl).replace(/\.git$/, '');
-        if (base) {
-            return base;
-        }
-    }
-    return './';
+    return value;
+}
+/**
+ * 派生扫描根目录：
+ * 1. path 归一化后非空 → 原样返回（显式覆盖，目录存在性校验由调用方 fail-fast）；
+ * 2. 缺省 → './'（单仓既有行为，与 checkout path 缺省落工作区根对齐）。
+ */
+function resolveSourceDir(pathInput) {
+    return normalizePathInput(pathInput) || './';
 }
 /**
  * 剥除 git URL 中任意 scheme 内嵌的凭证 userinfo（如 http://user:pass@host/），
- * 保留 ssh://git@ 标准用户名。显式传入的 repo-url 与 git remote 推断值统一过此函数，
+ * 保留 ssh://git@ 标准用户名。显式传入的 repository 与 git remote 推断值统一过此函数，
  * 保证任何进入上报 payload 的 gitUrl 都不含凭证（Ref #45 #66 同款口径）。
  */
 function extractCleanGitUrl(url) {
     const value = String(url || '');
     return value.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)(?!git@)[^@/]+@/, '$1');
 }
-/**
- * 派生上报 commitId：
- * - repo-url 为空（单仓模式）→ 平台触发 sha（既有行为：口径与 CodeQL 上报一致）；
- * - repo-url 非空（多仓模式）→ 目标仓真实 HEAD（扫描目录 git rev-parse 的结果），
- *   取不到（无 .git / 命令失败）回落平台触发 sha（统一 CI 仓的 sha，非目标仓提交，但可溯源流水线）。
- */
-function deriveCommitId(repoUrlInput, targetHeadSha, platformSha) {
-    const repoUrl = String(repoUrlInput || '').trim();
-    const headSha = String(targetHeadSha || '').trim();
-    if (!repoUrl) {
-        return platformSha;
-    }
-    return headSha || platformSha;
+/** 判定 repository 输入是否为完整 git URL（含 scheme:// 或 git@host: scp 语法） */
+function isFullGitUrl(input) {
+    return /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(input) || /^git@[\w.-]+:/.test(input);
 }
-module.exports = { resolveSourceDir, extractCleanGitUrl, deriveCommitId };
+/**
+ * 从完整 git URL 提取 host（供 owner/name 短写拼完整 URL）：
+ * https://gitcode.com/o/r.git → gitcode.com；git@host:path → host。
+ * 解析失败返回空串，由调用方按平台上下文兜底。
+ */
+function extractHostFromGitUrl(url) {
+    const value = String(url || '').trim();
+    const httpMatch = value.match(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/(?:[^@/]+@)?([^/:?#]+)/);
+    if (httpMatch) {
+        return httpMatch[1];
+    }
+    const scpMatch = value.match(/^git@([^/:?#]+)/);
+    if (scpMatch) {
+        return scpMatch[1];
+    }
+    return '';
+}
+/**
+ * 派生上报 gitUrl（repository 输入与推断链的决策纯函数）：
+ * 1. repository 为空（单仓模式/推断）→ 透传 git remote 推断值（已过凭证剥离，调用方口径）；
+ * 2. repository 为完整 URL（GitCode 形态）→ 剥凭证、去尾部斜杠后作为上报值；
+ * 3. repository 为 owner/name 短写（GitHub 形态）→ host 取扫描根 remote 推断的 host，
+ *    推断不出按平台上下文兜底（GitHub → github.com，否则 gitcode.com），
+ *    拼 https://<host>/owner/name 成完整 URL。
+ */
+function resolveGitUrl(repositoryInput, inferredUrl, isGitHub) {
+    const input = String(repositoryInput || '').trim();
+    const inferred = String(inferredUrl || '').trim();
+    if (!input) {
+        return inferred;
+    }
+    if (isFullGitUrl(input)) {
+        // 完整 URL：剥内嵌凭证、去尾部斜杠（同一 URL 多种书写归一）
+        return extractCleanGitUrl(input).replace(/\/+$/, '');
+    }
+    // owner/name 短写：按 host 拼完整 URL（host 优先取扫描根 remote 推断，兜底取平台上下文）
+    const host = extractHostFromGitUrl(inferred) || (isGitHub ? 'github.com' : 'gitcode.com');
+    return `https://${host}/${input}`;
+}
+/**
+ * 派生上报 branchName（ref 缺省时的推断链决策纯函数，git 原始输出由调用方采集）：
+ * 1. abbrev-ref 非字面量 HEAD → 分支名（分支形态）；
+ * 2. detached 且 describe --tags --exact-match 命中 → tag 名（tag 形态）；
+ * 3. detached 无 tag → rev-parse --short HEAD → 短 sha（commitId 形态）；
+ * 4. 全空 → 平台上下文分支兜底（单仓既有链路保留）。
+ */
+function resolveRefFromGit(abbrevRef, tagName, shortSha, ciBranch) {
+    const ref = String(abbrevRef || '').trim();
+    if (ref && ref !== 'HEAD') {
+        return ref;
+    }
+    const tag = String(tagName || '').trim();
+    if (tag) {
+        return tag;
+    }
+    const sha = String(shortSha || '').trim();
+    if (sha) {
+        return sha;
+    }
+    return String(ciBranch || '').trim();
+}
+/**
+ * 派生上报 commitId：无条件取扫描根（目标仓）git HEAD 真实提交
+ * （单仓模式与平台触发 sha 同值，零回归）；取不到回落平台触发 sha
+ * （统一 CI 仓的 sha，非目标仓提交，但可溯源流水线）。
+ */
+function deriveCommitId(targetHeadSha, platformSha) {
+    const headSha = String(targetHeadSha || '').trim();
+    const platform = String(platformSha || '').trim();
+    return headSha || platform;
+}
+module.exports = {
+    normalizePathInput,
+    resolveSourceDir,
+    extractCleanGitUrl,
+    isFullGitUrl,
+    extractHostFromGitUrl,
+    resolveGitUrl,
+    resolveRefFromGit,
+    deriveCommitId
+};
 
 
 /***/ }),
