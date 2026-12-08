@@ -59,6 +59,18 @@ function runGit(args: string[], cwd: string): string {
   ).trim();
 }
 
+/** 网络型 git 调用的执行器：放宽超时（fetch/ls-remote），仍走参数数组不经 shell。 */
+function runGitNetwork(args: string[], cwd: string): string {
+  return String(
+    execFileSync('git', args, {
+      encoding: 'utf8',
+      cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 180000
+    })
+  ).trim();
+}
+
 /** ref 是否可安全用于 git 参数（禁止空白/shell 元字符，防注入与参数错位）。 */
 function isSafeRef(ref: string): boolean {
   const value = String(ref || '').trim();
@@ -161,9 +173,14 @@ function stripRemotePrefix(name: string): string {
 
 /**
  * 解析仓库默认分支：`symbolic-ref refs/remotes/origin/HEAD` → 去远程前缀；
- * 失败时探测 origin/master、origin/main。全部失败返回空串。
+ * 失败时探测 origin/master、origin/main；仍失败（浅克隆 / 单 ref checkout 无任何远程跟踪引用）
+ * 时查询远端 `ls-remote --symref origin HEAD`。全部失败返回空串。
  */
-function resolveDefaultBranch(gitCwd: string, run: GitRunner = runGit): string {
+function resolveDefaultBranch(
+  gitCwd: string,
+  run: GitRunner = runGit,
+  netRun: GitRunner = runGitNetwork
+): string {
   try {
     const head = stripRemotePrefix(run(['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], gitCwd));
     if (head && head !== 'HEAD') {
@@ -180,7 +197,50 @@ function resolveDefaultBranch(gitCwd: string, run: GitRunner = runGit): string {
       // 继续探测下一个候选
     }
   }
+  // 本地无远程跟踪引用（checkout 只拉了目标 ref）：问远端 HEAD 指向哪个分支
+  try {
+    const stdout = netRun(['ls-remote', '--symref', 'origin', 'HEAD'], gitCwd);
+    const matched = /^ref:\s+refs\/heads\/(\S+)\s+HEAD/m.exec(stdout);
+    if (matched && matched[1]) {
+      return matched[1];
+    }
+  } catch {
+    // 无法访问远端时保持降级
+  }
+  try {
+    const heads = netRun(['ls-remote', '--heads', 'origin'], gitCwd);
+    const names = heads
+      .split('\n')
+      .map((line) => (line.split('\t')[1] || '').replace(/^refs\/heads\//, '').trim())
+      .filter(Boolean);
+    for (const candidate of ['master', 'main']) {
+      if (names.indexOf(candidate) >= 0) {
+        return candidate;
+      }
+    }
+  } catch {
+    // 远端不可达，交由调用方 fail-open
+  }
   return '';
+}
+
+/** 仓是否为浅克隆：浅克隆下 for-each-ref --contains 看不到未拉取的历史。 */
+function isShallowRepository(gitCwd: string, run: GitRunner): boolean {
+  try {
+    return String(run(['rev-parse', '--is-shallow-repository'], gitCwd)).trim() === 'true';
+  } catch {
+    return false;
+  }
+}
+
+/** 补全历史（仅浅克隆时调用）：`git fetch --unshallow --no-tags origin`，成功返回 true。 */
+function deepenHistory(gitCwd: string, netRun: GitRunner): boolean {
+  try {
+    netRun(['fetch', '--unshallow', '--no-tags', 'origin'], gitCwd);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** 本地是否已存在该分支引用（heads 或 origin 远程跟踪分支）。 */
@@ -201,7 +261,12 @@ function hasBranchRef(gitCwd: string, ref: string, run: GitRunner): boolean {
  * 分支形态返回 source='ref-branch'（调用方零变更路径）；解析失败返回 branch=null + reason，
  * 由 resolveReportedBranch 决定降级策略。本函数不抛错。
  */
-function resolveBranchForRef(gitCwd: string, ref: string, run: GitRunner = runGit): BranchResolution {
+function resolveBranchForRef(
+  gitCwd: string,
+  ref: string,
+  run: GitRunner = runGit,
+  netRun: GitRunner = runGitNetwork
+): BranchResolution {
   const value = String(ref || '').trim();
   const fail = (reason: string): BranchResolution => ({ branch: null, source: 'unresolvable', candidates: [], reason });
   if (!value) {
@@ -227,18 +292,38 @@ function resolveBranchForRef(gitCwd: string, ref: string, run: GitRunner = runGi
   if (isBranch) {
     return { branch: value, source: 'ref-branch', candidates: [] };
   }
+  const containingArgs = ['for-each-ref', '--contains', commit, '--format=%(refname) %(objectname)', 'refs/remotes/'];
   let stdout = '';
   try {
-    stdout = run(
-      ['for-each-ref', '--contains', commit, '--format=%(refname) %(objectname)', 'refs/remotes/'],
-      gitCwd
-    );
+    stdout = run(containingArgs, gitCwd);
   } catch (e: any) {
     return fail(`读取远程分支失败：${e && e.message ? e.message : '未知错误'}`);
   }
-  const refs = parseContainingRefs(stdout);
+  let refs = parseContainingRefs(stdout);
+  // 浅克隆（checkout 只拉目标 ref / 截断历史）看不到包含关系：补全历史后重试一次
+  if (refs.length === 0 && isShallowRepository(gitCwd, run)) {
+    if (deepenHistory(gitCwd, netRun)) {
+      try {
+        refs = parseContainingRefs(run(containingArgs, gitCwd));
+      } catch {
+        // 补历史后仍读取失败：走下方降级
+      }
+      if (refs.length === 0) {
+        const fallbackBranch = resolveDefaultBranch(gitCwd, run, netRun);
+        if (fallbackBranch) {
+          return {
+            branch: fallbackBranch,
+            source: 'fallback-default',
+            candidates: [],
+            reason: '补全历史后仍无包含该提交的远程分支'
+          };
+        }
+        return fail('补全历史后仍无包含该提交的远程分支且默认分支不可得');
+      }
+    }
+  }
   if (refs.length === 0) {
-    const fallback = resolveDefaultBranch(gitCwd, run);
+    const fallback = resolveDefaultBranch(gitCwd, run, netRun);
     if (fallback) {
       return {
         branch: fallback,
@@ -252,7 +337,7 @@ function resolveBranchForRef(gitCwd: string, ref: string, run: GitRunner = runGi
   const candidates = refs.map((item) => item.name);
   const tips = refs.filter((item) => item.sha === commit).map((item) => item.name);
   // refs 非空 ⇒ candidates 非空（parseContainingRefs 已过滤空分支名），pickBranch 必有返回值
-  const picked = pickBranch(candidates, tips, resolveDefaultBranch(gitCwd, run))!;
+  const picked = pickBranch(candidates, tips, resolveDefaultBranch(gitCwd, run, netRun))!;
   return { branch: picked.branch, source: picked.source, candidates: candidates.slice().sort() };
 }
 
@@ -298,14 +383,19 @@ function logBranchResolution(ref: string, res: BranchResolution): void {
  * - 解析失败 → 默认分支（再次兜底）；仍取不到 → 原 ref 值（保持旧行为 + 告警）。
  * 本函数不抛错，保证扫描主流程不因归因而中断。
  */
-function resolveReportedBranch(gitCwd: string, ref: string, run: GitRunner = runGit): string {
+function resolveReportedBranch(
+  gitCwd: string,
+  ref: string,
+  run: GitRunner = runGit,
+  netRun: GitRunner = runGitNetwork
+): string {
   const value = String(ref || '').trim();
-  const res = resolveBranchForRef(gitCwd, value, run);
+  const res = resolveBranchForRef(gitCwd, value, run, netRun);
   if (res.branch) {
     logBranchResolution(value, res);
     return res.branch;
   }
-  const fallback = resolveDefaultBranch(gitCwd, run);
+  const fallback = resolveDefaultBranch(gitCwd, run, netRun);
   if (fallback) {
     const withFallback: BranchResolution = {
       branch: fallback,

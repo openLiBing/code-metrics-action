@@ -46,6 +46,28 @@ function makeRunner(table: Record<string, string | Error>): Runner {
   };
 }
 
+/**
+ * 有状态打桩 runner：同一 key 依次返回列表中的值（末项重复使用），用于验证
+ * 「浅克隆补历史后重新查询」这类同命令多轮调用的分支。
+ */
+function sequentialRunner(responses: Record<string, Array<string | Error>>): Runner {
+  const counts: Record<string, number> = {};
+  return (args: string[]) => {
+    const key = args.join(' ');
+    const list = responses[key];
+    if (!list || list.length === 0) {
+      throw new Error(`unstubbed git call: ${key}`);
+    }
+    const idx = Math.min(counts[key] || 0, list.length - 1);
+    counts[key] = (counts[key] || 0) + 1;
+    const value = list[idx];
+    if (value instanceof Error) {
+      throw value;
+    }
+    return value;
+  };
+}
+
 const CWD = '/ws/repo-a';
 const SHA = '47730efd5742287fdc25d9d3b0a1839cb6951f07';
 
@@ -246,7 +268,36 @@ describe('resolveDefaultBranch', () => {
       'rev-parse --verify --quiet refs/remotes/origin/master': new Error('not found'),
       'rev-parse --verify --quiet refs/remotes/origin/main': new Error('not found')
     });
-    expect(resolveDefaultBranch(CWD, run)).toBe('');
+    const net = makeRunner({
+      'ls-remote --symref origin HEAD': new Error('network'),
+      'ls-remote --heads origin': new Error('network')
+    });
+    expect(resolveDefaultBranch(CWD, run, net)).toBe('');
+  });
+
+  test('本地无远程跟踪引用 → ls-remote --symref 取远端 HEAD 指向的分支', () => {
+    const run = makeRunner({
+      'symbolic-ref --short refs/remotes/origin/HEAD': new Error('no symbolic ref'),
+      'rev-parse --verify --quiet refs/remotes/origin/master': new Error('not found'),
+      'rev-parse --verify --quiet refs/remotes/origin/main': new Error('not found')
+    });
+    const net = makeRunner({
+      'ls-remote --symref origin HEAD': 'ref: refs/heads/trunk\tHEAD\nabc123\tHEAD'
+    });
+    expect(resolveDefaultBranch(CWD, run, net)).toBe('trunk');
+  });
+
+  test('ls-remote --symref 无 ref 行 → 按远端 heads 列表探测 master/main', () => {
+    const run = makeRunner({
+      'symbolic-ref --short refs/remotes/origin/HEAD': new Error('no symbolic ref'),
+      'rev-parse --verify --quiet refs/remotes/origin/master': new Error('not found'),
+      'rev-parse --verify --quiet refs/remotes/origin/main': new Error('not found')
+    });
+    const net = makeRunner({
+      'ls-remote --symref origin HEAD': 'abc\tHEAD',
+      'ls-remote --heads origin': 'sha1\trefs/heads/dev\nsha2\trefs/heads/main'
+    });
+    expect(resolveDefaultBranch(CWD, run, net)).toBe('main');
   });
 });
 
@@ -397,6 +448,86 @@ describe('resolveBranchForRef', () => {
     });
   });
 
+  test('浅克隆：补全历史后 for-each-ref 命中 → 解析所属分支', () => {
+    const run = sequentialRunner({
+      'rev-parse --verify --quiet refs/heads/v1.0.5': [new Error('not found')],
+      'rev-parse --verify --quiet refs/remotes/origin/v1.0.5': [new Error('not found')],
+      'rev-parse --verify --quiet v1.0.5^{commit}': ['aaa111'],
+      [feReKey('aaa111')]: [
+        '',
+        ['refs/remotes/origin/release_security_202611 b034475', 'refs/remotes/origin/master 0e68ebf'].join('\n')
+      ],
+      'rev-parse --is-shallow-repository': ['true'],
+      'symbolic-ref --short refs/remotes/origin/HEAD': ['origin/master']
+    });
+    const net = makeRunner({ 'fetch --unshallow --no-tags origin': '' });
+    expect(resolveBranchForRef(CWD, 'v1.0.5', run, net)).toEqual({
+      branch: 'master',
+      source: 'default-branch',
+      candidates: ['master', 'release_security_202611']
+    });
+  });
+
+  test('浅克隆但补全历史失败 → 回落默认分支（general fallback 原因）', () => {
+    const run = makeRunner({
+      'rev-parse --verify --quiet refs/heads/v1.0.5': new Error('not found'),
+      'rev-parse --verify --quiet refs/remotes/origin/v1.0.5': new Error('not found'),
+      'rev-parse --verify --quiet v1.0.5^{commit}': 'aaa111',
+      [feReKey('aaa111')]: '',
+      'rev-parse --is-shallow-repository': 'true',
+      'symbolic-ref --short refs/remotes/origin/HEAD': 'origin/master'
+    });
+    const net = makeRunner({ 'fetch --unshallow --no-tags origin': new Error('network down') });
+    expect(resolveBranchForRef(CWD, 'v1.0.5', run, net)).toEqual({
+      branch: 'master',
+      source: 'fallback-default',
+      candidates: [],
+      reason: '无包含该提交的远程分支（可能为浅克隆）'
+    });
+  });
+
+  test('浅克隆补历史成功但仍无候选 → fallback-default（补历史原因）', () => {
+    const run = makeRunner({
+      'rev-parse --verify --quiet refs/heads/v1.0.5': new Error('not found'),
+      'rev-parse --verify --quiet refs/remotes/origin/v1.0.5': new Error('not found'),
+      'rev-parse --verify --quiet v1.0.5^{commit}': 'aaa111',
+      [feReKey('aaa111')]: '',
+      'rev-parse --is-shallow-repository': 'true',
+      'symbolic-ref --short refs/remotes/origin/HEAD': 'origin/master'
+    });
+    const net = makeRunner({ 'fetch --unshallow --no-tags origin': '' });
+    expect(resolveBranchForRef(CWD, 'v1.0.5', run, net)).toEqual({
+      branch: 'master',
+      source: 'fallback-default',
+      candidates: [],
+      reason: '补全历史后仍无包含该提交的远程分支'
+    });
+  });
+
+  test('浅克隆补历史成功、仍无候选且默认分支不可得 → unresolvable', () => {
+    const run = makeRunner({
+      'rev-parse --verify --quiet refs/heads/v1.0.5': new Error('not found'),
+      'rev-parse --verify --quiet refs/remotes/origin/v1.0.5': new Error('not found'),
+      'rev-parse --verify --quiet v1.0.5^{commit}': 'aaa111',
+      [feReKey('aaa111')]: '',
+      'rev-parse --is-shallow-repository': 'true',
+      'symbolic-ref --short refs/remotes/origin/HEAD': new Error('no symbolic ref'),
+      'rev-parse --verify --quiet refs/remotes/origin/master': new Error('not found'),
+      'rev-parse --verify --quiet refs/remotes/origin/main': new Error('not found')
+    });
+    const net = makeRunner({
+      'fetch --unshallow --no-tags origin': '',
+      'ls-remote --symref origin HEAD': new Error('network'),
+      'ls-remote --heads origin': new Error('network')
+    });
+    expect(resolveBranchForRef(CWD, 'v1.0.5', run, net)).toEqual({
+      branch: null,
+      source: 'unresolvable',
+      candidates: [],
+      reason: '补全历史后仍无包含该提交的远程分支且默认分支不可得'
+    });
+  });
+
   test('无候选且默认分支不可得 → unresolvable', () => {
     const run = makeRunner({
       'rev-parse --verify --quiet refs/heads/v1.0.5': new Error('not found'),
@@ -407,12 +538,35 @@ describe('resolveBranchForRef', () => {
       'rev-parse --verify --quiet refs/remotes/origin/master': new Error('not found'),
       'rev-parse --verify --quiet refs/remotes/origin/main': new Error('not found')
     });
-    expect(resolveBranchForRef(CWD, 'v1.0.5', run)).toEqual({
+    const net = makeRunner({
+      'ls-remote --symref origin HEAD': new Error('network'),
+      'ls-remote --heads origin': new Error('network')
+    });
+    expect(resolveBranchForRef(CWD, 'v1.0.5', run, net)).toEqual({
       branch: null,
       source: 'unresolvable',
       candidates: [],
       reason: '无包含该提交的远程分支且默认分支不可得'
     });
+  });
+
+  test('非浅克隆且无候选 → 不触发补历史 fetch', () => {
+    const run = makeRunner({
+      'rev-parse --verify --quiet refs/heads/v1.0.5': new Error('not found'),
+      'rev-parse --verify --quiet refs/remotes/origin/v1.0.5': new Error('not found'),
+      'rev-parse --verify --quiet v1.0.5^{commit}': 'aaa111',
+      [feReKey('aaa111')]: '',
+      'rev-parse --is-shallow-repository': 'false',
+      'symbolic-ref --short refs/remotes/origin/HEAD': 'origin/master'
+    });
+    const net = jestRef.fn();
+    expect(resolveBranchForRef(CWD, 'v1.0.5', run, net as unknown as Runner)).toEqual({
+      branch: 'master',
+      source: 'fallback-default',
+      candidates: [],
+      reason: '无包含该提交的远程分支（可能为浅克隆）'
+    });
+    expect(net).not.toHaveBeenCalled();
   });
 });
 
