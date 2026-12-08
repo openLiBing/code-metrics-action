@@ -17,50 +17,96 @@ const MAX_LOG_LINE_LEN = 2048;
 
 /**
  * 无 scheme 的 `user:pass@host/path`（git 报错里常见的裸 remote 地址）。
- * 密码字符集排除 `:`，避免把「`time:12:30` 紧跟 `@` 与域名」的普通日志当成凭证；
+ * 密码字符集含 `:`（令牌里可能出现），时间戳形态在替换回调里单独放行，
+ * 避免把「`time:12:30` 紧跟 `@` 与域名」的普通日志当成凭证；
  * host 允许单标签与可选端口（如 localhost 加 `:8080`），尾部仍要求 `/<path>`。
  */
 const SCHEMELESS_CREDENTIALS_RE =
-  /(?<![\w/:@.-])([A-Za-z0-9._%+-]{1,64}):([^\s/:@]{1,64})@(?=[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*(?::\d+)?\/)/g;
+  /(?<![\w/:@.-])([A-Za-z0-9._%+-]{1,64}):([^\s/@]{1,64})@(?=[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*(?::\d+)?\/)/g;
+
+/** 形如 `time:12:30` / `date:12:30:00` 的时间戳，不是凭证。 */
+const TIMESTAMP_USERINFO_RE = /^[A-Za-z]{2,8}(:\d{1,2}){1,3}$/;
+
+/** 每个 URL 段的终止符：空白、逗号、分号、右括号、引号。 */
+const URL_TOKEN_END_RE = /[\s,;)\]}"']/;
+
+/** `scheme://` 起始位置（用于从右向左逐段处理，内层 URL 优先）。 */
+const SCHEME_URL_RE = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\//g;
 
 /** `git` 是 SSH 场景的标准登录名（无密码），不属于泄露面，不能误剥。 */
 const URL_SAFE_USERINFO = new Set(['git']);
 
 /**
- * `scheme://userinfo@host` 中的内嵌凭证（如 `https://oauth2:<token>@host/repo.git`）。
+ * 单个 URL 段内计算凭证剥离终点（相对 token 的下标，-1 表示不是凭证）。
  *
  * 剥离范围限定在 authority 段（首个 `/`、`?`、`#` 之前）：
  * 1. authority 里有 `@` → 取该段**最后一个** `@`，剥到它之后；路径里的 `@` 不受影响
  *    （`https://user:pass@host/o/r.git/a@b` → 只剥 `user:pass@`）；
- * 2. authority 里没有 `@` 但含 `:`（密码里有 `/`，`https://user:pa/ss@host`）→ 剥到后面
- *    第一个 `@`；
- * 3. 其余情况保持原样（`https://host/o/r.git/a@b` 不是凭证）。
+ * 2. authority 无 `@`，但形如 `user:password/with/slash`（密码含 `/` 被截断）→
+ *    剥到该 token 内后面第一个 `@`。`host:8080`、`[::1]:8080` 这类端口形态不算凭证；
+ * 3. 其余情况保持原样（`https://host:8080/o/r.git/a@b` 不是凭证，不能被截成 `https://b`）。
+ */
+function findCredentialEnd(token: string): number {
+  const boundary = token.search(/[/?#]/);
+  const authority = boundary < 0 ? token : token.slice(0, boundary);
+  const atInAuthority = authority.lastIndexOf('@');
+  if (atInAuthority >= 0) {
+    return atInAuthority + 1;
+  }
+  if (boundary < 0) {
+    return -1;
+  }
+  const colon = authority.lastIndexOf(':');
+  if (colon < 0 || authority.startsWith('[')) {
+    return -1;
+  }
+  // 端口形态（host:8080）不是凭证；其余 `xxx:yyy/zzz@host` 视为密码含 `/`
+  if (/^\d{1,5}$/.test(authority.slice(colon + 1))) {
+    return -1;
+  }
+  const later = token.indexOf('@', boundary);
+  return later < 0 ? -1 : later + 1;
+}
+
+/**
+ * 剥离 `scheme://userinfo@host` 中的内嵌凭证。
+ *
+ * 按 URL 段从右向左处理：先剥内层（`https://host/x?url=https://u:p@h2/y` 的 query 里那段），
+ * 再剥外层，避免旧实现「贪婪匹配到行内最后一个 `@`」把前面的 URL 整段吞掉。
+ * 逗号/分号/括号/引号分隔的多个 URL 也能逐段覆盖。
  */
 function stripSchemeCredentials(value: string): string {
-  return value.replace(
-    /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^\s]*)/g,
-    (match: string, scheme: string, seg: string) => {
-      const boundary = seg.search(/[/?#]/);
-      const authority = boundary < 0 ? seg : seg.slice(0, boundary);
-      // 剥离终点：authority 内最后一个 `@`；否则视为密码含 `/`，取首个 `/` 之后第一个 `@`
-      let stripTo = -1;
-      const at = authority.lastIndexOf('@');
-      if (at >= 0) {
-        stripTo = at + 1;
-      } else {
-        const later = seg.indexOf('@');
-        if (later >= 0 && authority.indexOf(':') >= 0) {
-          stripTo = later + 1;
-        }
-      }
-      if (stripTo < 0) {
-        return match;
-      }
-      if (URL_SAFE_USERINFO.has(seg.slice(0, stripTo - 1).toLowerCase())) {
-        return match;
-      }
-      return scheme + seg.slice(stripTo);
+  let out = value;
+  SCHEME_URL_RE.lastIndex = 0;
+  const starts: Array<{ at: number; schemeLen: number }> = [];
+  let match: RegExpExecArray | null;
+  while ((match = SCHEME_URL_RE.exec(out)) !== null) {
+    starts.push({ at: match.index, schemeLen: match[0].length });
+  }
+  // 从右向左：右侧改写不影响左侧已记录的起始下标
+  for (let i = starts.length - 1; i >= 0; i -= 1) {
+    const { at, schemeLen } = starts[i];
+    const rest = out.slice(at + schemeLen);
+    const tokenEnd = rest.search(URL_TOKEN_END_RE);
+    const token = tokenEnd < 0 ? rest : rest.slice(0, tokenEnd);
+    const stripTo = findCredentialEnd(token);
+    if (stripTo < 0) {
+      continue;
     }
+    if (URL_SAFE_USERINFO.has(token.slice(0, stripTo - 1).toLowerCase())) {
+      continue;
+    }
+    out =
+      out.slice(0, at + schemeLen) +
+      token.slice(stripTo) +
+      out.slice(at + schemeLen + token.length);
+  }
+  return out;
+}
+
+function stripSchemelessCredentials(value: string): string {
+  return value.replace(SCHEMELESS_CREDENTIALS_RE, (match: string, user: string, password: string) =>
+    TIMESTAMP_USERINFO_RE.test(`${user}:${password}`) ? match : ''
   );
 }
 
@@ -69,7 +115,7 @@ function sanitize(value: any, maxLen: any = MAX_LOG_LINE_LEN) {
     return value;
   }
   // 先剥 URL 内嵌凭证（git 报错回显 remote URL 时会带出令牌），再折叠控制字符
-  const credentialFree = stripSchemeCredentials(value).replace(SCHEMELESS_CREDENTIALS_RE, '');
+  const credentialFree = stripSchemelessCredentials(stripSchemeCredentials(value));
   // 匹配控制字符正是本函数的功能本体，豁免 no-control-regex（与 sec-comp #37 同款实现）
   // eslint-disable-next-line no-control-regex
   const cleaned = credentialFree.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/ {2,}/g, ' ').trim();

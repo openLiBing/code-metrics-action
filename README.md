@@ -266,7 +266,7 @@ jobs:
 **分支归因**：服务端按**分支**注册扫描记录，因此插件上报的 `branchName` 始终是分支名，不是 tag / commitId：
 
 1. `ref` 为分支名（本地或远程跟踪分支存在，`origin/x` 自动归一为 `x`）→ 原样上报，**零网络开销**（本地 3–4 次轻量 git 查询：列远程、多远程时读当前分支 upstream 选远程、列分支引用、取分支顶端提交用于同源自检；唯一远程时跳过 upstream 查询，多远程且本地无同名分支时按远程数每次多 1 次查询）；
-2. `ref` 为 tag 或 commitId → 先取该提交（`git rev-parse <ref>^{commit}`），再用 `git for-each-ref --contains` 找出包含它的分支，规则为「**分支顶端命中 → 默认分支 → 字典序首个**」（分支 HEAD 正好是该提交优先，其次默认分支，再按名称字典序取首个）；候选分支列表打印在 `[branch]` 日志中，便于复核取了哪个分支；候选集可能不完整（浅克隆补历史失败 / 远端不可达）时，`[branch]` 用 warning 级别提示需人工复核；仅能按字典序在多个同名候选间挑选时，以 info 级别打印所选分支与候选列表；
+2. `ref` 为 tag 或 commitId → 先取该提交（`git rev-parse <ref>^{commit}`），再用 `git for-each-ref --contains` 找出包含它的分支，规则为「**分支顶端命中 → 默认分支 → 字典序首个**」（分支 HEAD 正好是该提交优先，其次默认分支，再按名称字典序取首个）；候选分支列表打印在 `[branch]` 日志中，便于复核取了哪个分支；候选集可能不完整（浅克隆补历史失败 / 远端不可达）时，`[branch]` 用 warning 级别提示需人工复核；非降级情况下（顶端命中 / 默认分支 / 字典序）均以 info 级别打印所选分支与候选列表；
    - 注意：`checkout` 检出 tag / 单个 commitId 时通常是**浅克隆**（`git fetch --depth 1 <tag>`/`<sha>`），此时仓内只看得到该 ref，查不到任何分支引用。插件仅在「浅克隆且候选为空或没有顶端命中」时执行一次
      `git fetch --unshallow --no-tags --no-write-fetch-head <remote> '+refs/heads/*:refs/remotes/<remote>/*'` 补全历史后重查——显式给出 heads refspec 是必需的，否则单 ref 浅克隆的 `remote.origin.fetch` 只含 tag，补完仍没有分支引用（`--no-write-fetch-head` 需 git ≥ 2.29，老版本触发「unknown option」时自动去掉该选项重试一次）；`<remote>` 依次取唯一远程、当前分支的 upstream 远程、`origin`、第一个远程（远程名可含 `/`，按最长前缀匹配），兼容扫描根不是标准 `origin` 克隆的情形；远程名需匹配 `[A-Za-z0-9][A-Za-z0-9._/-]*`（长度 ≤128），不满足的远程被忽略并打印 `[branch] 忽略非法远程名` 告警；
 3. 解析不到所属分支（远端不可达、补历史失败等）→ 回落默认分支并告警；默认分支按「本地 `<remote>/HEAD` → `git ls-remote --symref <remote> HEAD` → 本地 `master` / `main` 探测 → `git ls-remote --heads <remote>`」依次确定；默认分支也取不到 → 保留原值上报并告警（`[branch]` 日志给出原因），扫描结果仍正常输出。

@@ -110,20 +110,24 @@ function runGitNetwork(args: string[], cwd: string): string {
   });
 }
 
+/** git ref 名长度上限（git 自身对 refname 的上限为 255 字节）。 */
+const MAX_REF_NAME_LEN = 255;
+
 /**
  * ref 是否可安全用于 git 参数：按 `git check-ref-format` 口径校验。
  * 拒绝控制字符/空白、`~ ^ : ? * [ \\`、`..`、`@{`、单 `@`、首尾 `/`、`//`、
- * 以 `.` 开头或结尾的路径段、`.lock` 结尾、前导 `-`。
+ * 以 `.` 开头或结尾的路径段、`.lock` 结尾、前导 `-`、超长（>255）与非 ASCII。
  * 允许 git 合法的特殊字符（`+ = ! # $ % & ' ( ) , ; < > | " { }` 等）——
- * 调用走 argv 数组不经 shell，这些字符无命令注入语义。
+ * 调用走 argv 数组不经 shell，这些字符无命令注入语义；非 ASCII 的 Unicode 分隔符、
+ * 双向覆写字符等一律拒绝，避免日志与上报值出现不可见字符。
  */
 function isSafeRef(ref: string): boolean {
   const value = String(ref || '').trim();
-  if (!value || value.startsWith('-')) {
+  if (!value || value.startsWith('-') || value.length > MAX_REF_NAME_LEN) {
     return false;
   }
   // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u0020\u007f]/.test(value)) {
+  if (/[\u0000-\u0020\u007f]/.test(value) || !/^[\x21-\x7e]+$/.test(value)) {
     return false;
   }
   if (/[~^:?*[\]\\]/.test(value)) {
@@ -263,9 +267,6 @@ const SAFE_REMOTE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
 /** 远程名长度上限：超长视作不可信输入，直接忽略。 */
 const MAX_REMOTE_NAME_LEN = 128;
 
-/** git ref 名长度上限（git 自身对 refname 的上限为 255 字节）。 */
-const MAX_REF_NAME_LEN = 255;
-
 /** 远程名是否安全可进 argv（与 isSafeRef 同口径的纵深防御）。 */
 function isSafeRemoteName(name: string): boolean {
   const value = String(name || '').trim();
@@ -341,7 +342,7 @@ function resolveDefaultBranch(
     const stdout = netRun(['ls-remote', '--symref', '--', remote, 'HEAD'], gitCwd);
     const matched = /^ref:\s+refs\/heads\/(\S+)\s+HEAD/m.exec(stdout);
     // 远端返回的默认分支名同样是不可信输入（会进入上报 payload / 日志），必须过白名单
-    if (matched && matched[1] && isSafeRef(matched[1]) && matched[1].length <= MAX_REF_NAME_LEN) {
+    if (matched && matched[1] && isSafeRef(matched[1])) {
       return matched[1];
     }
   } catch {
@@ -426,7 +427,7 @@ function selectRemote(gitCwd: string, run: GitRunner, remotes: string[]): string
     return 'origin';
   }
   if (remotes.length === 1) {
-    core.debug(`[branch] 选用远程 ${remotes[0]}（依据：唯一远程）`);
+    core.debug(`[branch] 选用远程 ${sanitize(remotes[0])}（依据：唯一远程）`);
     return remotes[0];
   }
   try {
@@ -437,7 +438,7 @@ function selectRemote(gitCwd: string, run: GitRunner, remotes: string[]): string
     const sorted = remotes.slice().sort((a, b) => b.length - a.length);
     const name = sorted.find((item) => upstream === item || upstream.startsWith(`${item}/`));
     if (name) {
-      core.debug(`[branch] 选用远程 ${name}（依据：当前分支 upstream）`);
+      core.debug(`[branch] 选用远程 ${sanitize(name)}（依据：当前分支 upstream）`);
       return name;
     }
   } catch {
@@ -447,7 +448,7 @@ function selectRemote(gitCwd: string, run: GitRunner, remotes: string[]): string
     core.debug('[branch] 选用远程 origin（依据：origin 在远程列表中）');
     return 'origin';
   }
-  core.debug(`[branch] 选用远程 ${remotes[0]}（依据：第一个远程）`);
+  core.debug(`[branch] 选用远程 ${sanitize(remotes[0])}（依据：第一个远程）`);
   return remotes[0];
 }
 

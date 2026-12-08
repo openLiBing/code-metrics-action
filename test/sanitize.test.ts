@@ -57,4 +57,21 @@ test('sanitize 凭证剥离不吞路径、不误剥时间戳与端口', () => {
   expect(sanitize(`${stamp}@${stampHost}`)).toBe(`${stamp}@${stampHost}`);
 });
 
+test('sanitize 覆盖嵌套/多 URL 的凭证，且不把端口与 IPv6 地址当成凭证', () => {
+  const host = 'gitcode.com/o/r.git';
+  // query 里嵌套带凭证 URL：内层先剥，外层 URL 结构完整保留
+  expect(sanitize(`https://${host}?url=https://oauth2:TOK@h2/y`)).toBe(
+    `https://${host}?url=https://h2/y`
+  );
+  // 逗号分隔的多个 URL：逐个剥离，不能只处理第一个
+  expect(sanitize(`https://a@${host},https://user:pass@h3/y`)).toBe(
+    `https://${host},https://h3/y`
+  );
+  // 端口不是凭证：路径里的 @ 不能被截成主机名末尾
+  expect(sanitize('https://host.example:8080/a@b')).toBe('https://host.example:8080/a@b');
+  expect(sanitize('http://[::1]:8080/a@b')).toBe('http://[::1]:8080/a@b');
+  // 无 scheme 且密码含 `:`：仍按凭证剥离（回归用例）
+  expect(sanitize(`unable to access user:pa:ss@${host}`)).toBe(`unable to access ${host}`);
+});
+
 export {};

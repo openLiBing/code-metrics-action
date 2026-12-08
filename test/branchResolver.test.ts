@@ -1028,11 +1028,14 @@ describe('多远程选择、远程名白名单与降级上报', () => {
   });
 
   test('ref 带远程前缀且本地存在同名分支时，顶端提交按远程跟踪分支取', () => {
-    // 本地 refs/heads/feat 故意不打桩：一旦被优先使用就会抛 unstubbed，锁死 remoteFirst 行为
+    // 本地 refs/heads/feat 打桩成另一个提交：若仍「本地优先」就会拿到 staleSha 而失败，
+    // 锁死 remoteFirst 行为（不打桩会被 try/catch 吞掉并回落，属于假绿）。
+    const staleSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
     const run = makeRunner({
       remote: 'origin\nupstream',
       'rev-parse --abbrev-ref --symbolic-full-name @{upstream}': 'origin/master',
       [ALL_REFS_KEY]: 'refs/remotes/upstream/feat',
+      'rev-parse --verify --quiet refs/heads/feat^{commit}': staleSha,
       'rev-parse --verify --quiet refs/remotes/origin/feat^{commit}': new Error('missing'),
       'rev-parse --verify --quiet refs/remotes/upstream/feat^{commit}': SHA
     });
