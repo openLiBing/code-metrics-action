@@ -60343,10 +60343,14 @@ function pickBranch(candidates, tipBranches, defaultBranch) {
  * 虽然以数组传参不会有 shell 语义，但仍可能被 git 当成选项（参数注入），必须拒绝。
  */
 const SAFE_REMOTE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
+/** 远程名长度上限：超长视作不可信输入，直接忽略。 */
+const MAX_REMOTE_NAME_LEN = 128;
+/** git ref 名长度上限（git 自身对 refname 的上限为 255 字节）。 */
+const MAX_REF_NAME_LEN = 255;
 /** 远程名是否安全可进 argv（与 isSafeRef 同口径的纵深防御）。 */
 function isSafeRemoteName(name) {
     const value = String(name || '').trim();
-    return value.length > 0 && value.length <= 128 && SAFE_REMOTE_NAME_RE.test(value);
+    return value.length > 0 && value.length <= MAX_REMOTE_NAME_LEN && SAFE_REMOTE_NAME_RE.test(value);
 }
 /**
  * 去远程前缀：`origin/master` → `master`。
@@ -60413,7 +60417,7 @@ function resolveDefaultBranch(gitCwd, run = runGit, netRun = runGitNetwork, remo
         const stdout = netRun(['ls-remote', '--symref', '--', remote, 'HEAD'], gitCwd);
         const matched = /^ref:\s+refs\/heads\/(\S+)\s+HEAD/m.exec(stdout);
         // 远端返回的默认分支名同样是不可信输入（会进入上报 payload / 日志），必须过白名单
-        if (matched && matched[1] && isSafeRef(matched[1]) && matched[1].length <= 255) {
+        if (matched && matched[1] && isSafeRef(matched[1]) && matched[1].length <= MAX_REF_NAME_LEN) {
             return matched[1];
         }
     }
@@ -60502,6 +60506,7 @@ function selectRemote(gitCwd, run, remotes) {
         return 'origin';
     }
     if (remotes.length === 1) {
+        core.debug(`[branch] 选用远程 ${remotes[0]}（依据：唯一远程）`);
         return remotes[0];
     }
     try {
@@ -60510,6 +60515,7 @@ function selectRemote(gitCwd, run, remotes) {
         const sorted = remotes.slice().sort((a, b) => b.length - a.length);
         const name = sorted.find((item) => upstream === item || upstream.startsWith(`${item}/`));
         if (name) {
+            core.debug(`[branch] 选用远程 ${name}（依据：当前分支 upstream）`);
             return name;
         }
     }
@@ -60517,8 +60523,10 @@ function selectRemote(gitCwd, run, remotes) {
         // detached HEAD / 无 upstream：继续按远程列表选择
     }
     if (remotes.indexOf('origin') >= 0) {
+        core.debug('[branch] 选用远程 origin（依据：origin 在远程列表中）');
         return 'origin';
     }
+    core.debug(`[branch] 选用远程 ${remotes[0]}（依据：第一个远程）`);
     return remotes[0];
 }
 /**
@@ -60527,10 +60535,12 @@ function selectRemote(gitCwd, run, remotes) {
  * 传入的 remote 顺序即查找优先级：ref 本身带远程前缀时把命中的远程排在最前，
  * 避免只查选定远程而取不到 `upstream/x` 这类分支的顶端提交。
  */
-function resolveBranchTip(gitCwd, branch, run, remotes) {
-    for (const refname of [`refs/heads/${branch}`]) {
+function resolveBranchTip(gitCwd, branch, run, remotes, options = {}) {
+    // ref 带远程前缀（如 upstream/x）时必须优先用该远程的跟踪分支：
+    // 否则仓内陈旧同名本地分支会抢先命中，使同源自检拿到错误的顶端提交。
+    if (!options.remoteFirst) {
         try {
-            return String(run(['rev-parse', '--verify', '--quiet', `${refname}^{commit}`], gitCwd)).trim();
+            return String(run(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`], gitCwd)).trim();
         }
         catch {
             // 继续尝试远程跟踪分支
@@ -60570,7 +60580,7 @@ function matchBranchRef(gitCwd, ref, run, knownRemotes, remote = 'origin') {
     const candidates = (remotes.length ? remotes : [remote]).slice().sort((a, b) => b.length - a.length);
     for (const item of candidates) {
         if (ref.startsWith(`${item}/`) && names.indexOf(`refs/remotes/${ref}`) >= 0) {
-            return { branch: ref.slice(item.length + 1), remote: item };
+            return { branch: ref.slice(item.length + 1), remote: item, viaRemote: true };
         }
     }
     // 兼容未列出远程名的情形
@@ -60617,9 +60627,10 @@ defaultBranch) {
     const matched = matchBranchRef(gitCwd, value, run, remotes, remote);
     if (matched) {
         // 分支形态也带回顶端提交，供调用方与扫描根 HEAD 做同源自检；
-        // 命中的远程排最前（ref 写成 upstream/x 时才查得到该远程的跟踪分支）
+        // 命中的远程排最前（ref 写成 upstream/x 时才查得到该远程的跟踪分支）；
+        // ref 自带远程前缀时跳过本地分支，避免陈旧同名本地分支抢走顶端提交
         const tipRemotes = [matched.remote].concat(remotes.filter((item) => item !== matched.remote));
-        const tip = resolveBranchTip(gitCwd, matched.branch, run, tipRemotes);
+        const tip = resolveBranchTip(gitCwd, matched.branch, run, tipRemotes, { remoteFirst: matched.viaRemote });
         return { branch: matched.branch, source: 'ref-branch', candidates: [], commit: tip || undefined };
     }
     /** ref 无法归因时回落默认分支（README 契约：解析不到 → 默认分支 → 仍取不到才保留原值）。 */
@@ -60672,8 +60683,8 @@ defaultBranch) {
         const deepened = deepenHistory(gitCwd, netRun, remote);
         if (!deepened.ok) {
             degraded = true;
-            core.warning(`[branch] 浅克隆补历史失败（fetch --unshallow）：${sanitize(deepened.error || '未知错误')}；` +
-                '候选分支可能不完整');
+            core.warning(`[branch] 远程 ${sanitize(remote)} 浅克隆补历史失败（fetch --unshallow）：` +
+                `${sanitize(deepened.error || '未知错误')}；候选分支可能不完整`);
         }
         else {
             try {
@@ -61571,29 +61582,46 @@ Object.defineProperty(exports, "__esModule", ({ value: true }));
 /** 日志/输出行最大长度（字符） */
 const MAX_LOG_LINE_LEN = 2048;
 /**
- * `scheme://userinfo@host` 中的内嵌凭证（如 `https://oauth2:<token>@host/repo.git`）。
- *
- * 取「scheme 之后、该段内最后一个 `@` 之前」整段剥离，而不是按首个 `@` 截断：
- * 密码里含 `@`（`https://user:p@ss@host`）或含 `/`（`https://user:pa/ss@host`）时，
- * 按首个 `@` 截断会把密码后半段残留在日志里；整段剥离只留 `scheme://host`。
- * 路径里本来就带 `@`（`https://host/a@b`）时不是凭证，保持原样。
+ * 无 scheme 的 `user:pass@host/path`（git 报错里常见的裸 remote 地址）。
+ * 密码字符集排除 `:`，避免把 `time:12:30@api.example.com/x` 这类普通日志当成凭证；
+ * host 允许单标签与可选端口（`user:pass@localhost:8080/o/r.git`），尾部仍要求 `/<path>`。
  */
-const URL_CREDENTIALS_RE = /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^\s]*@)/g;
-/** 无 scheme 的 `user:pass@host/path`（git 报错里常见的裸 remote 地址）。 */
-const SCHEMELESS_CREDENTIALS_RE = /(?<![\w/:@.-])([A-Za-z0-9._%+-]{1,64}):([^\s/@]{1,64})@(?=[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\/)/g;
+const SCHEMELESS_CREDENTIALS_RE = /(?<![\w/:@.-])([A-Za-z0-9._%+-]{1,64}):([^\s/:@]{1,64})@(?=[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*(?::\d+)?\/)/g;
 /** `git` 是 SSH 场景的标准登录名（无密码），不属于泄露面，不能误剥。 */
 const URL_SAFE_USERINFO = new Set(['git']);
-/** 剥离 scheme URL 的 userinfo；`git@` 保留，路径中的 `@` 不受影响。 */
+/**
+ * `scheme://userinfo@host` 中的内嵌凭证（如 `https://oauth2:<token>@host/repo.git`）。
+ *
+ * 剥离范围限定在 authority 段（首个 `/`、`?`、`#` 之前）：
+ * 1. authority 里有 `@` → 取该段**最后一个** `@`，剥到它之后；路径里的 `@` 不受影响
+ *    （`https://user:pass@host/o/r.git/a@b` → 只剥 `user:pass@`）；
+ * 2. authority 里没有 `@` 但含 `:`（密码里有 `/`，`https://user:pa/ss@host`）→ 剥到后面
+ *    第一个 `@`；
+ * 3. 其余情况保持原样（`https://host/o/r.git/a@b` 不是凭证）。
+ */
 function stripSchemeCredentials(value) {
-    return value.replace(URL_CREDENTIALS_RE, (match, scheme, span) => {
-        const userinfo = span.slice(0, -1);
-        if (URL_SAFE_USERINFO.has(userinfo.toLowerCase())) {
+    return value.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^\s]*)/g, (match, scheme, seg) => {
+        const boundary = seg.search(/[/?#]/);
+        const authority = boundary < 0 ? seg : seg.slice(0, boundary);
+        // 剥离终点：authority 内最后一个 `@`；否则视为密码含 `/`，取首个 `/` 之后第一个 `@`
+        let stripTo = -1;
+        const at = authority.lastIndexOf('@');
+        if (at >= 0) {
+            stripTo = at + 1;
+        }
+        else {
+            const later = seg.indexOf('@');
+            if (later >= 0 && authority.indexOf(':') >= 0) {
+                stripTo = later + 1;
+            }
+        }
+        if (stripTo < 0) {
             return match;
         }
-        const hasPassword = userinfo.indexOf(':') >= 0;
-        const insideAuthority = span.indexOf('/') < 0;
-        // `host/a@b` 这种「`/` 之后才是 `@`」的形态不是 userinfo，不能误剥路径
-        return hasPassword || insideAuthority ? scheme : match;
+        if (URL_SAFE_USERINFO.has(seg.slice(0, stripTo - 1).toLowerCase())) {
+            return match;
+        }
+        return scheme + seg.slice(stripTo);
     });
 }
 function sanitize(value, maxLen = MAX_LOG_LINE_LEN) {

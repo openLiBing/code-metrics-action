@@ -16,34 +16,52 @@
 const MAX_LOG_LINE_LEN = 2048;
 
 /**
- * `scheme://userinfo@host` 中的内嵌凭证（如 `https://oauth2:<token>@host/repo.git`）。
- *
- * 取「scheme 之后、该段内最后一个 `@` 之前」整段剥离，而不是按首个 `@` 截断：
- * 密码里含 `@`（`https://user:p@ss@host`）或含 `/`（`https://user:pa/ss@host`）时，
- * 按首个 `@` 截断会把密码后半段残留在日志里；整段剥离只留 `scheme://host`。
- * 路径里本来就带 `@`（`https://host/a@b`）时不是凭证，保持原样。
+ * 无 scheme 的 `user:pass@host/path`（git 报错里常见的裸 remote 地址）。
+ * 密码字符集排除 `:`，避免把「`time:12:30` 紧跟 `@` 与域名」的普通日志当成凭证；
+ * host 允许单标签与可选端口（如 localhost 加 `:8080`），尾部仍要求 `/<path>`。
  */
-const URL_CREDENTIALS_RE = /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^\s]*@)/g;
-
-/** 无 scheme 的 `user:pass@host/path`（git 报错里常见的裸 remote 地址）。 */
 const SCHEMELESS_CREDENTIALS_RE =
-  /(?<![\w/:@.-])([A-Za-z0-9._%+-]{1,64}):([^\s/@]{1,64})@(?=[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\/)/g;
+  /(?<![\w/:@.-])([A-Za-z0-9._%+-]{1,64}):([^\s/:@]{1,64})@(?=[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*(?::\d+)?\/)/g;
 
 /** `git` 是 SSH 场景的标准登录名（无密码），不属于泄露面，不能误剥。 */
 const URL_SAFE_USERINFO = new Set(['git']);
 
-/** 剥离 scheme URL 的 userinfo；`git@` 保留，路径中的 `@` 不受影响。 */
+/**
+ * `scheme://userinfo@host` 中的内嵌凭证（如 `https://oauth2:<token>@host/repo.git`）。
+ *
+ * 剥离范围限定在 authority 段（首个 `/`、`?`、`#` 之前）：
+ * 1. authority 里有 `@` → 取该段**最后一个** `@`，剥到它之后；路径里的 `@` 不受影响
+ *    （`https://user:pass@host/o/r.git/a@b` → 只剥 `user:pass@`）；
+ * 2. authority 里没有 `@` 但含 `:`（密码里有 `/`，`https://user:pa/ss@host`）→ 剥到后面
+ *    第一个 `@`；
+ * 3. 其余情况保持原样（`https://host/o/r.git/a@b` 不是凭证）。
+ */
 function stripSchemeCredentials(value: string): string {
-  return value.replace(URL_CREDENTIALS_RE, (match: string, scheme: string, span: string) => {
-    const userinfo = span.slice(0, -1);
-    if (URL_SAFE_USERINFO.has(userinfo.toLowerCase())) {
-      return match;
+  return value.replace(
+    /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^\s]*)/g,
+    (match: string, scheme: string, seg: string) => {
+      const boundary = seg.search(/[/?#]/);
+      const authority = boundary < 0 ? seg : seg.slice(0, boundary);
+      // 剥离终点：authority 内最后一个 `@`；否则视为密码含 `/`，取首个 `/` 之后第一个 `@`
+      let stripTo = -1;
+      const at = authority.lastIndexOf('@');
+      if (at >= 0) {
+        stripTo = at + 1;
+      } else {
+        const later = seg.indexOf('@');
+        if (later >= 0 && authority.indexOf(':') >= 0) {
+          stripTo = later + 1;
+        }
+      }
+      if (stripTo < 0) {
+        return match;
+      }
+      if (URL_SAFE_USERINFO.has(seg.slice(0, stripTo - 1).toLowerCase())) {
+        return match;
+      }
+      return scheme + seg.slice(stripTo);
     }
-    const hasPassword = userinfo.indexOf(':') >= 0;
-    const insideAuthority = span.indexOf('/') < 0;
-    // `host/a@b` 这种「`/` 之后才是 `@`」的形态不是 userinfo，不能误剥路径
-    return hasPassword || insideAuthority ? scheme : match;
-  });
+  );
 }
 
 function sanitize(value: any, maxLen: any = MAX_LOG_LINE_LEN) {

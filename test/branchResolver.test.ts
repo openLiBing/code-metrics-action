@@ -94,6 +94,9 @@ function feReKey(sha: string, namespace = 'refs/remotes/'): string {
 /** 全量引用列表桩 key。 */
 const ALL_REFS_KEY = 'for-each-ref --format=%(refname) refs/heads/ refs/remotes/';
 
+/** 捕获网络 fetch 的参数（断言补历史使用的远程与 refspec）。 */
+const netFetchCalls: string[][] = [];
+
 beforeEach(() => {
   jestRef.clearAllMocks();
 });
@@ -911,7 +914,7 @@ describe('logBranchResolution', () => {
   });
 });
 
-describe('多远程与上报兜底（R3 修复）', () => {
+describe('多远程选择、远程名白名单与降级上报', () => {
   test('selectRemote：唯一远程直接返回，不查 @{upstream}', () => {
     const run = jestRef.fn();
     expect(selectRemote(CWD, run as unknown as Runner, ['upstream'])).toBe('upstream');
@@ -991,6 +994,54 @@ describe('多远程与上报兜底（R3 修复）', () => {
       'origin',
       '+refs/heads/*:refs/remotes/origin/*'
     ]);
+  });
+
+  test('非 origin 远程补历史时使用该远程的 refspec', () => {
+    const run = makeRunner({
+      remote: 'upstream',
+      'rev-parse --verify --quiet v1.0.5^{commit}': 'aaa111',
+      [feReKey('aaa111')]: '',
+      [feReKey('aaa111', 'refs/heads/')]: '',
+      'rev-parse --is-shallow-repository': 'true',
+      'symbolic-ref --short refs/remotes/upstream/HEAD': 'upstream/master'
+    });
+    const net = makeRunner({});
+    netFetchCalls.length = 0;
+    const netTraced: Runner = (args, cwd) => {
+      if (args[0] === 'fetch') {
+        netFetchCalls.push(args);
+        return '';
+      }
+      return net(args, cwd);
+    };
+    expect(resolveBranchForRef(CWD, 'v1.0.5', run, netTraced).source).toBe('fallback-default');
+    expect(netFetchCalls).toEqual([
+      [
+        'fetch',
+        '--unshallow',
+        '--no-tags',
+        '--no-write-fetch-head',
+        'upstream',
+        '+refs/heads/*:refs/remotes/upstream/*'
+      ]
+    ]);
+  });
+
+  test('ref 带远程前缀且本地存在同名分支时，顶端提交按远程跟踪分支取', () => {
+    // 本地 refs/heads/feat 故意不打桩：一旦被优先使用就会抛 unstubbed，锁死 remoteFirst 行为
+    const run = makeRunner({
+      remote: 'origin\nupstream',
+      'rev-parse --abbrev-ref --symbolic-full-name @{upstream}': 'origin/master',
+      [ALL_REFS_KEY]: 'refs/remotes/upstream/feat',
+      'rev-parse --verify --quiet refs/remotes/origin/feat^{commit}': new Error('missing'),
+      'rev-parse --verify --quiet refs/remotes/upstream/feat^{commit}': SHA
+    });
+    expect(resolveBranchForRef(CWD, 'upstream/feat', run, NET_DOWN)).toEqual({
+      branch: 'feat',
+      source: 'ref-branch',
+      candidates: [],
+      commit: SHA
+    });
   });
 
   test('远端返回的默认分支名不合法时忽略（不写进上报值）', () => {

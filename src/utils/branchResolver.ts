@@ -260,10 +260,16 @@ function pickBranch(
  */
 const SAFE_REMOTE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
 
+/** 远程名长度上限：超长视作不可信输入，直接忽略。 */
+const MAX_REMOTE_NAME_LEN = 128;
+
+/** git ref 名长度上限（git 自身对 refname 的上限为 255 字节）。 */
+const MAX_REF_NAME_LEN = 255;
+
 /** 远程名是否安全可进 argv（与 isSafeRef 同口径的纵深防御）。 */
 function isSafeRemoteName(name: string): boolean {
   const value = String(name || '').trim();
-  return value.length > 0 && value.length <= 128 && SAFE_REMOTE_NAME_RE.test(value);
+  return value.length > 0 && value.length <= MAX_REMOTE_NAME_LEN && SAFE_REMOTE_NAME_RE.test(value);
 }
 
 /**
@@ -335,7 +341,7 @@ function resolveDefaultBranch(
     const stdout = netRun(['ls-remote', '--symref', '--', remote, 'HEAD'], gitCwd);
     const matched = /^ref:\s+refs\/heads\/(\S+)\s+HEAD/m.exec(stdout);
     // 远端返回的默认分支名同样是不可信输入（会进入上报 payload / 日志），必须过白名单
-    if (matched && matched[1] && isSafeRef(matched[1]) && matched[1].length <= 255) {
+    if (matched && matched[1] && isSafeRef(matched[1]) && matched[1].length <= MAX_REF_NAME_LEN) {
       return matched[1];
     }
   } catch {
@@ -420,6 +426,7 @@ function selectRemote(gitCwd: string, run: GitRunner, remotes: string[]): string
     return 'origin';
   }
   if (remotes.length === 1) {
+    core.debug(`[branch] 选用远程 ${remotes[0]}（依据：唯一远程）`);
     return remotes[0];
   }
   try {
@@ -430,14 +437,17 @@ function selectRemote(gitCwd: string, run: GitRunner, remotes: string[]): string
     const sorted = remotes.slice().sort((a, b) => b.length - a.length);
     const name = sorted.find((item) => upstream === item || upstream.startsWith(`${item}/`));
     if (name) {
+      core.debug(`[branch] 选用远程 ${name}（依据：当前分支 upstream）`);
       return name;
     }
   } catch {
     // detached HEAD / 无 upstream：继续按远程列表选择
   }
   if (remotes.indexOf('origin') >= 0) {
+    core.debug('[branch] 选用远程 origin（依据：origin 在远程列表中）');
     return 'origin';
   }
+  core.debug(`[branch] 选用远程 ${remotes[0]}（依据：第一个远程）`);
   return remotes[0];
 }
 
@@ -447,10 +457,18 @@ function selectRemote(gitCwd: string, run: GitRunner, remotes: string[]): string
  * 传入的 remote 顺序即查找优先级：ref 本身带远程前缀时把命中的远程排在最前，
  * 避免只查选定远程而取不到 `upstream/x` 这类分支的顶端提交。
  */
-function resolveBranchTip(gitCwd: string, branch: string, run: GitRunner, remotes: string[]): string {
-  for (const refname of [`refs/heads/${branch}`]) {
+function resolveBranchTip(
+  gitCwd: string,
+  branch: string,
+  run: GitRunner,
+  remotes: string[],
+  options: { remoteFirst?: boolean } = {}
+): string {
+  // ref 带远程前缀（如 upstream/x）时必须优先用该远程的跟踪分支：
+  // 否则仓内陈旧同名本地分支会抢先命中，使同源自检拿到错误的顶端提交。
+  if (!options.remoteFirst) {
     try {
-      return String(run(['rev-parse', '--verify', '--quiet', `${refname}^{commit}`], gitCwd)).trim();
+      return String(run(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`], gitCwd)).trim();
     } catch {
       // 继续尝试远程跟踪分支
     }
@@ -479,7 +497,7 @@ function matchBranchRef(
   run: GitRunner,
   knownRemotes?: string[],
   remote: string = 'origin'
-): { branch: string; remote: string } | null {
+): { branch: string; remote: string; viaRemote?: boolean } | null {
   const remotes = knownRemotes || listRemotes(gitCwd, run);
   let allRefs = '';
   try {
@@ -496,7 +514,7 @@ function matchBranchRef(
   const candidates = (remotes.length ? remotes : [remote]).slice().sort((a, b) => b.length - a.length);
   for (const item of candidates) {
     if (ref.startsWith(`${item}/`) && names.indexOf(`refs/remotes/${ref}`) >= 0) {
-      return { branch: ref.slice(item.length + 1), remote: item };
+      return { branch: ref.slice(item.length + 1), remote: item, viaRemote: true };
     }
   }
   // 兼容未列出远程名的情形
@@ -549,9 +567,10 @@ function resolveBranchForRef(
   const matched = matchBranchRef(gitCwd, value, run, remotes, remote);
   if (matched) {
     // 分支形态也带回顶端提交，供调用方与扫描根 HEAD 做同源自检；
-    // 命中的远程排最前（ref 写成 upstream/x 时才查得到该远程的跟踪分支）
+    // 命中的远程排最前（ref 写成 upstream/x 时才查得到该远程的跟踪分支）；
+    // ref 自带远程前缀时跳过本地分支，避免陈旧同名本地分支抢走顶端提交
     const tipRemotes = [matched.remote].concat(remotes.filter((item) => item !== matched.remote));
-    const tip = resolveBranchTip(gitCwd, matched.branch, run, tipRemotes);
+    const tip = resolveBranchTip(gitCwd, matched.branch, run, tipRemotes, { remoteFirst: matched.viaRemote });
     return { branch: matched.branch, source: 'ref-branch', candidates: [], commit: tip || undefined };
   }
   /** ref 无法归因时回落默认分支（README 契约：解析不到 → 默认分支 → 仍取不到才保留原值）。 */
@@ -604,8 +623,8 @@ function resolveBranchForRef(
     if (!deepened.ok) {
       degraded = true;
       core.warning(
-        `[branch] 浅克隆补历史失败（fetch --unshallow）：${sanitize(deepened.error || '未知错误')}；` +
-          '候选分支可能不完整'
+        `[branch] 远程 ${sanitize(remote)} 浅克隆补历史失败（fetch --unshallow）：` +
+          `${sanitize(deepened.error || '未知错误')}；候选分支可能不完整`
       );
     } else {
       try {
@@ -726,7 +745,7 @@ function fallbackReportedBranch(refInput: string, ciBranch: string): string {
   if (fromCi) {
     return sanitize(fromCi);
   }
-  return sanitize(String(refInput || '').trim()) as any;
+  return sanitize(String(refInput || '').trim());
 }
 
 /**

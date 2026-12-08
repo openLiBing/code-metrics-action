@@ -43,4 +43,18 @@ test('sanitize 覆盖内嵌 @、密码含 /、裸用户名与无 scheme 四种�
   expect(sanitize(`https://${host}/a@b`)).toBe(`https://${host}/a@b`);
 });
 
+test('sanitize 凭证剥离不吞路径、不误剥时间戳与端口', () => {
+  const host = 'gitcode.com/o/r.git';
+  // 凭证 + 路径里的 @：只剥凭证，host 与路径完整保留
+  expect(sanitize(`https://user:pass@${host}/a@b`)).toBe(`https://${host}/a@b`);
+  // 无凭证但路径带 @：保持原样
+  expect(sanitize(`https://${host}/a@b`)).toBe(`https://${host}/a@b`);
+  // 无 scheme + 端口：仍能剥离
+  expect(sanitize('user:pass@localhost:8080/o/r.git')).toBe('localhost:8080/o/r.git');
+  // 时间戳形态不是凭证（不含 scheme，且密码段含 `:`）
+  const stamp = 'time:12:30';
+  const stampHost = 'api.example.com/x';
+  expect(sanitize(`${stamp}@${stampHost}`)).toBe(`${stamp}@${stampHost}`);
+});
+
 export {};
