@@ -11,6 +11,9 @@ test('escapeCell 处理空值、竖线与换行', () => {
   expect(escapeCell(0)).toBe('0');
   expect(escapeCell('a|b')).toBe('a\\|b');
   expect(escapeCell('line1\nline2')).toBe('line1 line2');
+  // 先转义 & 再转义 < >，否则会产出 &amp;lt; 这类双重实体
+  expect(escapeCell('a&b<c>d|e')).toBe('a&amp;b&lt;c&gt;d\\|e');
+  expect(escapeCell('&amp;')).toBe('&amp;amp;');
 });
 
 test('formatCstTime 固定输出东八区时间', () => {

@@ -73,7 +73,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: code-metrics-scan
-        uses: openlibing/code-metrics-action@v1.0.6
+        uses: openlibing/code-metrics-action@v1.0.7
         with:
           # 可选：排除指定目录/文件，不传 exclude-dirs 时除内置排除目录外默认全量扫描
           # exclude-dirs: "node_modules,target,dist,.git,.github,.mvn"
@@ -81,7 +81,7 @@ jobs:
           # allowed-extensions: ".c,.cpp,.h"
 ```
 
-## GitCode Actions 接入
+## GitCode Actions 接入（OIDC 免密）
 
 ```yaml
 name: code-metrics-scan
@@ -112,7 +112,7 @@ jobs:
         uses: checkout
 
       - name: code-metrics-scan
-        uses: openlibing/code-metrics-action@v1.0.6
+        uses: openlibing/code-metrics-action@v1.0.7
         with:
           # 可选：排除指定目录/文件，不传 exclude-dirs 时除内置排除目录外默认全量扫描
           # exclude-dirs: "node_modules,target,dist,.git,.gitcode,.mvn,.trae,vendor"
@@ -121,6 +121,163 @@ jobs:
           # 不传时按内置"常见代码扩展名白名单 + 文件名特例"扫描
           # allowed-extensions: ".c,.cpp,.h"
 ```
+
+## 统一 CI 仓多仓批量模式（v1.0.7+）
+
+除单仓模式（在目标仓自身配置 workflow）外，v1.0.7 起支持**统一 CI 仓**：在一个 CI 仓配置一条流水线，通过 `strategy.matrix` 并发扫描多个目标仓并准确上报——每个 job 的上报数据归因到该 job 扫描的**目标仓**，而非 CI 仓。
+
+三个新增输入全部可选，缺省时单仓自扫行为不变；多仓场景优先从扫描根 git 元数据推断归因：
+
+| 输入         | 作用                                                                                                  |
+| ------------ | ----------------------------------------------------------------------------------------------------- |
+| `repository` | 目标仓标识，完整 `.git` URL 或 `owner/name` 短写。非空时作为上报 gitUrl；缺省从扫描根 git remote 推断 |
+| `ref`        | 目标仓引用，支持分支 / tag / commitId。非空时作为解析输入；缺省按「分支名 → tag 名 → 平台分支」推断   |
+| `path`       | 源码扫描根目录，缺省 `./`（与 checkout 的 `path` 同名同义）。目录不存在或越出工作区即报错             |
+
+**关键约定**：`path` 一般不用写——checkout 落在工作区根时，插件输入可以全部缺省，自动从扫描根推断。只有同一 job 里 checkout 到子目录时，才需要把 `path` 写成与 checkout 一致的值。
+
+- **GitCode：静态 `matrix.include` 人工维护**：
+
+  ```yaml
+  name: multi-repo-metrics-scan
+
+  on:
+    workflow_dispatch:
+
+  permissions:
+    repository: read # 仅本流水线所在仓的读权限
+    id-token: write # OIDC 免密认证必需
+
+  jobs:
+    metrics-scan:
+      runs-on: ["codearts-hosted", "ubuntu-latest", "x64", "slim"]
+      strategy:
+        fail-fast: false # 单仓失败不中断其余仓
+        matrix:
+          include: # 扫描范围在此直接维护；repository = 完整 .git URL；ref 必填（分支/tag/commitId 均可，tag/commitId 会解析到所属分支再上报）；path 缺省不写（checkout 落 ./）
+            - repository: https://gitcode.com/openlibing/openlibing-cicd.git
+              ref: master
+      steps:
+        - name: checkout-target # repository 传完整 .git URL
+          uses: checkout
+          with:
+            repository: ${{ matrix.repository }}
+            ref: ${{ matrix.ref }}
+        - name: code-metrics-scan
+          uses: openlibing/code-metrics-action@v1.0.7
+          # 插件输入全缺省：gitUrl / branchName / commitId 从扫描根 git 元数据推断即目标仓
+  ```
+
+  说明：GitCode 不支持 `fromJSON` 动态矩阵，job/step name 禁止表达式，网页 job 名会拼接矩阵值。
+
+- **GitHub：方式一——静态 `matrix.include` 人工维护**（与 GitCode 形态一致，仓数少或变更不频繁时首选）：
+
+  ```yaml
+  name: multi-repo-metrics-scan
+
+  on:
+    workflow_dispatch:
+
+  permissions:
+    contents: read
+    id-token: write # OIDC 免密认证必需
+
+  jobs:
+    metrics-scan:
+      runs-on: ubuntu-latest
+      strategy:
+        fail-fast: false # 单仓失败不中断其余仓
+        matrix:
+          include: # 扫描范围在此直接维护；repository = owner/name 短写；ref 必填（分支/tag/commitId 均可，tag/commitId 会解析到所属分支再上报）；path 缺省不写（checkout 落 ./）
+            - repository: openlibing/openlibing-cicd
+              ref: master
+      steps:
+        - name: checkout-target # actions/checkout 的 repository 只接受 owner/name 短写
+          uses: actions/checkout@v4
+          with:
+            repository: ${{ matrix.repository }}
+            ref: ${{ matrix.ref }}
+        - name: code-metrics-scan
+          uses: openlibing/code-metrics-action@v1.0.7
+          # 插件输入全缺省：gitUrl / branchName / commitId 从扫描根 git 元数据推断即目标仓
+  ```
+
+  说明：与 GitCode 版的唯一差异是 `repository` 填 `owner/name` 短写，`path` 同样缺省不写（落工作区根 `./`）。
+
+- **GitHub：方式二——`repos.json` + 前置 job + `fromJSON` 动态矩阵**（改扫描范围只动 JSON 文件，适合仓多、需集中管理）：
+
+  ```yaml
+  name: multi-repo-metrics-scan
+
+  on:
+    workflow_dispatch:
+
+  permissions:
+    contents: read
+    id-token: write # OIDC 免密认证必需
+
+  jobs:
+    setup:
+      runs-on: ubuntu-latest
+      outputs:
+        matrix: ${{ steps.parse.outputs.matrix }}
+      steps:
+        - uses: actions/checkout@v4 # 检出 CI 仓，读 scan-config/repos.json
+        - name: parse-repos
+          id: parse
+          run: |
+            MATRIX=$(node -e "const r=require('./scan-config/repos.json').repos; if(!Array.isArray(r)||!r.length||r.length>256) throw new Error('repos.json 需 1-256 条'); for(const x of r){ if(!/^[\w.-]+\/[\w.-]+$/.test(x.repository||'')||!/^[\w][\w.\/-]*$/.test(x.ref||'')||x.ref.includes('..')) throw new Error('repository/ref 非法: '+JSON.stringify(x)); } process.stdout.write(JSON.stringify(r.map(x=>({repo_name:x.repository.split('/').pop(),repository:x.repository,ref:x.ref}))))")
+            echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+    metrics-scan:
+      needs: setup
+      runs-on: ubuntu-latest
+      name: scan-${{ matrix.repo_name }} # GitHub 支持 name 表达式，job 显示仓名
+      strategy:
+        fail-fast: false
+        matrix:
+          include: ${{ fromJSON(needs.setup.outputs.matrix) }}
+      steps:
+        - name: checkout-target
+          uses: actions/checkout@v4
+          with:
+            repository: ${{ matrix.repository }}
+            ref: ${{ matrix.ref }}
+            # path 不写 → 落工作区根 ./
+        - name: code-metrics-scan
+          uses: openlibing/code-metrics-action@v1.0.7
+          # 插件输入全缺省：gitUrl / branchName / commitId 从扫描根 git 元数据推断即目标仓（与 GitCode 版一致）
+  ```
+
+  配套 `scan-config/repos.json`（`repository` 存 `owner/name` 短写，`ref` 支持分支 / tag / commitId）：
+
+  ```json
+  {
+    "repos": [
+      {
+        "repository": "openlibing/openlibing-cicd",
+        "ref": "master"
+      }
+    ]
+  }
+  ```
+
+  说明：`repos.json` 条目字段与 `actions/checkout` 同名，`repository` 填 `owner/name` 短写；setup 逐条校验并派生 `repo_name`，scan job 用 `matrix.include` 消费。
+
+**分支归因**：服务端按分支注册扫描记录，因此 `branchName` 上报的是分支名：
+
+1. `ref` 为分支名 → 原样上报。
+2. `ref` 为 tag 或 commitId → 插件查找包含该提交的分支，按「分支顶端命中 → 默认分支 → 字典序首个」选取，并在日志中打印所选分支。
+3. 查不到所属分支（如远端不可达）→ 回落默认分支并告警；默认分支也取不到时保留原值上报，扫描结果不受影响。
+
+检出 tag / 单个 commit 时通常是浅克隆，看不到分支引用，插件会自动补全历史后重查（仅此场景有额外网络请求）。
+
+**归因自检**：解析出的提交与扫描根 `HEAD` 不一致时告警，`commitId` 始终以扫描根为准。
+
+**开销与约束**：
+
+- 补全历史会下载全部分支历史；对时长敏感可在 `checkout` 设 `fetch-depth: 0`，插件检测到非浅克隆会跳过。
+- `ref` 必须是合法的 git 引用名，非法值不会进入 git 参数。
+- 日志中的 git 错误信息会先剔除 URL 内嵌凭证。
 
 ## 触发方式
 
@@ -132,16 +289,19 @@ jobs:
 
 ## 输入参数
 
-| 参数               | 必填 | 默认值                                      | 说明                                                                                                |
-| ------------------ | ---- | ------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| min-lines          | 否   | 10                                          | 重复代码检测阈值：连续代码块至少多少行才算一次重复（默认 10）                                       |
-| exclude-dirs       | 否   | -                                           | 排除目录/文件列表，逗号分隔，支持通配符，不填时除内置排除目录外默认全量扫描                         |
-| allowed-extensions | 否   | 50+ 常见代码扩展名，<br/>详情见「扫描范围」 | 允许的文件扩展名，逗号分隔。                                                                        |
-| output             | 否   | metrics.json                                | 结果输出文件路径                                                                                    |
-| apig-app-key       | 否   | -                                           | **已废弃**：APIG 网关 AppKey（AK）。请使用新的 OIDC 认证方式（见下方「上传认证」），无需任何凭证    |
-| apig-app-secret    | 否   | -                                           | **已废弃**：APIG 网关 AppSecret（SK），与 apig-app-key 配套。请使用新的 OIDC 认证方式，无需任何凭证 |
-| obs-ak             | 否   | -                                           | **已废弃**：OBS 访问密钥 AK。请使用新的 OIDC 认证方式，无需任何凭证                                 |
-| obs-sk             | 否   | -                                           | **已废弃**：OBS 访问密钥 SK，与 obs-ak 配套。请使用新的 OIDC 认证方式，无需任何凭证                 |
+| 参数               | 必填 | 默认值                                      | 说明                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| ------------------ | ---- | ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| min-lines          | 否   | 10                                          | 重复代码检测阈值：连续代码块至少多少行才算一次重复（默认 10）                                                                                                                                                                                                                                                                                                                                                                 |
+| exclude-dirs       | 否   | -                                           | 排除目录/文件列表，逗号分隔，支持通配符，不填时除内置排除目录外默认全量扫描                                                                                                                                                                                                                                                                                                                                                   |
+| allowed-extensions | 否   | 50+ 常见代码扩展名，<br/>详情见「扫描范围」 | 允许的文件扩展名，逗号分隔。                                                                                                                                                                                                                                                                                                                                                                                                  |
+| output             | 否   | metrics.json                                | 结果输出文件路径                                                                                                                                                                                                                                                                                                                                                                                                              |
+| repository         | 否   | -（推断）                                   | 目标仓标识（多仓模式，与 checkout 参数同名）。完整 `.git` URL 或 `owner/name` 短写（其他形态入口即报错，残缺 URL 如 `https://gitcode.com/` 亦判非法）；非空时作为上报 gitUrl（短写按扫描根 remote host 拼完整 URL）；缺省从扫描根 git remote 推断                                                                                                                                                                             |
+| ref                | 否   | -（推断）                                   | 目标仓引用（多仓模式，与 checkout 参数同名，分支 / tag / commitId 三形态）。ref 值先解析为**所属分支**再上报 branchName：分支名原样上报，tag / commitId 按「分支顶端命中 → 默认分支 → 字典序首个」解析（解析不到回落默认分支并告警，`[branch]` 日志给出依据与候选）；缺省推断链：分支名 → tag 名 → 短 sha → 平台分支兜底（tag / 短 sha 命中后同样解析到所属分支，短 sha 仅多仓/目标仓模式启用，单仓 PR 事件回落平台目标分支） |
+| path               | 否   | ./                                          | 源码扫描根目录，相对 workspace 路径（与 checkout 参数同名，'./' 与 '.' 视同未提供）。目录不存在即报错；解析（含符号链接）后必须位于工作区内，越界即报错                                                                                                                                                                                                                                                                       |
+| apig-app-key       | 否   | -                                           | **已废弃**：APIG 网关 AppKey（AK）。请使用新的 OIDC 认证方式（见下方「上传认证」），无需任何凭证                                                                                                                                                                                                                                                                                                                              |
+| apig-app-secret    | 否   | -                                           | **已废弃**：APIG 网关 AppSecret（SK），与 apig-app-key 配套。请使用新的 OIDC 认证方式，无需任何凭证                                                                                                                                                                                                                                                                                                                           |
+| obs-ak             | 否   | -                                           | **已废弃**：OBS 访问密钥 AK。请使用新的 OIDC 认证方式，无需任何凭证                                                                                                                                                                                                                                                                                                                                                           |
+| obs-sk             | 否   | -                                           | **已废弃**：OBS 访问密钥 SK，与 obs-ak 配套。请使用新的 OIDC 认证方式，无需任何凭证                                                                                                                                                                                                                                                                                                                                           |
 
 上传功能默认开启：全量上报文件（元数据 + 总体指标 + fileDetails + identicalFileDetails + duplicationOccurrences）先上传到 OBS，再通过 APIG 接口上报元数据与 OBS 下载链接。
 

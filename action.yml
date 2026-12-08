@@ -1,6 +1,6 @@
 name: "openlibing-code-metrics-action"
 author: "openLiBing"
-version: 1.0.6
+version: 1.0.7
 description: "代码度量扫描插件 - 检测代码规模、平均函数代码行数、平均圈复杂度、代码重复率和文件重复率"
 inputs:
   min-lines:
@@ -46,6 +46,42 @@ inputs:
     layout:
       type: "input"
       label: "结果输出文件路径"
+      extend_prop:
+        visible_conditions: []
+        disabled_conditions: []
+      validation:
+        required_message: ""
+  repository:
+    description: "扫描目标仓标识（与 checkout 参数同名，两种形态）：完整 .git URL（如 https://gitcode.com/owner/repo.git，GitCode 形态）或 owner/name 短写（GitHub checkout 同口径）。非空时作为上报 gitUrl：完整 URL 剥内嵌凭证与尾部斜杠；短写按扫描根 git remote 的 host 拼完整 URL（推断不出按平台上下文兜底）。非上述两种形态即报错。缺省时从扫描根 git remote 推断（单仓既有行为）"
+    required: false
+    default: ""
+    layout:
+      type: "input"
+      label: "目标仓（多仓模式）"
+      extend_prop:
+        visible_conditions: []
+        disabled_conditions: []
+      validation:
+        required_message: ""
+  ref:
+    description: "扫描目标仓引用（与 checkout 参数同名，支持分支 / tag / commitId 三形态）。非空时以此值作为归因输入（并短路 git 推断链）：分支名（含远程跟踪分支，origin/x 归一为 x）原样上报，本地查询、零网络；tag / commitId 先解析为该提交所属分支再上报 branchName（规则：分支顶端命中 → 默认分支 → 字典序首个，候选见 [branch] 日志；浅克隆且候选为空或无顶端命中时才 fetch --unshallow 补历史，remote 优先取 upstream 远程、其次 origin）；解析不到则回落默认分支并告警（默认分支探测：本地 <remote>/HEAD → ls-remote --symref → 本地 master/main → ls-remote --heads），仍取不到保留剥凭证后的原值上报（服务端可能提示分支未录入）。归因自检：解析提交与扫描根 HEAD 不同源时告警。ref 须为合法 git 引用名，非法值不进入 git 参数。缺省推断链：分支名 → detached 精确匹配 tag 名（始终启用，保持 v1.0.6 行为）→ 短 sha（commitId 形态，仅多仓/目标仓模式）→ 平台分支兜底；推断出的 tag / 短 sha 同样解析到所属分支。多仓/目标仓模式 = repository 显式提供，或扫描根 git remote 可解析为完整 URL 且与流水线所在仓不同；仅 path 显式不算，remote 不可解析（本地路径 / file:// 等）或平台仓标识非 owner/repo 形态时保守按单仓处理。单仓自扫 detached HEAD 无精确 tag 时保持平台目标分支兜底（v1.0.6 行为）"
+    required: false
+    default: ""
+    layout:
+      type: "input"
+      label: "目标仓引用（多仓模式）"
+      extend_prop:
+        visible_conditions: []
+        disabled_conditions: []
+      validation:
+        required_message: ""
+  path:
+    description: "源码扫描根目录，相对 workspace 的路径（与 checkout 参数同名）。缺省 './'（与 checkout path 缺省落工作区根对齐；'./' 与 '.' 视同未提供，GitCode 注入 default 不影响缺省即推断语义）。目录不存在或解析到工作区外即报错，不静默扫描错误目录；显式传入仅用于非约定布局（如 monorepo 子路径）"
+    required: false
+    default: ""
+    layout:
+      type: "input"
+      label: "扫描根目录（多仓模式）"
       extend_prop:
         visible_conditions: []
         disabled_conditions: []

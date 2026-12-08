@@ -102,9 +102,12 @@ interface SummaryOptions {
   english?: boolean;
 }
 
-/** Markdown 表格单元格转义：竖线必须转义，换行压平，避免撑破表格 */
+/** Markdown 表格单元格转义：HTML 元字符实体化，竖线转义，换行压平，避免撑破表格或被渲染成标签 */
 export function escapeCell(value: unknown): string {
   return String(value === null || value === undefined || value === '' ? '-' : value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
     .replace(/\|/g, '\\|')
     .replace(/\r?\n/g, ' ');
 }

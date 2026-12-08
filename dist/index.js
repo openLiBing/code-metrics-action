@@ -58795,7 +58795,9 @@ const fs = __nccwpck_require__(9896);
 const os = __nccwpck_require__(857);
 const { execSync, execFile, execFileSync } = __nccwpck_require__(5317);
 const { sanitize } = __nccwpck_require__(3262);
-const { IS_GITHUB, ciEnv, resolveCiBranch, resolveBranchName, resolveRepoUrlFromEnv, setCiOutput } = __nccwpck_require__(42);
+const { normalizePathInput, resolveSourceDir, extractCleanGitUrl, isFullGitUrl, isValidRepoShortName, isWithinWorkspace, resolveGitUrl, resolveRefFromGit, shouldAllowDetachedInference, deriveCommitId } = __nccwpck_require__(3316);
+const { isSafeRef, resolveReportedBranchWithMeta, fallbackReportedBranch, isSameOrigin } = __nccwpck_require__(851);
+const { IS_GITHUB, ciEnv, resolveCiBranch, resolveRepoUrlFromEnv, setCiOutput } = __nccwpck_require__(42);
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 const summary_1 = __nccwpck_require__(8633);
 // 兼容下划线格式的环境变量名（CI 平台 env 块通常不支持连字符变量名）
@@ -58885,8 +58887,54 @@ async function detectPipIndexUrl() {
 }
 async function run() {
     try {
-        // 源代码目录固定为当前目录（线上环境由 checkout 步骤决定扫描内容）
-        const sourceDir = './';
+        // ===== 统一 CI 仓多仓批量模式输入（v1.0.7，与 checkout 参数同名，全部 optional）=====
+        // 缺省即推断：单仓自扫沿用 v1.0.6 行为（tag 归因不受影响，短 sha 归因仅多仓/目标仓模式启用）
+        // repository：目标仓标识（完整 .git URL 或 owner/name 短写）。非空时作为上报 gitUrl（短写拼 host 成完整 URL）
+        const repositoryInput = getInput('repository').trim();
+        // ref：目标仓引用（分支 / tag / commitId 三形态）。非空时优先于 git 推断链与平台分支兜底
+        const refInput = getInput('ref').trim();
+        // path：显式扫描根目录（'./' 与 '.' 归一化为未提供，见 multiRepo.ts 说明）
+        const pathInput = normalizePathInput(getInput('path'));
+        // 显式输入判定（仅用于日志/提示，不参与归因门控）：repository 或 path 显式提供时成立。
+        // 注意 path 不是「多仓归因」信号（见 multiRepo.ts shouldAllowDetachedInference：单仓 monorepo 传 path 不算多仓）
+        const explicitInputMode = !!(repositoryInput || pathInput);
+        // repository 形态入口校验：只接受完整 git URL 或 owner/name 短写，拼错即失败（避免畸形 URL 延后到上报阶段）
+        // 错误信息先剥凭证再 sanitize，防输入内嵌凭证进入日志（Ref #45 #64）
+        if (repositoryInput && !isFullGitUrl(repositoryInput) && !isValidRepoShortName(repositoryInput)) {
+            throw new Error(`repository 仅支持完整 git URL 或 owner/name 短写，实际输入: ${sanitize(extractCleanGitUrl(repositoryInput))}`);
+        }
+        // 扫描根派生：path 归一化后非空（显式覆盖）> './'（单仓既有行为，与 checkout path 缺省落工作区根对齐）
+        const sourceDir = resolveSourceDir(pathInput);
+        if (pathInput) {
+            // fail-fast：显式扫描根不存在即失败，不静默回退扫描错误目录（只回显用户输入，不落绝对路径，Ref #60）
+            const resolvedScanRoot = path.resolve(pathInput);
+            // stat/realpath 的原生异常可能带 runner 绝对路径（EACCES/ELOOP/TOCTOU），统一转成只含用户输入的提示
+            let scanRootUsable = false;
+            try {
+                scanRootUsable = fs.existsSync(resolvedScanRoot) && fs.statSync(resolvedScanRoot).isDirectory();
+            }
+            catch (e) {
+                scanRootUsable = false;
+            }
+            if (!scanRootUsable) {
+                throw new Error(`path 目录不存在或不是目录: ${sanitize(pathInput)}`);
+            }
+            // 边界校验：扫描根必须位于工作区内（防 path: '/' 或 '../..' 扫描并上传工作区外文件）
+            // realpath 消解符号链接后再比较，避免链接绕过；workspace 根以进程 cwd 为准（CI runner 即工作区）
+            let workspaceRoot = '';
+            let realScanRoot = '';
+            try {
+                workspaceRoot = fs.realpathSync(process.cwd());
+                realScanRoot = fs.realpathSync(resolvedScanRoot);
+            }
+            catch (e) {
+                throw new Error(`path 无法解析（权限不足或符号链接异常）: ${sanitize(pathInput)}`);
+            }
+            if (!isWithinWorkspace(realScanRoot, workspaceRoot)) {
+                // 不输出 runner 绝对路径（Ref #60），只提示相对 workspace 的输入值
+                throw new Error(`path 必须位于工作区内（不允许 '../' 或绝对路径越界）: ${sanitize(pathInput)}`);
+            }
+        }
         const excludeDirs = getInput('exclude-dirs')
             ? getInput('exclude-dirs').split(',').map((s) => s.trim())
             : [];
@@ -58935,45 +58983,131 @@ async function run() {
         }
         let gitUrl = '';
         let branchName = '';
+        let targetHeadSha = '';
         const gitRoot = findGitRoot(sourceDir);
         const gitCwd = gitRoot || process.cwd();
         if (!gitRoot) {
-            core.warning(`未在 sourceDir(${sourceDir}) 的上级目录找到 .git，将使用工作区根目录的 git remote，可能与被扫描仓库不一致`);
+            core.warning(`未在 sourceDir(${sanitize(sourceDir)}) 的上级目录找到 .git，` +
+                '将使用工作区根目录的 git remote，可能与被扫描仓库不一致');
         }
         try {
             const remoteUrl = execSync('git remote get-url origin', { encoding: 'utf8', cwd: gitCwd }).trim();
             // 清洗掉 url 中可能存在的内嵌凭证（任意 scheme 的 userinfo，如 http://user:pass@host/），
             // 保留 ssh://git@ 标准用户名（Ref #45 #66，与 sec-comp #38 已批准实施同款）
-            gitUrl = remoteUrl.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)(?!git@)[^@/]+@/, '$1');
-            branchName = execSync('git rev-parse --abbrev-ref HEAD', { encoding: 'utf8', cwd: gitCwd }).trim();
-            // detached HEAD（如 checkout 了 tag）时尝试获取 tag 名
-            if (branchName === 'HEAD') {
+            gitUrl = extractCleanGitUrl(remoteUrl);
+        }
+        catch (e) {
+            core.warning(`从 git 命令获取仓库 remote 失败: ${sanitize(e && e.message)}`);
+        }
+        // 多仓模式归因可观测性：输入与扫描根不在目标仓时，若 commitId 只能回落平台 sha 须显式提示
+        // repository 可能内嵌凭证，先剥凭证再 sanitize（Ref #45 #64）
+        if (explicitInputMode || refInput) {
+            core.info(`多仓模式输入: repository=${sanitize(extractCleanGitUrl(repositoryInput)) || '(推断)'} ` +
+                `ref=${sanitize(refInput) || '(推断)'} path=${sanitize(pathInput) || './'}`);
+        }
+        if (!gitRoot && (explicitInputMode || refInput)) {
+            core.warning('多仓模式未找到扫描根 .git，commitId 将回落平台触发 sha，可能不代表目标仓');
+        }
+        // git 推断链原始输出采集（决策纯函数在 multiRepo.ts；ref 推断链 = 分支→tag→短sha→平台兜底）
+        let abbrevRef = '';
+        let tagName = '';
+        let shortSha = '';
+        // ref 显式传入时整条推断链短路（结果会被 ref 覆盖），省去 3 次 git 子进程
+        if (!refInput) {
+            try {
+                abbrevRef = execSync('git rev-parse --abbrev-ref HEAD', { encoding: 'utf8', cwd: gitCwd }).trim();
+            }
+            catch (e) {
+                core.warning(`从 git 命令获取引用失败: ${sanitize(e && e.message)}`);
+            }
+            // detached HEAD（checkout 了 tag / commitId）时依次尝试 tag 名与短 sha（commit 形态归因）
+            if (abbrevRef === 'HEAD') {
                 try {
-                    branchName = execSync('git describe --tags --exact-match', { encoding: 'utf8', cwd: gitCwd }).trim();
+                    tagName = execSync('git describe --tags --exact-match', { encoding: 'utf8', cwd: gitCwd }).trim();
                 }
                 catch (e) {
-                    core.warning('当前为 detached HEAD 且无法获取 tag 名');
+                    core.warning(`当前为 detached HEAD 且无精确匹配 tag（${sanitize(e && e.message)}），采集短 sha 备用`);
+                }
+                if (!tagName) {
+                    try {
+                        shortSha = execSync('git rev-parse --short HEAD', { encoding: 'utf8', cwd: gitCwd }).trim();
+                    }
+                    catch (e) {
+                        core.warning(`当前为 detached HEAD 且无法获取短 sha: ${sanitize(e && e.message)}`);
+                    }
                 }
             }
         }
-        catch (e) {
-            core.warning(`从 git 命令获取仓库信息失败: ${e.message}`);
-        }
-        // GitHub 兜底：git 命令不可用时（如浅克隆异常），用平台上下文拼仓库地址
+        // 短 sha 归因门控（tag 归因不受门控，保持 v1.0.6 行为）：
+        // repository 显式提供 → 多仓模式；或扫描根 remote 与流水线所在仓（平台上下文）不同 → 目标仓模式。
+        // 仅 path 显式（单仓 monorepo）不算多仓信号，PR 事件 detached HEAD 须回落平台目标分支；
+        // 平台上下文兼容 GitCode 的 ATOMGIT_REPOSITORY / ATOMGIT_REPO / GIT_REPOSITORY 三种写法。
+        const platformRepo = IS_GITHUB
+            ? ciEnv('repository')
+            : String(process.env.ATOMGIT_REPOSITORY || process.env.ATOMGIT_REPO || process.env.GIT_REPOSITORY || '').trim();
+        const allowShortShaInference = shouldAllowDetachedInference(!!repositoryInput, gitUrl, platformRepo);
+        // 推断链决策：分支名 → tag 名（始终）→ 短 sha（仅多仓/目标仓模式）→ 平台上下文分支兜底（单仓既有链路保留）
+        branchName = resolveRefFromGit(abbrevRef, tagName, shortSha, ciBranch, allowShortShaInference);
+        // repository 显式覆盖（完整 URL 归一化 / owner/name 短写拼 host），非空时优先于推断
+        gitUrl = resolveGitUrl(repositoryInput, gitUrl, IS_GITHUB);
+        // GitHub 兜底：git 命令不可用时（如浅克隆异常），用平台上下文拼仓库地址（仅推断模式）
         if (!gitUrl) {
             gitUrl = resolveRepoUrlFromEnv();
         }
-        // 游离 HEAD（GitHub PR 合并引用）与空值均回落到平台上下文分支（PR 事件为目标分支）
-        branchName = resolveBranchName(branchName, ciBranch);
-        // repository 字段已移除：写死 source-dir 后，工作流所在仓 git_url 即扫描仓，
-        // 后端从 gitUrl 提取 owner/repo 拼接流水线链接
+        // ref 显式覆盖优先级最高（分支 / tag / commitId 三形态）：
+        // 分支名原样上报；tag / commitId 先解析到该提交所属分支再上报
+        // （服务端按分支注册扫描记录，直接上报 tag/sha 会「分支未录入」且不建记录，2026-12-08 用户要求）。
+        // ref 来自 action 输入（外部可控）：非法 refname 不进入 git 参数，回落平台分支并告警。
+        let resolvedRefCommit = null;
+        if (refInput && !isSafeRef(refInput)) {
+            core.warning(`ref=${sanitize(refInput)} 不是合法的 git 引用（含非法字符），已忽略解析；` +
+                '上报值剥离了内嵌凭证与控制字符');
+            branchName = fallbackReportedBranch(refInput, ciBranch);
+        }
+        else if (refInput) {
+            if (gitRoot) {
+                const resolved = resolveReportedBranchWithMeta(gitCwd, refInput);
+                branchName = resolved.branch;
+                resolvedRefCommit = resolved.commit;
+            }
+            else {
+                branchName = refInput;
+            }
+        }
+        else if (gitRoot && branchName && (branchName === tagName || (shortSha && branchName === shortSha))) {
+            // 推断链产出 tag 名 / 短 sha（单仓 tag 检出、多仓/目标仓 detached HEAD）→ 同样解析到所属分支；
+            // 平台分支兜底值（ciBranch）属分支形态，不进入解析；PR 事件的合并提交无 tag/短 sha，保持原链路
+            const resolved = resolveReportedBranchWithMeta(gitCwd, branchName);
+            branchName = resolved.branch;
+            resolvedRefCommit = resolved.commit;
+        }
+        // commitId 无条件取扫描根（目标仓）真实 HEAD：多仓模式 = 目标仓提交；
+        // 单仓模式与平台触发 sha 同值，零回归。取不到回落平台触发 sha（可溯源流水线）
+        if (gitRoot) {
+            try {
+                targetHeadSha = execSync('git rev-parse HEAD', { encoding: 'utf8', cwd: gitRoot }).trim();
+            }
+            catch (e) {
+                core.warning(`获取扫描根 HEAD 失败，commitId 回落平台触发 sha: ${sanitize(e && e.message)}`);
+            }
+        }
+        // 归因自检：ref 解析出的提交与实际扫描的 HEAD 不同源时说明检出内容与声明 ref 不一致
+        // （checkout 未生效 / path 指向错仓 / 检出后被覆盖），不阻断扫描但必须可观测
+        if (!isSameOrigin(resolvedRefCommit, targetHeadSha)) {
+            core.warning(`ref 指向的提交 ${sanitize(String(resolvedRefCommit).slice(0, 12))} 与扫描根 HEAD ` +
+                `${sanitize(String(targetHeadSha).slice(0, 12))} 不一致，commitId 以扫描根为准`);
+        }
+        // payload 的 repository 字段已移除（勿与 v1.0.7 新增的同名输入混淆）：
+        // 单仓模式下工作流所在仓 git_url 即扫描仓，后端从 gitUrl 提取 owner/repo 拼接流水线链接；
+        // 多仓模式（repository 非空）下 gitUrl 已被显式覆盖为目标仓 URL
         // pipelineRunId / runNumber / commitId / pipelineName：
         // 按已判定的平台只读取对应变量（GitHub: GITHUB_*，GitCode: ATOMGIT_*）
         const pipelineRunId = ciEnv('runId');
         // runNumber 从环境变量获取，仅作记录
         const runNumber = ciEnv('runNumber');
-        // commitId：触发本次工作流的提交 SHA，口径与 CodeQL 上报（openlibing-upload-sarif）一致
-        const commitId = ciEnv('sha');
+        // commitId：无条件 = 扫描根真实提交（单仓与平台 sha 同值，口径与 CodeQL 上报 openlibing-upload-sarif 一致；
+        // 多仓 = 目标仓真实 HEAD），取不到回落平台触发 sha
+        const commitId = deriveCommitId(targetHeadSha, ciEnv('sha'));
         // pipelineName：流水线名称，供度量数据下钻页展示来源流水线
         const pipelineName = ciEnv('workflow');
         // 加载内置默认配置（配置文件能力已移除，运行参数统一由 action 输入覆盖）
@@ -59079,7 +59213,8 @@ async function run() {
             output: config.output,
             upload: true,
             gitUrl: gitUrl,
-            branchName: branchName,
+            // 分支名可能来自远端 for-each-ref（外部可控）：上报前去不可见/双向字符与凭证
+            branchName: sanitize(branchName),
             pipelineRunId: pipelineRunId,
             runNumber: runNumber,
             commitId: commitId,
@@ -59124,8 +59259,8 @@ async function run() {
         // 运行摘要：GitHub 写 GITHUB_STEP_SUMMARY，GitCode 写 ATOMGIT_STEP_SUMMARY，统一使用 Markdown 表格
         // GitHub 平台摘要固定输出全英文，GitCode 保持原有中文文案
         appendStepSummary((0, summary_1.buildSummaryMarkdown)({
-            gitUrl,
-            branchName,
+            gitUrl: sanitize(gitUrl),
+            branchName: sanitize(branchName),
             commitId,
             pipelineRunId,
             runNumber,
@@ -60021,6 +60156,700 @@ module.exports = CoderepoUploader;
 
 /***/ }),
 
+/***/ 851:
+/***/ ((module, exports, __nccwpck_require__) => {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+const core = __nccwpck_require__(7484);
+const { execFileSync } = __nccwpck_require__(5317);
+const { sanitize } = __nccwpck_require__(3262);
+/** 网络型 git 调用超时（毫秒）：连接失败会立即抛错，仅在黑洞网络下吃满该上限。 */
+const NETWORK_TIMEOUT_MS = 60000;
+/** 日志中候选分支的最大展示数（避免长候选集淹没日志）。 */
+const MAX_LOGGED_CANDIDATES = 10;
+/**
+ * git 子进程 stdout 上限（Node 默认 1MB）：分支/标签极多的仓
+ * （`for-each-ref` 全量引用、`ls-remote --heads`）会超限并抛 ENOBUFS。
+ */
+const MAX_GIT_BUFFER = 32 * 1024 * 1024;
+/** 统一包装 execFileSync：超限时先告警再抛错，避免被上层当成「无该引用」静默降级。 */
+function execGit(args, options) {
+    try {
+        return String(execFileSync('git', args, { ...options, maxBuffer: MAX_GIT_BUFFER })).trim();
+    }
+    catch (e) {
+        const message = e && e.message ? String(e.message) : '';
+        if ((e && e.code === 'ENOBUFS') || message.indexOf('maxBuffer') >= 0) {
+            core.warning(`[branch] git ${args[0] || ''} 输出超过 ${Math.round(MAX_GIT_BUFFER / (1024 * 1024))}MB 上限，` +
+                '引用列表可能不完整');
+        }
+        throw e;
+    }
+}
+/** 默认执行器：参数数组直传（不经 shell），stdout 去尾空白。 */
+function runGit(args, cwd) {
+    return execGit(args, { encoding: 'utf8', cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+}
+/**
+ * 网络型执行器（fetch / ls-remote）：关闭交互式凭证提示（runner 无 TTY 时避免挂起），
+ * 并设超时；仍走参数数组不经 shell。
+ */
+function runGitNetwork(args, cwd) {
+    return execGit(args, {
+        encoding: 'utf8',
+        cwd,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: NETWORK_TIMEOUT_MS,
+        env: {
+            ...process.env,
+            GIT_TERMINAL_PROMPT: '0',
+            GCM_INTERACTIVE: 'never'
+        }
+    });
+}
+/**
+ * ref 路径段长度上限：git 本身**不限制** refname 总长，255 是底层文件系统对单段文件名
+ * （NAME_MAX）的限制，故按 `/` 分段后逐段校验，整串可以更长。
+ */
+const MAX_REF_SEGMENT_LEN = 255;
+/**
+ * 会被日志/上报值搞乱的字符类：
+ * - `\p{Cc}` 控制字符（含 C0、C1 的 NEL / 8-bit CSI）
+ * - `\p{Z}` 各种 Unicode 空白分隔符（NBSP、EM SPACE、IDEOGRAPHIC SPACE 等）
+ * - `\p{Cf}` 全部格式字符（零宽、双向覆写、ALM、Hangul Filler、标签字符、预pend 等）
+ */
+const UNSAFE_REF_CHARS_RE = /[\p{Cc}\p{Z}\p{Cf}]/u;
+/** 变体选择符（BMP U+FE00–FE0F + 补充平面 U+E0100–E01EF）：会与前一字符组合。 */
+const VARIATION_SELECTOR_RE = /[\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/u;
+/** Hangul 填充字符（U+115F/1160/3164/FFA0）：属字母类（Lo）但视觉为空，可做分支名伪装。 */
+const FILLER_CHARS_RE = /[\u115f\u1160\u3164\uffa0]/u;
+/**
+ * ref 是否可安全用于 git 参数：按 `git check-ref-format` 口径校验。
+ * 拒绝控制字符/空白、不可见与双向覆写字符、`~ ^ : ? * [ \\`、`..`、`@{`、单 `@`、
+ * 首尾 `/`、`//`、以 `.` 开头或结尾的路径段、`.lock` 结尾、前导 `-`、超长（>255）。
+ * 允许 git 合法的特殊字符（`+ = ! # $ % & ' ( ) , ; < > | " { }` 等）——
+ * 调用走 argv 数组不经 shell，这些字符无命令注入语义；非 ASCII 的 CJK 等可见字符
+ * 是 git 合法 ref（`git check-ref-format --branch "v1.0.0-发布"` 通过），必须放行，
+ * 只拒绝会把日志/上报值搞乱或视觉伪装的不可见字符。
+ */
+function isSafeRef(ref) {
+    const value = String(ref || '').trim();
+    if (!value ||
+        value.startsWith('-') ||
+        value.split('/').some((seg) => Buffer.byteLength(seg, 'utf8') > MAX_REF_SEGMENT_LEN)) {
+        return false;
+    }
+    if (UNSAFE_REF_CHARS_RE.test(value) || VARIATION_SELECTOR_RE.test(value) || FILLER_CHARS_RE.test(value)) {
+        return false;
+    }
+    if (/[~^:?*[\\]/.test(value)) {
+        return false;
+    }
+    if (value === '@' || value.indexOf('..') >= 0 || value.indexOf('@{') >= 0) {
+        return false;
+    }
+    if (value.startsWith('/') || value.endsWith('/') || value.indexOf('//') >= 0) {
+        return false;
+    }
+    if (value.endsWith('.') || value.endsWith('.lock')) {
+        return false;
+    }
+    return value.split('/').every((part) => Boolean(part) && !part.startsWith('.') && !part.endsWith('.lock'));
+}
+/**
+ * 解析 `git for-each-ref --contains <commit> --format='%(refname) %(objectname)'` 的输出
+ * 为 {name, sha} 列表。
+ * - 支持 `refs/remotes/<remote>/<name>` 与 `refs/heads/<name>`；`HEAD` 符号引用不作为候选；
+ * - 传 remotes（已知远程名列表）时按最长前缀匹配剥远程名，兼容远程名自身含 `/`；
+ * - 优先只取指定远程（默认 origin）的分支，该远程无任何分支时才退化为任意远程（去重）。
+ */
+function parseContainingRefs(stdout, remote = 'origin', remotes) {
+    const primary = [];
+    const others = [];
+    const local = [];
+    const seen = new Set();
+    const knownRemotes = (remotes || [])
+        .map((item) => String(item || '').trim())
+        .filter(Boolean)
+        .sort((a, b) => b.length - a.length);
+    const splitRemote = (refname) => {
+        const rest = refname.slice('refs/remotes/'.length);
+        if (knownRemotes.length > 0) {
+            for (const candidate of knownRemotes) {
+                if (rest.startsWith(`${candidate}/`)) {
+                    return { remote: candidate, name: rest.slice(candidate.length + 1) };
+                }
+            }
+            return null;
+        }
+        const matched = /^([^/]+)\/(.+)$/.exec(rest);
+        return matched ? { remote: matched[1], name: matched[2] } : null;
+    };
+    for (const raw of String(stdout || '').split(/\r?\n/)) {
+        const line = raw.trim();
+        if (!line) {
+            continue;
+        }
+        // format 为「refname + 空格 + objectname」，refname 不含空格，取最后一个空格切分更稳
+        const sep = line.lastIndexOf(' ');
+        if (sep <= 0) {
+            continue;
+        }
+        const refname = line.slice(0, sep).trim();
+        // line 已 trim 且 sep > 0，故 sha 必然非空
+        const sha = line.slice(sep + 1).trim();
+        if (refname.startsWith('refs/heads/')) {
+            const name = refname.slice('refs/heads/'.length);
+            if (name && name !== 'HEAD' && !seen.has(`local/${name}`)) {
+                seen.add(`local/${name}`);
+                local.push({ name, sha });
+            }
+            continue;
+        }
+        if (!refname.startsWith('refs/remotes/')) {
+            continue;
+        }
+        const parsed = splitRemote(refname);
+        if (!parsed || !parsed.name || parsed.name === 'HEAD') {
+            continue;
+        }
+        const key = `${parsed.remote}/${parsed.name}`;
+        if (seen.has(key)) {
+            continue;
+        }
+        seen.add(key);
+        (parsed.remote === remote ? primary : others).push({ name: parsed.name, sha });
+    }
+    const list = primary.length ? primary : others.length ? others : local;
+    const deduped = [];
+    const names = new Set();
+    for (const item of list) {
+        if (names.has(item.name)) {
+            continue;
+        }
+        names.add(item.name);
+        deduped.push(item);
+    }
+    return deduped;
+}
+/**
+ * 三级选取规则（纯函数）：
+ * 1. 有「分支顶端命中」（分支 HEAD 正好是该提交）→ 优先默认分支，其次字典序首个；
+ * 2. 否则默认分支在候选集内 → 默认分支；
+ * 3. 否则候选集字典序首个。
+ */
+function pickBranch(candidates, tipBranches, defaultBranch) {
+    const values = Array.from(new Set((candidates || []).map((item) => String(item || '').trim()).filter(Boolean))).sort();
+    if (values.length === 0) {
+        return null;
+    }
+    const tips = new Set((tipBranches || []).map((item) => String(item || '').trim()).filter(Boolean));
+    const def = String(defaultBranch || '').trim();
+    if (tips.size > 0) {
+        if (def && tips.has(def)) {
+            return { branch: def, source: 'tip-match' };
+        }
+        return { branch: Array.from(tips).sort()[0], source: 'tip-match' };
+    }
+    if (def && values.indexOf(def) >= 0) {
+        return { branch: def, source: 'default-branch' };
+    }
+    return { branch: values[0], source: 'lexicographic' };
+}
+/**
+ * 远程名白名单：远程名会进入 `git fetch/ls-remote` 的 argv，`--upload-pack=evil` 这类名字
+ * 虽然以数组传参不会有 shell 语义，但仍可能被 git 当成选项（参数注入），必须拒绝。
+ */
+const SAFE_REMOTE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
+/** 远程名长度上限：超长视作不可信输入，直接忽略。 */
+const MAX_REMOTE_NAME_LEN = 128;
+/** 远程名是否安全可进 argv（与 isSafeRef 同口径的纵深防御）。 */
+function isSafeRemoteName(name) {
+    const value = String(name || '').trim();
+    return value.length > 0 && value.length <= MAX_REMOTE_NAME_LEN && SAFE_REMOTE_NAME_RE.test(value);
+}
+/**
+ * 去远程前缀：`origin/master` → `master`。
+ * 远程名可能含 `/`（如 `team/fork`），因此优先按调用方给的远程名做前缀剥离；
+ * 未给远程名时退化为按第一个 `/` 切分（只有本地分支名时不受影响）。
+ */
+function stripRemotePrefix(name, remote) {
+    const value = String(name || '').trim();
+    const prefix = String(remote || '').trim();
+    if (prefix) {
+        return value.startsWith(`${prefix}/`) ? value.slice(prefix.length + 1) : value;
+    }
+    const idx = value.indexOf('/');
+    if (idx <= 0) {
+        return value;
+    }
+    return value.slice(idx + 1);
+}
+/**
+ * 读取仓的远程名列表（用于远程名含 `/` 时的最长前缀匹配）。
+ * 非法远程名直接丢弃并告警：它们不该出现在本仓配置里，出现即是被污染的 remote。
+ */
+function listRemotes(gitCwd, run) {
+    try {
+        const names = String(run(['remote'], gitCwd))
+            .split(/\r?\n/)
+            .map((item) => item.trim())
+            .filter(Boolean);
+        const safe = [];
+        for (const name of names) {
+            if (isSafeRemoteName(name)) {
+                safe.push(name);
+            }
+            else {
+                core.warning(`[branch] 忽略非法远程名：${sanitize(name)}`);
+            }
+        }
+        return safe;
+    }
+    catch {
+        return [];
+    }
+}
+/**
+ * 解析仓库默认分支，按可靠性降序：
+ * 1. 本地 `symbolic-ref refs/remotes/<remote>/HEAD`（全量克隆即命中，零网络）；
+ * 2. `ls-remote --symref <remote> HEAD`（浅克隆 / 单 ref checkout 拿远端真实默认分支）；
+ * 3. 本地 `refs/remotes/<remote>/<name>` 探测 master / main；
+ * 4. `ls-remote --heads <remote>` 列表里找 master / main。
+ * 全部失败返回空串（交由调用方 fail-open）。网络步骤仅在前一步无结果时执行。
+ */
+function resolveDefaultBranch(gitCwd, run = runGit, netRun = runGitNetwork, remote = 'origin') {
+    try {
+        const head = stripRemotePrefix(run(['symbolic-ref', '--short', `refs/remotes/${remote}/HEAD`], gitCwd), remote);
+        if (head && head !== 'HEAD') {
+            return head;
+        }
+    }
+    catch {
+        // 静默降级：部分检出形态（浅克隆 / 单 ref checkout）没有 <remote>/HEAD
+    }
+    // 远端权威答案：先问远端 HEAD 指向，避免「残留 <remote>/master」误判
+    try {
+        const stdout = netRun(['ls-remote', '--symref', '--', remote, 'HEAD'], gitCwd);
+        const matched = /^ref:\s+refs\/heads\/(\S+)\s+HEAD/m.exec(stdout);
+        // 远端返回的默认分支名同样是不可信输入（会进入上报 payload / 日志），必须过白名单
+        if (matched && matched[1] && isSafeRef(matched[1])) {
+            return matched[1];
+        }
+    }
+    catch {
+        // 远端不可达：继续本地探测
+    }
+    for (const candidate of ['master', 'main']) {
+        try {
+            run(['rev-parse', '--verify', '--quiet', `refs/remotes/${remote}/${candidate}`], gitCwd);
+            return candidate;
+        }
+        catch {
+            // 继续探测下一个候选
+        }
+    }
+    try {
+        const heads = netRun(['ls-remote', '--heads', remote], gitCwd);
+        const names = heads
+            .split('\n')
+            .map((line) => (line.split('\t')[1] || '').replace(/^refs\/heads\//, '').trim())
+            .filter(Boolean);
+        for (const candidate of ['master', 'main']) {
+            if (names.indexOf(candidate) >= 0) {
+                return candidate;
+            }
+        }
+    }
+    catch {
+        // 远端不可达，交由调用方 fail-open
+    }
+    return '';
+}
+/** 仓是否为浅克隆：浅克隆下 for-each-ref --contains 看不到未拉取的历史。 */
+function isShallowRepository(gitCwd, run) {
+    try {
+        if (String(run(['rev-parse', '--is-shallow-repository'], gitCwd)).trim() === 'true') {
+            return true;
+        }
+    }
+    catch {
+        // 老版本 git 无该参数：退化为检查 .git/shallow 是否存在
+    }
+    try {
+        const gitDir = String(run(['rev-parse', '--git-dir'], gitCwd)).trim();
+        if (!gitDir) {
+            return false;
+        }
+        run(['rev-parse', '--verify', '--quiet', `${gitDir}/shallow`], gitCwd);
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+/**
+ * 补全历史（仅浅克隆时调用）：`fetch --unshallow` 在单 ref 浅克隆（如 `--branch <tag>`）下
+ * 只补该 ref 的历史，补完仍没有远程分支引用，因此显式给出 heads refspec
+ * （`--no-tags` 避免拖入多余 tag 对象；`--no-write-fetch-head` 避免改动 FETCH_HEAD，
+ * 该选项需 git ≥ 2.29，老版本命中「unknown option」时自动去掉重试一次）。
+ */
+function deepenHistory(gitCwd, netRun, remote = 'origin') {
+    const target = [remote, `+refs/heads/*:refs/remotes/${remote}/*`];
+    try {
+        try {
+            netRun(['fetch', '--unshallow', '--no-tags', '--no-write-fetch-head', ...target], gitCwd);
+        }
+        catch (e) {
+            if (!/no-write-fetch-head|unknown option|unknown switch/i.test(String((e && e.message) || ''))) {
+                throw e;
+            }
+            // 老版本 git 不认 --no-write-fetch-head：去掉该选项后重试一次
+            netRun(['fetch', '--unshallow', '--no-tags', ...target], gitCwd);
+        }
+        return { ok: true };
+    }
+    catch (e) {
+        return { ok: false, error: e && e.message ? String(e.message) : '未知错误' };
+    }
+}
+/**
+ * 选定探测/补历史使用的远程：唯一远程 → 当前分支的 upstream 远程 → origin → 第一个远程。
+ * 只有多个远程且 upstream 检测不出时才产生差异；唯一远程时提前返回，省掉一次 git 调用。
+ */
+function selectRemote(gitCwd, run, remotes) {
+    if (remotes.length === 0) {
+        return 'origin';
+    }
+    if (remotes.length === 1) {
+        core.debug(`[branch] 选用远程 ${sanitize(remotes[0])}（依据：唯一远程）`);
+        return remotes[0];
+    }
+    try {
+        const upstream = String(run(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'], gitCwd)).trim();
+        // upstream 形如 `<remote>/<branch>`，远程名本身可能含 `/`：按最长前缀匹配
+        const sorted = remotes.slice().sort((a, b) => b.length - a.length);
+        const name = sorted.find((item) => upstream === item || upstream.startsWith(`${item}/`));
+        if (name) {
+            core.debug(`[branch] 选用远程 ${sanitize(name)}（依据：当前分支 upstream）`);
+            return name;
+        }
+    }
+    catch {
+        // detached HEAD / 无 upstream：继续按远程列表选择
+    }
+    if (remotes.indexOf('origin') >= 0) {
+        core.debug('[branch] 选用远程 origin（依据：origin 在远程列表中）');
+        return 'origin';
+    }
+    core.debug(`[branch] 选用远程 ${sanitize(remotes[0])}（依据：第一个远程）`);
+    return remotes[0];
+}
+/**
+ * 分支顶端提交：本地分支优先，其次远程跟踪分支。用于「声明 ref 与实际检出是否同源」自检，
+ * 分支形态也能拿到提交（否则 ref: master 而检出别的提交会静默）。
+ * 传入的 remote 顺序即查找优先级：ref 本身带远程前缀时把命中的远程排在最前，
+ * 避免只查选定远程而取不到 `upstream/x` 这类分支的顶端提交。
+ */
+function resolveBranchTip(gitCwd, branch, run, remotes, options = {}) {
+    // ref 带远程前缀（如 upstream/x）时必须优先用该远程的跟踪分支：
+    // 否则仓内陈旧同名本地分支会抢先命中，使同源自检拿到错误的顶端提交。
+    if (!options.remoteFirst) {
+        try {
+            return String(run(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`], gitCwd)).trim();
+        }
+        catch {
+            // 继续尝试远程跟踪分支
+        }
+    }
+    for (const remote of remotes) {
+        try {
+            return String(run(['rev-parse', '--verify', '--quiet', `refs/remotes/${remote}/${branch}^{commit}`], gitCwd)).trim();
+        }
+        catch {
+            // 尝试下一个远程
+        }
+    }
+    return '';
+}
+/**
+ * 输入是否已是分支引用：本地分支 / 任一远程的跟踪分支。
+ * 命中返回最终分支名（`origin/x` 归一为 `x`）与所属远程，否则返回 null。
+ * 远程前缀按「长度降序」遍历，`origin` 与 `origin/fork` 并存时不会把 `origin/fork/x`
+ * 误归一成 `fork/x`（与 parseContainingRefs 的最长前缀口径一致）。
+ */
+function matchBranchRef(gitCwd, ref, run, knownRemotes, remote = 'origin') {
+    const remotes = knownRemotes || listRemotes(gitCwd, run);
+    let allRefs = '';
+    try {
+        // 只列分支引用：全量列举会把 tag 一并带出，引用数极多的仓上是无谓开销
+        allRefs = String(run(['for-each-ref', '--format=%(refname)', 'refs/heads/', 'refs/remotes/'], gitCwd));
+    }
+    catch {
+        return null;
+    }
+    const names = allRefs.split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
+    if (names.indexOf(`refs/heads/${ref}`) >= 0) {
+        return { branch: ref, remote };
+    }
+    // 归一：origin/x / upstream/x → x（ref 本身已含远程前缀时）
+    const candidates = (remotes.length ? remotes : [remote]).slice().sort((a, b) => b.length - a.length);
+    for (const item of candidates) {
+        if (ref.startsWith(`${item}/`) && names.indexOf(`refs/remotes/${ref}`) >= 0) {
+            return { branch: ref.slice(item.length + 1), remote: item, viaRemote: true };
+        }
+    }
+    // 兼容未列出远程名的情形
+    if (names.indexOf(`refs/remotes/${remote}/${ref}`) >= 0) {
+        return { branch: ref, remote };
+    }
+    return null;
+}
+/**
+ * 把 ref（分支 / tag / commitId）解析为所属分支。
+ * 分支形态返回 source='ref-branch'（调用方零变更路径）；解析失败返回 branch=null + reason，
+ * 由 resolveReportedBranch 决定降级策略。本函数不抛错。
+ */
+function resolveBranchForRef(gitCwd, ref, run = runGit, netRun = runGitNetwork,
+/**
+ * 默认分支：字符串或惰性取值函数。分支形态（ref 本身是分支名）用不到它，
+ * 传入函数可避免每个 job 白白执行 1–2 次 `ls-remote`（缺 origin/HEAD 时）而不用。
+ */
+defaultBranch) {
+    const value = String(ref || '').trim();
+    const fail = (reason) => ({ branch: null, source: 'unresolvable', candidates: [], reason });
+    if (!value) {
+        return fail('ref 为空');
+    }
+    if (!isSafeRef(value)) {
+        return fail('ref 含非法字符，跳过解析');
+    }
+    // 远程名只取一次：选默认远程 + 归一 ref 前缀 + 拼 refspec 共用
+    const remotes = listRemotes(gitCwd, run);
+    const remote = selectRemote(gitCwd, run, remotes);
+    // 默认分支按需解析且只解析一次（网络步骤较贵），供选取与降级共用
+    let cachedDefault;
+    const getDefaultBranch = () => {
+        if (cachedDefault === undefined) {
+            cachedDefault =
+                typeof defaultBranch === 'function'
+                    ? String(defaultBranch() || '')
+                    : defaultBranch !== undefined
+                        ? String(defaultBranch || '')
+                        : resolveDefaultBranch(gitCwd, run, netRun, remote);
+        }
+        return cachedDefault;
+    };
+    const matched = matchBranchRef(gitCwd, value, run, remotes, remote);
+    if (matched) {
+        // 分支形态也带回顶端提交，供调用方与扫描根 HEAD 做同源自检；
+        // 命中的远程排最前（ref 写成 upstream/x 时才查得到该远程的跟踪分支）；
+        // ref 自带远程前缀时跳过本地分支，避免陈旧同名本地分支抢走顶端提交
+        const tipRemotes = [matched.remote].concat(remotes.filter((item) => item !== matched.remote));
+        const tip = resolveBranchTip(gitCwd, matched.branch, run, tipRemotes, { remoteFirst: matched.viaRemote });
+        return { branch: matched.branch, source: 'ref-branch', candidates: [], commit: tip || undefined };
+    }
+    /** ref 无法归因时回落默认分支（README 契约：解析不到 → 默认分支 → 仍取不到才保留原值）。 */
+    const failOrFallback = (reason, knownCommit) => {
+        const fallback = getDefaultBranch();
+        if (fallback) {
+            return {
+                branch: fallback,
+                source: 'fallback-default',
+                candidates: [],
+                commit: knownCommit || undefined,
+                reason
+            };
+        }
+        return { ...fail(reason), commit: knownCommit || undefined };
+    };
+    let commit = '';
+    try {
+        commit = run(['rev-parse', '--verify', '--quiet', `${value}^{commit}`], gitCwd);
+    }
+    catch {
+        // 引用不存在（既非分支也非 tag/commit）
+        commit = '';
+    }
+    if (!commit) {
+        return failOrFallback('ref 无法解析为提交');
+    }
+    const containingArgs = ['for-each-ref', '--contains', commit, '--format=%(refname) %(objectname)'];
+    const queryRefs = () => {
+        const remoteOut = String(run([...containingArgs, 'refs/remotes/'], gitCwd));
+        const remoteRefs = parseContainingRefs(remoteOut, remote, remotes);
+        if (remoteRefs.length > 0) {
+            return remoteRefs;
+        }
+        // 无远程跟踪引用（如直接在本地分支上构建）时退化为本地分支
+        return parseContainingRefs(String(run([...containingArgs, 'refs/heads/'], gitCwd)), remote, remotes);
+    };
+    let refs;
+    try {
+        refs = queryRefs();
+    }
+    catch (e) {
+        return failOrFallback(`读取分支引用失败：${e && e.message ? e.message : '未知错误'}`, commit);
+    }
+    const tipsOf = (list) => list.filter((item) => item.sha === commit).map((item) => item.name);
+    // 浅克隆：候选为空或没有顶端命中时都可能是不完整候选集，补一次历史后重查。
+    // 补历史失败/重查失败都不可静默——否则会拿残缺候选集按字典序归因且事后无法追溯。
+    let degraded = false;
+    if (isShallowRepository(gitCwd, run) && (refs.length === 0 || tipsOf(refs).length === 0)) {
+        const deepened = deepenHistory(gitCwd, netRun, remote);
+        if (!deepened.ok) {
+            degraded = true;
+            core.warning(`[branch] 远程 ${sanitize(remote)} 浅克隆补历史失败（fetch --unshallow）：` +
+                `${sanitize(deepened.error || '未知错误')}；候选分支可能不完整`);
+        }
+        else {
+            try {
+                refs = queryRefs();
+            }
+            catch (e) {
+                degraded = true;
+                core.warning(`[branch] 补历史后重查包含分支失败：${sanitize(e && e.message ? e.message : '未知错误')}；` +
+                    `沿用补前的 ${refs.length} 个候选`);
+            }
+        }
+    }
+    if (refs.length === 0) {
+        const fallback = getDefaultBranch();
+        if (fallback) {
+            return {
+                branch: fallback,
+                source: 'fallback-default',
+                candidates: [],
+                commit,
+                degraded: degraded || undefined,
+                reason: '无包含该提交的分支引用（浅克隆补历史未取得或远端不可达）'
+            };
+        }
+        return { ...fail('无包含该提交的分支引用且默认分支不可得'), commit, degraded: degraded || undefined };
+    }
+    const candidates = refs.map((item) => item.name);
+    const tips = tipsOf(refs);
+    // refs 非空 ⇒ candidates 非空（parseContainingRefs 已过滤空分支名），pickBranch 必有返回值
+    const picked = pickBranch(candidates, tips, getDefaultBranch());
+    return {
+        branch: picked.branch,
+        source: picked.source,
+        candidates: candidates.slice().sort(),
+        commit,
+        degraded: degraded || undefined
+    };
+}
+/**
+ * 输出解析结果日志（[branch] 前缀，E2E 取证锚点）。
+ * ref / 分支名 / 候选 / 原因均过 sanitize：ref 来自 action 输入（外部可控），
+ * 原因可能来自 git stderr（含换行）。
+ */
+function logBranchResolution(ref, res) {
+    const value = sanitize(String(ref || '').trim());
+    const branch = res.branch ? sanitize(res.branch) : '';
+    if (res.source === 'ref-branch') {
+        core.debug(`[branch] ref=${value} 为分支名，直接上报`);
+        return;
+    }
+    if (branch && (res.source === 'tip-match' || res.source === 'default-branch' || res.source === 'lexicographic')) {
+        const basis = res.source === 'tip-match'
+            ? '分支顶端命中'
+            : res.source === 'default-branch'
+                ? '默认分支包含该提交'
+                : '多个分支包含该提交，按字典序取首个';
+        const shown = res.candidates.slice(0, MAX_LOGGED_CANDIDATES).map((item) => sanitize(item));
+        const more = res.candidates.length - shown.length;
+        const candidates = shown.length
+            ? `；候选：${shown.join(', ')}${more > 0 ? ` 等 ${res.candidates.length} 个` : ''}`
+            : '';
+        // 候选集可能不完整时必须升级为 warning：字典序首选的归因结果需要人工复核
+        const note = res.degraded ? '（注意：浅克隆补历史未成功，候选集可能不完整）' : '';
+        const message = `[branch] ref=${value} 不是分支，已解析为 ${branch}（依据：${basis}${candidates}）${note}`;
+        if (res.degraded) {
+            core.warning(message);
+        }
+        else {
+            core.info(message);
+        }
+        return;
+    }
+    if (branch) {
+        core.warning(`[branch] ref=${value} 未能解析到所属分支（原因：${sanitize(res.reason || '未知')}），已回落默认分支 ${branch}`);
+        return;
+    }
+    core.warning(`[branch] ref=${value} 未能解析到所属分支（原因：${sanitize(res.reason || '未知')}）且默认分支不可得，` +
+        '保留原值上报（服务端可能提示分支未录入）');
+}
+/**
+ * 产出最终上报的 branchName：
+ * - 解析成功 → 所属分支（分支名 / 包含该提交的分支 / 默认分支兜底）；
+ * - 解析失败 → 原 ref 值（剥内嵌凭证后，保持旧行为 + 告警）。
+ * 本函数不抛错，保证扫描主流程不因归因而中断。
+ * 返回值附带解析出的提交，供调用方与 commitId 做同源性核对。
+ */
+function resolveReportedBranchWithMeta(gitCwd, ref, run = runGit, netRun = runGitNetwork) {
+    const value = String(ref || '').trim();
+    // 默认分支在 resolveBranchForRef 内部惰性解析：ref 本身是分支名时零网络探测
+    const res = resolveBranchForRef(gitCwd, value, run, netRun);
+    if (res.branch) {
+        logBranchResolution(value, res);
+        return { branch: res.branch, commit: res.commit || null };
+    }
+    logBranchResolution(value, res);
+    // 仍取不到时保留原值上报（保持旧行为），但先剥内嵌凭证/控制字符，避免进入 payload
+    return { branch: fallbackReportedBranch(value, ''), commit: res.commit || null };
+}
+/**
+ * 解析失败时的上报兜底值：优先沿用平台注入的分支（ciBranch），否则回报剥过凭证/控制字符的 ref 原值。
+ * 抽成纯函数是为了让「非法 ref 也绝不上报原始串」可被单测锚定（main.ts 不在覆盖率采集范围）。
+ */
+function fallbackReportedBranch(refInput, ciBranch) {
+    const fromCi = String(ciBranch || '').trim();
+    if (fromCi) {
+        return sanitize(fromCi);
+    }
+    return sanitize(String(refInput || '').trim());
+}
+/**
+ * 归因自检的判定核心：解析出的分支顶端提交是否与扫描根 HEAD 同源。
+ * 任一侧不可得时不做判断（返回 true，不误报）。
+ */
+function isSameOrigin(resolvedCommit, headSha) {
+    const left = String(resolvedCommit || '').trim();
+    const right = String(headSha || '').trim();
+    if (!left || !right) {
+        return true;
+    }
+    return left === right;
+}
+/** 兼容旧调用：只返回 branchName。 */
+function resolveReportedBranch(gitCwd, ref, run = runGit, netRun = runGitNetwork) {
+    return resolveReportedBranchWithMeta(gitCwd, ref, run, netRun).branch;
+}
+module.exports = {
+    isSafeRef,
+    isSafeRemoteName,
+    parseContainingRefs,
+    pickBranch,
+    stripRemotePrefix,
+    selectRemote,
+    resolveDefaultBranch,
+    resolveBranchForRef,
+    resolveReportedBranch,
+    resolveReportedBranchWithMeta,
+    fallbackReportedBranch,
+    isSameOrigin,
+    logBranchResolution,
+    // 导出默认执行器：仅供单测覆盖（验证参数数组直传、stdout 去空白），生产代码走默认参数
+    runGit,
+    runGitNetwork
+};
+
+
+/***/ }),
+
 /***/ 42:
 /***/ ((module, exports, __nccwpck_require__) => {
 
@@ -60522,6 +61351,233 @@ module.exports = Logger;
 
 /***/ }),
 
+/***/ 3316:
+/***/ ((module, exports, __nccwpck_require__) => {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+const path = __nccwpck_require__(6928);
+/**
+ * 统一 CI 仓多仓批量模式的输入派生（纯函数，供 main.ts 接线与单测覆盖）。
+ *
+ * 三个 action 输入（v1.0.7，命名与 checkout 插件参数一致，全部 optional）：
+ * - repository：目标仓标识两种形态——完整 .git URL（GitCode 形态）或 owner/name 短写（GitHub checkout 同口径）。
+ *               非空时作为上报 gitUrl（短写按扫描根 git remote 的 host 拼完整 URL）；缺省从 git remote 推断。
+ * - ref       ：目标仓引用（分支 / tag / commitId 三形态，与 checkout ref 语义对齐）。
+ *               非空时上报 branchName 使用该值；缺省走 分支→tag→短sha→平台分支 推断链。
+ * - path      ：源码扫描根目录（相对 workspace）。缺省 './'（与 checkout path 缺省落工作区根对齐）。
+ */
+/**
+ * 归一化 path 输入：'./' 与 '.' 视同未提供。
+ * 原因（2026-12-07 GitCode E2E 实测）：GitCode runner 会把 action.yml 声明的 default
+ * 注入 INPUT_* 环境变量（GitHub 不注入）；'./' 本是派生链兜底值而非有效覆盖值，
+ * 归一化后即使平台（或用户残留配置）注入 './' 也不短路「缺省即推断」语义。
+ */
+function normalizePathInput(pathInput) {
+    const value = String(pathInput || '').trim();
+    if (!value || value === './' || value === '.') {
+        return '';
+    }
+    return value;
+}
+/**
+ * 派生扫描根目录：
+ * 1. path 归一化后非空 → 原样返回（显式覆盖，目录存在性校验由调用方 fail-fast）；
+ * 2. 缺省 → './'（单仓既有行为，与 checkout path 缺省落工作区根对齐）。
+ */
+function resolveSourceDir(pathInput) {
+    return normalizePathInput(pathInput) || './';
+}
+/**
+ * 剥除 git URL 中任意 scheme 内嵌的凭证 userinfo（如 http://user:pass@host/），
+ * 保留 ssh://git@ 标准用户名。显式传入的 repository 与 git remote 推断值统一过此函数，
+ * 保证任何进入上报 payload 的 gitUrl 都不含凭证（Ref #45 #66 同款口径）。
+ */
+function extractCleanGitUrl(url) {
+    const value = String(url || '');
+    // userinfo 段贪婪匹配到最后一个 '@'（密码含未编码 '@' 时也能整段剥除），保留 ssh://git@ 标准用户名
+    return value.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)(?!git@)[^/]*@/, '$1');
+}
+/**
+ * 判定 repository 输入是否为完整 git URL（含 scheme:// 或 git@host: scp 语法）。
+ * 要求 host 后至少带 owner/repo 两段路径：`https://`、`https://gitcode.com/` 这类残缺值
+ * 若被当作合法 URL 会原样进入上报，错误延后到服务端才暴露，故在入口即判非法。
+ */
+function isFullGitUrl(input) {
+    // 尾部斜杠不影响判定（与 resolveGitUrl 的归一化口径一致）
+    const value = String(input || '').trim().replace(/\/+$/, '');
+    // scheme 形态：协议 + host（可带 userinfo/端口）+ 至少 owner/repo 两段路径
+    const scheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/(?:[^@/\s]+@)?[^/\s]+\/[^\s/]+(?:\/[^\s/]+)+$/;
+    // scp 形态：git@host:owner/repo...
+    const scp = /^git@[^:/\s]+:[^\s/]+(?:\/[^\s/]+)+$/;
+    return scheme.test(value) || scp.test(value);
+}
+/**
+ * 判定非 URL 形态的 repository 是否为合法 owner/name 短写。
+ * 拼错（如 `owner`、`owner/name/extra`、`./x`）时若直接拼 host 会产出畸形 URL，
+ * 错误延后到上报/OBS 阶段且难以定位，因此在入口 fail-fast。
+ */
+function isValidRepoShortName(input) {
+    const segments = String(input || '')
+        .trim()
+        .split('/');
+    // 必须恰好 owner/name 两段；段允许以 '.' 开头（如社区健康文件仓 owner/.github），
+    // 但排除 '.'/'..' 路径段与空段（即 './x'、'../x' 这类路径写法在此判非法）
+    if (segments.length !== 2) {
+        return false;
+    }
+    return segments.every((seg) => seg !== '.' && seg !== '..' && /^[A-Za-z0-9._-][\w.-]*$/.test(seg));
+}
+/**
+ * 判定 git URL 是否指向指定 owner/repo（用于区分「单仓自扫」与「多仓目标仓」）。
+ * 兼容 https://host/owner/repo(.git)、ssh://git@host/owner/repo、git@host:owner/repo 形态，
+ * 忽略内嵌凭证、尾部斜杠、`.git` 后缀与大小写。
+ */
+function isRepoUrlOf(url, ownerRepo) {
+    const repo = String(ownerRepo || '')
+        .trim()
+        .replace(/^\/+|\/+$/g, '')
+        .replace(/\.git$/i, '');
+    if (!repo) {
+        return false;
+    }
+    const value = extractCleanGitUrl(String(url || '').trim())
+        .replace(/\/+$/, '')
+        .replace(/\.git$/i, '');
+    const scp = value.match(/^git@[^/:?#]+:(.+)$/);
+    const http = value.match(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/]+\/(.+)$/);
+    const pathPart = scp ? scp[1] : http ? http[1] : '';
+    return pathPart.toLowerCase() === repo.toLowerCase();
+}
+/**
+ * 判定路径是否位于工作区内（扫描根边界校验，防 path: '/' 或 '../..' 扫描工作区外文件）。
+ * 基于 path.relative 判断，避免 `/ws-evil` 被 `/ws` 前缀匹配误放行；调用方须先 realpath 消解符号链接。
+ */
+function isWithinWorkspace(resolvedPath, workspaceRoot) {
+    const child = path.resolve(resolvedPath);
+    const root = path.resolve(workspaceRoot);
+    const rel = path.relative(root, child);
+    return rel === '' || (!rel.startsWith('..' + path.sep) && rel !== '..' && !path.isAbsolute(rel));
+}
+/**
+ * 从完整 git URL 提取 host（供 owner/name 短写拼完整 URL）：
+ * https://gitcode.com/o/r.git → gitcode.com；git@host:path → host。
+ * 解析失败返回空串，由调用方按平台上下文兜底。
+ */
+function extractHostFromGitUrl(url) {
+    const value = String(url || '').trim();
+    // 保留端口（自建 GitCode/GHES 常见 host:port），只剔 userinfo
+    const httpMatch = value.match(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/(?:[^@/]+@)?([^/?#]+)/);
+    if (httpMatch) {
+        return httpMatch[1];
+    }
+    const scpMatch = value.match(/^git@([^/:?#]+)/);
+    if (scpMatch) {
+        return scpMatch[1];
+    }
+    return '';
+}
+/**
+ * 派生上报 gitUrl（repository 输入与推断链的决策纯函数）：
+ * 1. repository 为空（单仓模式/推断）→ 透传 git remote 推断值（已过凭证剥离，调用方口径）；
+ * 2. repository 为完整 URL（GitCode 形态）→ 剥凭证、去尾部斜杠后作为上报值；
+ * 3. repository 为 owner/name 短写（GitHub 形态）→ host 取扫描根 remote 推断的 host，
+ *    推断不出按平台上下文兜底（GitHub → github.com，否则 gitcode.com），
+ *    拼 https://<host>/owner/name 成完整 URL。
+ */
+function resolveGitUrl(repositoryInput, inferredUrl, isGitHub) {
+    const input = String(repositoryInput || '').trim();
+    const inferred = String(inferredUrl || '').trim();
+    if (!input) {
+        return inferred;
+    }
+    if (isFullGitUrl(input)) {
+        // 完整 URL：剥内嵌凭证、去尾部斜杠（同一 URL 多种书写归一）
+        return extractCleanGitUrl(input).replace(/\/+$/, '');
+    }
+    // owner/name 短写：按 host 拼完整 URL（host 优先取扫描根 remote 推断，兜底取平台上下文）
+    const host = extractHostFromGitUrl(inferred) || (isGitHub ? 'github.com' : 'gitcode.com');
+    return `https://${host}/${input}`;
+}
+/**
+ * 派生上报 branchName（ref 缺省时的推断链决策纯函数，git 原始输出由调用方采集）：
+ * 1. abbrev-ref 非字面量 HEAD → 分支名（分支形态）；
+ * 2. detached 且精确匹配 tag → tag 名（tag 形态，**不受门控**：v1.0.6 即如此，
+ *    保证单仓 tag 触发的扫描归因不回归）；
+ * 3. detached 且允许短 sha 推断（多仓/目标仓模式）→ 短 sha（commitId 形态）；
+ * 4. 其余（含单仓模式的 detached HEAD）→ 平台上下文分支兜底。
+ *
+ * allowShortShaInference 默认 false：GitHub/GitCode 的 pull_request 事件检出 PR 合并提交（detached、无 tag），
+ * 单仓模式必须保持 v1.0.6「回落平台目标分支」的行为，否则既有单仓 PR 扫描会把 branchName 静默改为短 sha。
+ * 仅多仓/目标仓模式才按短 sha 归因。
+ */
+function resolveRefFromGit(abbrevRef, tagName, shortSha, ciBranch, allowShortShaInference = false) {
+    const ref = String(abbrevRef || '').trim();
+    if (ref && ref !== 'HEAD') {
+        return ref;
+    }
+    const tag = String(tagName || '').trim();
+    if (tag) {
+        return tag;
+    }
+    if (allowShortShaInference) {
+        const sha = String(shortSha || '').trim();
+        if (sha) {
+            return sha;
+        }
+    }
+    return String(ciBranch || '').trim();
+}
+/**
+ * 判定 detached HEAD 是否允许「短 sha」归因（多仓/目标仓模式）。
+ * 1. repository 显式提供 → 多仓模式，允许；
+ * 2. 扫描根 git remote 与流水线所在仓（平台上下文）不同 → 目标仓模式，允许
+ *    （覆盖插件输入全缺省的 GitCode 标准模板）；
+ * 3. 任一侧不可判定（remote 缺失或非标准 git URL / 平台上下文为空或非 owner/repo 形态）→ 保守关闭，优先保证单仓 PR 归因正确。
+ * 注意：仅 path 显式不算多仓信号——单仓 monorepo 传 path 时 PR 事件仍须回落平台目标分支。
+ */
+function shouldAllowDetachedInference(hasExplicitRepository, inferredUrl, platformRepo) {
+    if (hasExplicitRepository) {
+        return true;
+    }
+    const repo = String(platformRepo || '').trim();
+    // 平台仓标识必须是 owner/repo 形态；异常形态（如误配完整 URL）视为不可判定，保守关闭
+    if (!/^[^/]+\/[^/]+$/.test(repo)) {
+        return false;
+    }
+    // remote 必须是可解析的 git URL 才可与平台仓比较；本地路径 / file:// / 非标准 scp 等
+    // 不可解析值一律视为不可判定，保守关闭（否则 isRepoUrlOf 恒 false 会 fail-open 放开短 sha 归因）
+    return isFullGitUrl(inferredUrl) && !isRepoUrlOf(inferredUrl, repo);
+}
+/**
+ * 派生上报 commitId：无条件取扫描根（目标仓）git HEAD 真实提交
+ * （单仓模式与平台触发 sha 同值，零回归）；取不到回落平台触发 sha
+ * （统一 CI 仓的 sha，非目标仓提交，但可溯源流水线）。
+ */
+function deriveCommitId(targetHeadSha, platformSha) {
+    const headSha = String(targetHeadSha || '').trim();
+    const platform = String(platformSha || '').trim();
+    return headSha || platform;
+}
+module.exports = {
+    normalizePathInput,
+    resolveSourceDir,
+    extractCleanGitUrl,
+    isFullGitUrl,
+    isValidRepoShortName,
+    isRepoUrlOf,
+    isWithinWorkspace,
+    extractHostFromGitUrl,
+    resolveGitUrl,
+    resolveRefFromGit,
+    shouldAllowDetachedInference,
+    deriveCommitId
+};
+
+
+/***/ }),
+
 /***/ 3262:
 /***/ ((module, exports) => {
 
@@ -60531,25 +61587,177 @@ module.exports = Logger;
  * 日志/输出行注入清洗（Ref #64）。
  *
  * 外部可控字符串（环境变量注入的 branchName、git remote 返回的 gitUrl、
- * 服务端响应字段 detailLink/tip/msg/adviceMsg）拼进日志或 ATOMGIT_OUTPUT
- * 输出行前必须过本函数：去掉换行与控制字符（防止 CRLF 伪造日志行/平台输出行），
- * 折叠为单行并做长度截断（防刷屏）。
+ * 服务端响应字段 detailLink/tip/msg/adviceMsg）拼进日志、ATOMGIT_OUTPUT 输出行
+ * 或上报 payload 前必须过本函数：去掉换行与控制字符（防止 CRLF 伪造日志行/平台输出行）、
+ * 剥离 URL 内嵌凭证（git 报错会回显带令牌的 remote 地址），折叠为单行并做长度截断（防刷屏）。
  *
- * 清洗仅作用于人类可读的日志/输出文本，不改上报 payload JSON 契约。
- * 正常值（无控制字符）清洗前后逐字节一致，属恒等变换。
+ * 用途有两类：① 人类可读的日志/输出文本；② 极少数「解析失败仍要上报」的兜底值
+ * （如非法 ref 的 branchName）。两处都只做脱敏，不改变正常值的语义：
+ * 正常值（无控制字符、无内嵌凭证）清洗前后逐字节一致，属恒等变换。
  * 与 security-compilation-options-action #37 已验证实现同款。
  */
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 /** 日志/输出行最大长度（字符） */
 const MAX_LOG_LINE_LEN = 2048;
+/**
+ * 清洗入口的长度上限：超出部分最终会被截断，先整体切到上限可避免超长输入
+ * （服务端响应、git stderr 可达数百 KB）在逐段剥离时出现平方级耗时。
+ * 切点回退到最近的空白，避免把「user:pass@host」从中间切断后留下半截密码。
+ */
+const MAX_SANITIZE_INPUT = 64 * 1024;
+/** 全部 Unicode 格式字符（\p{Cf}：零宽、双向覆写、ALM、Hangul Filler、标签字符等）：直接剔除。 */
+const FORMAT_CHARS_RE = /[\p{Cf}]/gu;
+/** 变体选择符（BMP U+FE00–FE0F + 补充平面 U+E0100–E01EF）：会与前一字符组合，同样剔除。 */
+const VARIATION_SELECTOR_RE = /[\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu;
+/** 控制字符（\p{Cc}，含 C0/C1）与所有 Unicode 空白分隔符（\p{Z}）：折叠为单个空格。 */
+const CONTROL_OR_SPACE_RE = /[\p{Cc}\p{Z}]+/gu;
+/** Hangul 填充字符（U+115F/1160/3164/FFA0）：属字母类但视觉为空，直接剔除。 */
+const FILLER_CHARS_RE = /[\u115f\u1160\u3164\uffa0]/gu;
+/**
+ * 无 scheme 的 `user:pass@host/path`（git 报错里常见的裸 remote 地址）。
+ * 密码字符集含 `:`（令牌里可能出现），时间戳形态在替换回调里单独放行，
+ * 避免把「`time:12:30` 紧跟 `@` 与域名」的普通日志当成凭证；
+ * host 允许单标签与可选端口（如 localhost 加 `:8080`），尾部仍要求 `/<path>`。
+ */
+const SCHEMELESS_CREDENTIALS_RE = /(?<![\w/:@.-])([A-Za-z0-9._%+-]{1,64}):([^\s/@]{1,64})@(?=[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*(?::\d+)?\/)/g;
+/** 形如 `time:12:30` / `09:30:00` / `date:2026-12-08T12:30` 的时间戳，不是凭证。 */
+const TIMESTAMP_USERINFO_RE = /^(?:(?:[A-Za-z]{2,8}|\d{1,2})(?::\d{1,2}){1,3}|[A-Za-z]{2,8}:\d{4}-\d{2}-\d{2}[T ][\d:]{5,8})$/;
+/** 每个 URL 段的终止符：空白、逗号、分号、右括号、引号。 */
+const URL_TOKEN_END_RE = /[\s,;)\]}"']/;
+/**
+ * 合法「主机:端口」形态：主机必须是含点的域名、`localhost`、IPv4 或方括号 IPv6。
+ * 单标签主机名（如 `user:1234`）默认按凭证处理，避免「数字开头的密码 + `/`」被放行。
+ */
+const HOST_PORT_RE = /^(?:(?:\[[0-9a-fA-F:.]+\]|localhost)|[^\s/:@]*(?:\.[^\s/:@]*)+):\d{1,5}$/;
+/**
+ * 单标签主机 + 端口的歧义形态（`registry:4873`、`user:1234`）：
+ * 仅当 `@` 紧跟路径分隔符（`registry:4873/@babel/core`）时按端口处理——
+ * 这是内网 scoped registry 的常见形状，`@` 前没有用户名/密码段，剥离会截断正常 URL；
+ * 反之 `user:1234/xyz@host` 在 `/` 与 `@` 之间还有内容，按凭证剥离。
+ */
+const SINGLE_LABEL_HOST_PORT_RE = /^[^\s/:@]+:\d{1,5}$/;
+/** `scheme://` 起始位置（用于从右向左逐段处理，内层 URL 优先）。 */
+const SCHEME_URL_RE = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\//g;
+/** `git` 是 SSH 场景的标准登录名（无密码），不属于泄露面，不能误剥。 */
+const URL_SAFE_USERINFO = new Set(['git']);
+/**
+ * 单个 URL 段内计算凭证剥离终点（相对 token 的下标，-1 表示不是凭证）。
+ *
+ * 剥离范围限定在 authority 段（首个 `/`、`?`、`#` 之前）：
+ * 1. authority 里有 `@` → 取该段**最后一个** `@`，剥到它之后；路径里的 `@` 不受影响
+ *    （`https://user:pass@host/o/r.git/a@b` → 只剥 `user:pass@`）；
+ * 2. authority 无 `@`，但形如 `user:password/with/slash`（密码含 `/` 被截断）→
+ *    剥到该 token 内后面第一个 `@`。`host:8080`、`[::1]:8080` 这类端口形态不算凭证；
+ * 3. 其余情况保持原样（`https://host:8080/o/r.git/a@b` 不是凭证，不能被截成 `https://b`）。
+ */
+function findCredentialEnd(token) {
+    const boundary = token.search(/[/?#]/);
+    const authority = boundary < 0 ? token : token.slice(0, boundary);
+    const atInAuthority = authority.lastIndexOf('@');
+    if (atInAuthority >= 0) {
+        return atInAuthority + 1;
+    }
+    if (boundary < 0) {
+        return -1;
+    }
+    const colon = authority.lastIndexOf(':');
+    if (colon < 0 || authority.startsWith('[')) {
+        return -1;
+    }
+    const later = token.indexOf('@', boundary);
+    if (later < 0) {
+        return -1;
+    }
+    // `host:8080` / `[::1]:8080` 是端口形态，按正常 URL 处理：路径/查询里出现 `@`
+    // （`/@scope/pkg`、`/a@b/c`、`?email=u@h2/y`）远比「纯数字开头的密码 + `/`」常见，
+    // 剥离会截断正常 URL。该取舍已写进 README。
+    if (HOST_PORT_RE.test(authority)) {
+        return -1;
+    }
+    // 单标签主机 + 端口的歧义形态（`registry:4873/@babel/core` vs `user:1234/xyz@host`）：
+    // `@` 紧贴路径分隔符时按端口处理（内网 scoped registry），否则按凭证剥离。
+    if (SINGLE_LABEL_HOST_PORT_RE.test(authority) && later === boundary + 1) {
+        return -1;
+    }
+    return later + 1;
+}
+/**
+ * 剥离 `scheme://userinfo@host` 中的内嵌凭证。
+ *
+ * 按 URL 段从右向左处理：先剥内层（`https://host/x?url=https://u:p@h2/y` 的 query 里那段），
+ * 再剥外层，避免旧实现「贪婪匹配到行内最后一个 `@`」把前面的 URL 整段吞掉。
+ * 逗号/分号/括号/引号分隔的多个 URL 也能逐段覆盖。
+ */
+function stripSchemeCredentials(value) {
+    let out = value;
+    SCHEME_URL_RE.lastIndex = 0;
+    const starts = [];
+    let match;
+    while ((match = SCHEME_URL_RE.exec(out)) !== null) {
+        starts.push({ at: match.index, schemeLen: match[0].length });
+    }
+    // 从右向左：右侧改写不影响左侧已记录的起始下标
+    for (let i = starts.length - 1; i >= 0; i -= 1) {
+        const { at, schemeLen } = starts[i];
+        const rest = out.slice(at + schemeLen);
+        const tokenEnd = rest.search(URL_TOKEN_END_RE);
+        let segment = tokenEnd < 0 ? rest : rest.slice(0, tokenEnd);
+        let stripTo = findCredentialEnd(segment);
+        if (stripTo < 0 && tokenEnd >= 0) {
+            // 终止符（`,` `;` `)` 等）可能落在 userinfo 内部（密码含 RFC 3986 sub-delims）：
+            // 用「到空白为止」的整段再判一次；并排的第二个 URL（`://`）不并入同一段。
+            const ws = rest.search(/\s/);
+            let wide = ws < 0 ? rest : rest.slice(0, ws);
+            const nested = wide.search(/[a-zA-Z][a-zA-Z0-9+.-]*:\/\//);
+            if (nested > 0) {
+                wide = wide.slice(0, nested).replace(/[,;)\]}"']+$/, '');
+            }
+            const wideStrip = findCredentialEnd(wide);
+            if (wideStrip >= 0) {
+                stripTo = wideStrip;
+                segment = wide;
+            }
+        }
+        if (stripTo < 0) {
+            continue;
+        }
+        if (URL_SAFE_USERINFO.has(segment.slice(0, stripTo - 1).toLowerCase())) {
+            continue;
+        }
+        out =
+            out.slice(0, at + schemeLen) +
+                segment.slice(stripTo) +
+                out.slice(at + schemeLen + segment.length);
+    }
+    return out;
+}
+function stripSchemelessCredentials(value) {
+    return value.replace(SCHEMELESS_CREDENTIALS_RE, (match, user, password) => TIMESTAMP_USERINFO_RE.test(`${user}:${password}`) ? match : '');
+}
+/** 超长输入先切到上限（回退到最近空白，避免把凭证切断后留下半截密码）。 */
+function capInputLength(value) {
+    if (value.length <= MAX_SANITIZE_INPUT) {
+        return value;
+    }
+    const cut = value.lastIndexOf(' ', MAX_SANITIZE_INPUT);
+    return value.slice(0, cut > 0 ? cut : MAX_SANITIZE_INPUT);
+}
 function sanitize(value, maxLen = MAX_LOG_LINE_LEN) {
     if (typeof value !== 'string') {
         return value;
     }
-    // 控制字符（含 \r \n \t）折叠为单空格，压缩连续空格
-    // 匹配控制字符正是本函数的功能本体，豁免 no-control-regex（与 sec-comp #37 同款实现）
-    // eslint-disable-next-line no-control-regex
-    const cleaned = value.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/ {2,}/g, ' ').trim();
+    const capped = capInputLength(value);
+    // 先剔除不可见/双向字符（可能插在 URL 内部打断凭证识别，也防日志行伪装），
+    // 再剥 URL 内嵌凭证（git 报错回显 remote URL 时会带出令牌），最后折叠控制字符
+    const visible = capped
+        .replace(FORMAT_CHARS_RE, '')
+        .replace(VARIATION_SELECTOR_RE, '')
+        .replace(FILLER_CHARS_RE, '');
+    const credentialFree = stripSchemelessCredentials(stripSchemeCredentials(visible));
+    const cleaned = credentialFree
+        .replace(CONTROL_OR_SPACE_RE, ' ')
+        .replace(/ {2,}/g, ' ')
+        .trim();
     if (cleaned.length > maxLen) {
         return cleaned.slice(0, maxLen) + '...(truncated)';
     }
@@ -60642,9 +61850,12 @@ const SUMMARY_TEXT = {
         detailFallback: 'Detail link is unavailable. Make sure the repository and branch are registered on the openLiBing platform.'
     }
 };
-/** Markdown 表格单元格转义：竖线必须转义，换行压平，避免撑破表格 */
+/** Markdown 表格单元格转义：HTML 元字符实体化，竖线转义，换行压平，避免撑破表格或被渲染成标签 */
 function escapeCell(value) {
     return String(value === null || value === undefined || value === '' ? '-' : value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
         .replace(/\|/g, '\\|')
         .replace(/\r?\n/g, ' ');
 }
