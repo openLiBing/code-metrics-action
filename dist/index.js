@@ -59259,8 +59259,8 @@ async function run() {
         // 运行摘要：GitHub 写 GITHUB_STEP_SUMMARY，GitCode 写 ATOMGIT_STEP_SUMMARY，统一使用 Markdown 表格
         // GitHub 平台摘要固定输出全英文，GitCode 保持原有中文文案
         appendStepSummary((0, summary_1.buildSummaryMarkdown)({
-            gitUrl,
-            branchName,
+            gitUrl: sanitize(gitUrl),
+            branchName: sanitize(branchName),
             commitId,
             pipelineRunId,
             runNumber,

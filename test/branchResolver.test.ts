@@ -169,6 +169,9 @@ describe('isSafeRef', () => {
     expect(isSafeRef('master.')).toBe(false);
     expect(isSafeRef('master.lock')).toBe(false);
     expect(isSafeRef('foo.lock/bar')).toBe(false);
+    // `.lock` 只在段尾构成非法，段内子串合法（git 真值：a.lockx/b、a.locks/b 均 ACCEPT）
+    expect(isSafeRef('release.lockx')).toBe(true);
+    expect(isSafeRef('a.locks/b')).toBe(true);
   });
 });
 

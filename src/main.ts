@@ -508,8 +508,8 @@ async function run() {
     appendStepSummary(
       buildSummaryMarkdown(
         {
-          gitUrl,
-          branchName,
+          gitUrl: sanitize(gitUrl),
+          branchName: sanitize(branchName),
           commitId,
           pipelineRunId,
           runNumber,
