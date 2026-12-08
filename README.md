@@ -126,15 +126,15 @@ jobs:
 
 除单仓模式（在目标仓自身配置 workflow）外，v1.0.7 起支持**统一 CI 仓**：在一个 CI 仓配置一条流水线，通过 `strategy.matrix` 并发扫描多个目标仓并准确上报——每个 job 的上报数据归因到该 job 扫描的**目标仓**，而非 CI 仓。
 
-三个新增输入全部可选，缺省时单仓自扫行为保持不变；多仓场景优先从扫描根 git 元数据推断归因：
+三个新增输入全部可选，缺省时单仓自扫行为不变；多仓场景优先从扫描根 git 元数据推断归因：
 
-| 输入         | 作用                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `repository` | 目标仓标识（完整 `.git` URL 或 `owner/name` 短写，其他形态即报错）。非空时作为上报 gitUrl（短写按扫描根 remote 的 host 拼完整 URL）；缺省从扫描根 git remote 推断                                                                                                                                                                                                                                                                                               |
-| `ref`        | 目标仓引用（分支 / tag / commitId 三形态，ref 值先解析为**所属分支**再作为上报 branchName）。非空时以此值为解析输入：分支名原样上报，tag / commitId 按「分支顶端命中 → 默认分支 → 字典序首个」解析到所属分支（解析不到回落默认分支并告警，`[branch]` 日志给出依据与候选）；缺省推断链：分支名 → tag 名 → 短 sha → 平台分支兜底（tag / 短 sha 命中后同样解析到所属分支；短 sha 仅多仓/目标仓模式启用，单仓自扫 detached HEAD 无精确 tag 时保持平台目标分支兜底） |
-| `path`       | 扫描根目录。缺省 `'./'`（与 checkout `path` 缺省落工作区根对齐；`'./'` 与 `'.'` 视同未提供）；目录不存在或解析到工作区外即报错，不静默扫描错误目录                                                                                                                                                                                                                                                                                                              |
+| 输入         | 作用                                                                                                  |
+| ------------ | ----------------------------------------------------------------------------------------------------- |
+| `repository` | 目标仓标识，完整 `.git` URL 或 `owner/name` 短写。非空时作为上报 gitUrl；缺省从扫描根 git remote 推断 |
+| `ref`        | 目标仓引用，支持分支 / tag / commitId。非空时作为解析输入；缺省按「分支名 → tag 名 → 平台分支」推断   |
+| `path`       | 源码扫描根目录，缺省 `./`（与 checkout 的 `path` 同名同义）。目录不存在或越出工作区即报错             |
 
-**关键约定**：标准多仓模板 `path` 可缺省不写；显式使用子目录布局时（同 job 多仓、或私有插件仓本地引用），`path` 须与 checkout 的 `path` 一致并传给插件。标准形态（checkout 落工作区根）插件输入可全缺省走推断。**多仓/目标仓模式判定**（决定短 sha 归因是否启用）= `repository` 显式提供，或扫描根 git remote 可解析为完整 URL 且与流水线所在仓不同；仅 `path` 显式不算，remote 不可解析或平台仓标识非 `owner/repo` 形态时保守按单仓处理。双平台接入形态（GitCode 用静态 include；GitHub 提供静态 include 与动态矩阵两种选择，按仓数量与变更频率取用）：
+**关键约定**：`path` 一般不用写——checkout 落在工作区根时，插件输入可以全部缺省，自动从扫描根推断。只有同一 job 里 checkout 到子目录时，才需要把 `path` 写成与 checkout 一致的值。
 
 - **GitCode：静态 `matrix.include` 人工维护**：
 
@@ -226,23 +226,23 @@ jobs:
         - name: parse-repos
           id: parse
           run: |
-            MATRIX=$(node -e "const cfg=require('./scan-config/repos.json'); const re=/^[\w.-]+\/[\w.-]+$/, br=/^(?!\/)(?!.*\/$)(?!\.{1,2}$)[\w.\/-]+$/; if(!Array.isArray(cfg.repos)||cfg.repos.length===0) throw new Error('repos.json is empty'); if(cfg.repos.length>256) throw new Error('repos.json exceeds GitHub matrix limit (256)'); cfg.repos.forEach(r=>{if(!r||typeof r.repository!=='string'||!re.test(r.repository)||typeof r.ref!=='string'||!r.ref.trim()||!br.test(r.ref)) throw new Error('invalid repository/ref: '+JSON.stringify(r))}); process.stdout.write(JSON.stringify(cfg.repos.map(r=>({repo_name:r.repository.split('/').pop(), repository:r.repository, ref:r.ref}))))")
+            MATRIX=$(node -e "const r=require('./scan-config/repos.json').repos; if(!r.length||r.length>256) throw new Error('repos.json \u9700 1-256 \u6761'); process.stdout.write(JSON.stringify(r.map(x=>({repo_name:x.repository.split('/').pop(),repository:x.repository,ref:x.ref}))))")
             echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
     metrics-scan:
       needs: setup
       runs-on: ubuntu-latest
-      name: scan-${{ matrix.repo_name }} # GitHub 支持 name 表达式（GitCode 禁止），job可只展示仓名
+      name: scan-${{ matrix.repo_name }} # GitHub 支持 name 表达式，job 显示仓名
       strategy:
         fail-fast: false
         matrix:
           include: ${{ fromJSON(needs.setup.outputs.matrix) }}
       steps:
-        - name: checkout-target # repos.json 直存 owner/name 短写，setup 仅派生 repo_name 展示名
+        - name: checkout-target
           uses: actions/checkout@v4
           with:
             repository: ${{ matrix.repository }}
             ref: ${{ matrix.ref }}
-            # path 不写 → 落工作区根 ./（每个 job 独立 runner，job 级隔离）
+            # path 不写 → 落工作区根 ./
         - name: code-metrics-scan
           uses: openlibing/code-metrics-action@v1.0.7
           # 插件输入全缺省：gitUrl / branchName / commitId 从扫描根 git 元数据推断即目标仓（与 GitCode 版一致）
@@ -261,27 +261,23 @@ jobs:
   }
   ```
 
-  说明：`repos.json` 条目直接使用 `repository` / `ref`（与 `actions/checkout` 的 `with` 键同名，可逐字段透传），`repository` 填 `owner/name` 短写，setup 仅派生 `repo_name` 展示名。setup 输出的是**条目数组**，scan job 用 `matrix.include: ${{ fromJSON(...) }}` 直接消费——数组不能整体赋给 `matrix`（`matrix` 必须是映射）。
+  说明：`repos.json` 条目字段与 `actions/checkout` 同名，可直接透传；`repository` 填 `owner/name` 短写。setup 输出条目数组，scan job 用 `matrix.include` 消费。
 
-**分支归因**：服务端按**分支**注册扫描记录，因此插件上报的 `branchName` 始终是分支名，不是 tag / commitId：
+**分支归因**：服务端按分支注册扫描记录，因此 `branchName` 上报的是分支名：
 
-1. `ref` 为分支名（本地或远程跟踪分支存在，`origin/x` 自动归一为 `x`）→ 原样上报，**零网络开销**（本地 3–4 次轻量 git 查询：列远程、多远程时读当前分支 upstream 选远程、列分支引用、取分支顶端提交用于同源自检；唯一远程时跳过 upstream 查询，多远程且本地无同名分支时按远程数每次多 1 次查询）；
-2. `ref` 为 tag 或 commitId → 先取该提交（`git rev-parse <ref>^{commit}`），再用 `git for-each-ref --contains` 找出包含它的分支，规则为「**分支顶端命中 → 默认分支 → 字典序首个**」（分支 HEAD 正好是该提交优先，其次默认分支，再按名称字典序取首个）；候选分支列表打印在 `[branch]` 日志中，便于复核取了哪个分支；候选集可能不完整（浅克隆补历史失败 / 远端不可达）时，`[branch]` 用 warning 级别提示需人工复核；非降级情况下（顶端命中 / 默认分支 / 字典序）均以 info 级别打印所选分支与候选列表；
-   - 注意：`checkout` 检出 tag / 单个 commitId 时通常是**浅克隆**（`git fetch --depth 1 <tag>`/`<sha>`），此时仓内只看得到该 ref，查不到任何分支引用。插件仅在「浅克隆且候选为空或没有顶端命中」时执行一次
-     `git fetch --unshallow --no-tags --no-write-fetch-head <remote> '+refs/heads/*:refs/remotes/<remote>/*'` 补全历史后重查——显式给出 heads refspec 是必需的，否则单 ref 浅克隆的 `remote.origin.fetch` 只含 tag，补完仍没有分支引用（`--no-write-fetch-head` 需 git ≥ 2.29，老版本触发「unknown option」时自动去掉该选项重试一次）；`<remote>` 依次取唯一远程、当前分支的 upstream 远程、`origin`、第一个远程（远程名可含 `/`，按最长前缀匹配），兼容扫描根不是标准 `origin` 克隆的情形；远程名需匹配 `[A-Za-z0-9][A-Za-z0-9._/-]*`（长度 ≤128），不满足的远程被忽略并打印 `[branch] 忽略非法远程名` 告警；
-3. 解析不到所属分支（远端不可达、补历史失败等）→ 回落默认分支并告警；默认分支按「本地 `<remote>/HEAD` → `git ls-remote --symref <remote> HEAD` → 本地 `master` / `main` 探测 → `git ls-remote --heads <remote>`」依次确定；默认分支也取不到 → 保留原值上报并告警（`[branch]` 日志给出原因），扫描结果仍正常输出。
+1. `ref` 为分支名 → 原样上报。
+2. `ref` 为 tag 或 commitId → 插件查找包含该提交的分支，按「分支顶端命中 → 默认分支 → 字典序首个」选取，并在日志中打印所选分支。
+3. 查不到所属分支（如远端不可达）→ 回落默认分支并告警；默认分支也取不到时保留原值上报，扫描结果不受影响。
 
-**归因自检**：解析出的提交（分支形态取其顶端提交）与扫描根 `HEAD` 不一致时，`[branch]` 会告警提示「检出内容与声明 ref 不同源」，`commitId` 始终以扫描根为准。
+检出 tag / 单个 commit 时通常是浅克隆、看不到分支引用，插件会在需要时自动补全历史后重查（仅这一种情况可能产生网络请求）。
 
-> 无需为 tag / commit 维度的归档在平台手工建立分支视图；同一次 tag 构建会归入其所属分支的扫描记录。
+**归因自检**：解析出的提交与扫描根 `HEAD` 不一致时告警，`commitId` 始终以扫描根为准。
 
 **开销与约束**：
 
-- 只有 tag / commitId 且浅克隆时才可能走网络：最坏一次 `fetch --unshallow` + 一两次 `ls-remote`；非浅克隆但本地缺少 `<remote>/HEAD` 引用时，确定默认分支仍需最多两次 `ls-remote`。网络调用带 60s 超时并关闭交互式凭证提示（`GIT_TERMINAL_PROMPT=0`），失败即降级并在 `[branch]` 日志标注「候选集可能不完整」；能命中分支名或已有 `<remote>/HEAD` / 本地 `master`、`main` 时解析完全本地完成，无网络开销。
-- 补历史用到的 `--no-write-fetch-head` 需 git ≥ 2.29，老版本自动重试一次不带该选项；其余命令均为长期稳定选项。
-- 大仓补全历史会下载全部分支历史。若流水线对时长敏感，可在 `checkout` 后自行保证 remote 已 fetch 分支（如设 `fetch-depth: 0`），插件检测到非浅克隆就会跳过 fetch。
-- `ref` 必须是合法的 git 引用名（`git check-ref-format` 口径：不含控制字符/空白（含 C1 控制符）、全部 Unicode 格式字符（`\p{Cf}`：零宽、双向覆写、ALM、标签字符 U+E0000–E007F 等）、变体选择符（U+FE00–FE0F、U+E0100–E01EF）与 Hangul 填充字符（U+115F/1160/3164/FFA0），不含 `~ ^ : ? * [ \`，不含 `..` / `@{` / 单 `@`，不以 `-` 或 `/` 开头、不以 `/` 或 `.` 结尾、不含 `//` 与空路径段、不以 `.` 开头或 `.lock` 结尾，且**每个 `/` 分段**的 UTF-8 字节数 ≤255——git 对 refname 总长无限制，255 是文件系统单段文件名上限，故多段长 ref 合法）；CJK 等可见的非 ASCII 字符是合法 ref（如 `v1.0.0-发布`），予以放行。非法值不会进入 git 参数；有平台分支时按平台分支上报，平台分支不可得时上报剥离内嵌凭证与控制字符后的原值，两种情况都告警。
-- 日志/输出行中的 git 错误信息会先剔除 URL 内嵌凭证（`scheme://user:pass@host`、无 scheme 的 `user:pass@host`）再输出。端口判定只在主机部分含 `.`（域名/IPv4）或为 `localhost`/方括号 IPv6 时生效，此时 `@` 之后的路径/查询内容不剥离（`host.example:8080/a@b`、`registry.example:4873/@scope/pkg` 保持原样）；主机为单标签时（`user:1234`）按凭证剥离，避免「数字开头的密码 + `/`」泄漏；但 `@` 紧贴路径分隔符的内网 scoped registry 形态（`registry:4873/@babel/core`、`gitlab:8080/@scope/pkg`）按端口保留——该类 URL 不含用户名，剥离会截断正常地址。密码含 `;`/`,` 等 sub-delims 时按「到空白为止」的整段复判，并排的第二个 URL 不并入。
+- 补全历史会下载全部分支历史；对时长敏感可在 `checkout` 设 `fetch-depth: 0`，插件检测到非浅克隆会跳过。
+- `ref` 必须是合法的 git 引用名，非法值不会进入 git 参数。
+- 日志中的 git 错误信息会先剔除 URL 内嵌凭证。
 
 ## 触发方式
 
