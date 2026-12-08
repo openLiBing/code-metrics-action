@@ -226,7 +226,7 @@ jobs:
         - name: parse-repos
           id: parse
           run: |
-            MATRIX=$(node -e "const r=require('./scan-config/repos.json').repos; if(!r.length||r.length>256) throw new Error('repos.json 需要 1-256 条'); process.stdout.write(JSON.stringify(r.map(x=>({repo_name:x.repository.split('/').pop(),repository:x.repository,ref:x.ref}))))")
+            MATRIX=$(node -e "const r=require('./scan-config/repos.json').repos; if(!Array.isArray(r)||!r.length||r.length>256) throw new Error('repos.json 需 1-256 条'); for(const x of r){ if(!/^[\w.-]+\/[\w.-]+$/.test(x.repository||'')||!/^[\w][\w.\/-]*$/.test(x.ref||'')||x.ref.includes('..')) throw new Error('repository/ref 非法: '+JSON.stringify(x)); } process.stdout.write(JSON.stringify(r.map(x=>({repo_name:x.repository.split('/').pop(),repository:x.repository,ref:x.ref}))))")
             echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
     metrics-scan:
       needs: setup
@@ -261,7 +261,7 @@ jobs:
   }
   ```
 
-  说明：`repos.json` 条目字段与 `actions/checkout` 同名，`repository` 填 `owner/name` 短写；setup 输出数组，scan job 用 `matrix.include` 消费。
+  说明：`repos.json` 条目字段与 `actions/checkout` 同名，`repository` 填 `owner/name` 短写；setup 逐条校验并派生 `repo_name`，scan job 用 `matrix.include` 消费。
 
 **分支归因**：服务端按分支注册扫描记录，因此 `branchName` 上报的是分支名：
 
