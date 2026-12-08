@@ -17,6 +17,7 @@ const {
   shouldAllowDetachedInference,
   deriveCommitId
 } = require('./utils/multiRepo');
+const { resolveReportedBranch } = require('./utils/branchResolver');
 const { IS_GITHUB, ciEnv, resolveCiBranch, resolveRepoUrlFromEnv, setCiOutput } = require('./utils/ciContext');
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 import { formatCstTime, buildSummaryMarkdown } from './utils/summary';
@@ -288,9 +289,15 @@ async function run() {
     if (!gitUrl) {
       gitUrl = resolveRepoUrlFromEnv();
     }
-    // ref 显式覆盖优先级最高（分支 / tag / commitId 三形态直传）
+    // ref 显式覆盖优先级最高（分支 / tag / commitId 三形态）：
+    // 分支名原样上报；tag / commitId 先解析到该提交所属分支再上报
+    // （服务端按分支注册扫描记录，直接上报 tag/sha 会「分支未录入」且不建记录，2026-12-08 用户要求）
     if (refInput) {
-      branchName = refInput;
+      branchName = gitRoot ? resolveReportedBranch(gitCwd, refInput) : refInput;
+    } else if (gitRoot && branchName && (branchName === tagName || (shortSha && branchName === shortSha))) {
+      // 推断链产出 tag 名 / 短 sha（单仓 tag 检出、多仓/目标仓 detached HEAD）→ 同样解析到所属分支；
+      // 平台分支兜底值（ciBranch）属分支形态，不进入解析；PR 事件的合并提交无 tag/短 sha，保持原链路
+      branchName = resolveReportedBranch(gitCwd, branchName);
     }
     // commitId 无条件取扫描根（目标仓）真实 HEAD：多仓模式 = 目标仓提交；
     // 单仓模式与平台触发 sha 同值，零回归。取不到回落平台触发 sha（可溯源流水线）

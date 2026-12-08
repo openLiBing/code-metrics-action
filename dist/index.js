@@ -58796,6 +58796,7 @@ const os = __nccwpck_require__(857);
 const { execSync, execFile, execFileSync } = __nccwpck_require__(5317);
 const { sanitize } = __nccwpck_require__(3262);
 const { normalizePathInput, resolveSourceDir, extractCleanGitUrl, isFullGitUrl, isValidRepoShortName, isWithinWorkspace, resolveGitUrl, resolveRefFromGit, shouldAllowDetachedInference, deriveCommitId } = __nccwpck_require__(3316);
+const { resolveReportedBranch } = __nccwpck_require__(851);
 const { IS_GITHUB, ciEnv, resolveCiBranch, resolveRepoUrlFromEnv, setCiOutput } = __nccwpck_require__(42);
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 const summary_1 = __nccwpck_require__(8633);
@@ -59052,9 +59053,16 @@ async function run() {
         if (!gitUrl) {
             gitUrl = resolveRepoUrlFromEnv();
         }
-        // ref 显式覆盖优先级最高（分支 / tag / commitId 三形态直传）
+        // ref 显式覆盖优先级最高（分支 / tag / commitId 三形态）：
+        // 分支名原样上报；tag / commitId 先解析到该提交所属分支再上报
+        // （服务端按分支注册扫描记录，直接上报 tag/sha 会「分支未录入」且不建记录，2026-12-08 用户要求）
         if (refInput) {
-            branchName = refInput;
+            branchName = gitRoot ? resolveReportedBranch(gitCwd, refInput) : refInput;
+        }
+        else if (gitRoot && branchName && (branchName === tagName || (shortSha && branchName === shortSha))) {
+            // 推断链产出 tag 名 / 短 sha（单仓 tag 检出、多仓/目标仓 detached HEAD）→ 同样解析到所属分支；
+            // 平台分支兜底值（ciBranch）属分支形态，不进入解析；PR 事件的合并提交无 tag/短 sha，保持原链路
+            branchName = resolveReportedBranch(gitCwd, branchName);
         }
         // commitId 无条件取扫描根（目标仓）真实 HEAD：多仓模式 = 目标仓提交；
         // 单仓模式与平台触发 sha 同值，零回归。取不到回落平台触发 sha（可溯源流水线）
@@ -60120,6 +60128,280 @@ class CoderepoUploader {
     }
 }
 module.exports = CoderepoUploader;
+
+
+/***/ }),
+
+/***/ 851:
+/***/ ((module, exports, __nccwpck_require__) => {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+const core = __nccwpck_require__(7484);
+const { execFileSync } = __nccwpck_require__(5317);
+const { sanitize } = __nccwpck_require__(3262);
+/** ref 字符白名单：分支/tag/commit 常见字符，排除空白、引号、shell 元字符。 */
+const REF_SAFE_RE = /^[\w./@{}~^:-]+$/;
+/** 默认执行器：参数数组直传（不经 shell），stdout 去尾空白。 */
+function runGit(args, cwd) {
+    return String(execFileSync('git', args, { encoding: 'utf8', cwd, stdio: ['ignore', 'pipe', 'pipe'] })).trim();
+}
+/** ref 是否可安全用于 git 参数（禁止空白/shell 元字符，防注入与参数错位）。 */
+function isSafeRef(ref) {
+    const value = String(ref || '').trim();
+    if (!value || value.startsWith('-')) {
+        return false;
+    }
+    return REF_SAFE_RE.test(value);
+}
+/**
+ * 解析 `git for-each-ref --contains <commit> --format='%(refname) %(objectname)' refs/remotes/`
+ * 的输出为 {name, sha} 列表。
+ * - 去掉 `refs/remotes/<remote>/` 前缀；`HEAD` 符号引用不作为候选；
+ * - 优先只取指定远程（默认 origin）的分支，该远程无任何分支时才退化为任意远程（去重）。
+ */
+function parseContainingRefs(stdout, remote = 'origin') {
+    const primary = [];
+    const others = [];
+    const seen = new Set();
+    for (const raw of String(stdout || '').split(/\r?\n/)) {
+        const line = raw.trim();
+        if (!line) {
+            continue;
+        }
+        // format 为「refname + 空格 + objectname」，refname 不含空格，取最后一个空格切分更稳
+        const sep = line.lastIndexOf(' ');
+        if (sep <= 0) {
+            continue;
+        }
+        const refname = line.slice(0, sep).trim();
+        const sha = line.slice(sep + 1).trim();
+        const matched = /^refs\/remotes\/([^/]+)\/(.+)$/.exec(refname);
+        if (!matched || !sha) {
+            continue;
+        }
+        const name = matched[2];
+        if (!name || name === 'HEAD') {
+            continue;
+        }
+        const key = `${matched[1]}/${name}`;
+        if (seen.has(key)) {
+            continue;
+        }
+        seen.add(key);
+        (matched[1] === remote ? primary : others).push({ name, sha });
+    }
+    const list = primary.length ? primary : others;
+    const deduped = [];
+    const names = new Set();
+    for (const item of list) {
+        if (names.has(item.name)) {
+            continue;
+        }
+        names.add(item.name);
+        deduped.push(item);
+    }
+    return deduped;
+}
+/**
+ * 三级选取规则（纯函数）：
+ * 1. 有「分支顶端命中」（分支 HEAD 正好是该提交）→ 优先默认分支，其次字典序首个；
+ * 2. 否则默认分支在候选集内 → 默认分支；
+ * 3. 否则候选集字典序首个。
+ */
+function pickBranch(candidates, tipBranches, defaultBranch) {
+    const values = Array.from(new Set((candidates || []).map((item) => String(item || '').trim()).filter(Boolean))).sort();
+    if (values.length === 0) {
+        return null;
+    }
+    const tips = new Set((tipBranches || []).map((item) => String(item || '').trim()).filter(Boolean));
+    const def = String(defaultBranch || '').trim();
+    if (tips.size > 0) {
+        if (def && tips.has(def)) {
+            return { branch: def, source: 'tip-match' };
+        }
+        return { branch: Array.from(tips).sort()[0], source: 'tip-match' };
+    }
+    if (def && values.indexOf(def) >= 0) {
+        return { branch: def, source: 'default-branch' };
+    }
+    return { branch: values[0], source: 'lexicographic' };
+}
+/** 去远程前缀：`origin/master` → `master`（对任意远程名生效）。 */
+function stripRemotePrefix(name) {
+    const value = String(name || '').trim();
+    const idx = value.indexOf('/');
+    if (idx <= 0) {
+        return value;
+    }
+    return value.slice(idx + 1);
+}
+/**
+ * 解析仓库默认分支：`symbolic-ref refs/remotes/origin/HEAD` → 去远程前缀；
+ * 失败时探测 origin/master、origin/main。全部失败返回空串。
+ */
+function resolveDefaultBranch(gitCwd, run = runGit) {
+    try {
+        const head = stripRemotePrefix(run(['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], gitCwd));
+        if (head && head !== 'HEAD') {
+            return head;
+        }
+    }
+    catch {
+        // 静默降级：部分检出形态（浅克隆 / 单 ref checkout）没有 origin/HEAD
+    }
+    for (const candidate of ['master', 'main']) {
+        try {
+            run(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${candidate}`], gitCwd);
+            return candidate;
+        }
+        catch {
+            // 继续探测下一个候选
+        }
+    }
+    return '';
+}
+/** 本地是否已存在该分支引用（heads 或 origin 远程跟踪分支）。 */
+function hasBranchRef(gitCwd, ref, run) {
+    for (const full of [`refs/heads/${ref}`, `refs/remotes/origin/${ref}`]) {
+        try {
+            run(['rev-parse', '--verify', '--quiet', full], gitCwd);
+            return true;
+        }
+        catch {
+            // 该引用不存在，继续探测
+        }
+    }
+    return false;
+}
+/**
+ * 把 ref（分支 / tag / commitId）解析为所属分支。
+ * 分支形态返回 source='ref-branch'（调用方零变更路径）；解析失败返回 branch=null + reason，
+ * 由 resolveReportedBranch 决定降级策略。本函数不抛错。
+ */
+function resolveBranchForRef(gitCwd, ref, run = runGit) {
+    const value = String(ref || '').trim();
+    const fail = (reason) => ({ branch: null, source: 'unresolvable', candidates: [], reason });
+    if (!value) {
+        return fail('ref 为空');
+    }
+    if (!isSafeRef(value)) {
+        return fail('ref 含非法字符，跳过解析');
+    }
+    const isBranch = hasBranchRef(gitCwd, value, run);
+    let commit = '';
+    try {
+        commit = run(['rev-parse', '--verify', '--quiet', `${value}^{commit}`], gitCwd);
+    }
+    catch {
+        // 引用不存在（既非分支也非 tag/commit）
+        commit = '';
+    }
+    if (!commit) {
+        if (isBranch) {
+            return { branch: value, source: 'ref-branch', candidates: [] };
+        }
+        return fail('ref 无法解析为提交');
+    }
+    if (isBranch) {
+        return { branch: value, source: 'ref-branch', candidates: [] };
+    }
+    let stdout = '';
+    try {
+        stdout = run(['for-each-ref', '--contains', commit, '--format=%(refname) %(objectname)', 'refs/remotes/'], gitCwd);
+    }
+    catch (e) {
+        return fail(`读取远程分支失败：${e && e.message ? e.message : '未知错误'}`);
+    }
+    const refs = parseContainingRefs(stdout);
+    if (refs.length === 0) {
+        const fallback = resolveDefaultBranch(gitCwd, run);
+        if (fallback) {
+            return {
+                branch: fallback,
+                source: 'fallback-default',
+                candidates: [],
+                reason: '无包含该提交的远程分支（可能为浅克隆）'
+            };
+        }
+        return fail('无包含该提交的远程分支且默认分支不可得');
+    }
+    const candidates = refs.map((item) => item.name);
+    const tips = refs.filter((item) => item.sha === commit).map((item) => item.name);
+    // refs 非空 ⇒ candidates 非空（parseContainingRefs 已过滤空分支名），pickBranch 必有返回值
+    const picked = pickBranch(candidates, tips, resolveDefaultBranch(gitCwd, run));
+    return { branch: picked.branch, source: picked.source, candidates: candidates.slice().sort() };
+}
+/**
+ * 输出解析结果日志（[branch] 前缀，E2E 取证锚点）。
+ * ref / 分支名均过 sanitize：ref 来自 action 输入（外部可控），分支名来自仓库引用。
+ */
+function logBranchResolution(ref, res) {
+    const value = sanitize(String(ref || '').trim());
+    const branch = res.branch ? sanitize(res.branch) : '';
+    if (res.source === 'ref-branch') {
+        core.debug(`[branch] ref=${value} 为分支名，直接上报`);
+        return;
+    }
+    if (branch && (res.source === 'tip-match' || res.source === 'default-branch' || res.source === 'lexicographic')) {
+        const basis = res.source === 'tip-match'
+            ? '分支顶端命中'
+            : res.source === 'default-branch'
+                ? '默认分支包含该提交'
+                : '多个分支包含该提交，按字典序取首个';
+        const candidates = res.candidates.length
+            ? `；候选：${res.candidates.map((item) => sanitize(item)).join(', ')}`
+            : '';
+        core.info(`[branch] ref=${value} 不是分支，已解析为 ${branch}（依据：${basis}${candidates}）`);
+        return;
+    }
+    if (branch) {
+        core.warning(`[branch] ref=${value} 未能解析到所属分支（原因：${sanitize(res.reason || '未知')}），已回落默认分支 ${branch}`);
+        return;
+    }
+    core.warning(`[branch] ref=${value} 未能解析到所属分支（原因：${sanitize(res.reason || '未知')}）且默认分支不可得，` +
+        '保留原值上报（服务端可能提示分支未录入）');
+}
+/**
+ * 产出最终上报的 branchName：
+ * - 解析成功 → 分支名；
+ * - 解析失败 → 默认分支（再次兜底）；仍取不到 → 原 ref 值（保持旧行为 + 告警）。
+ * 本函数不抛错，保证扫描主流程不因归因而中断。
+ */
+function resolveReportedBranch(gitCwd, ref, run = runGit) {
+    const value = String(ref || '').trim();
+    const res = resolveBranchForRef(gitCwd, value, run);
+    if (res.branch) {
+        logBranchResolution(value, res);
+        return res.branch;
+    }
+    const fallback = resolveDefaultBranch(gitCwd, run);
+    if (fallback) {
+        const withFallback = {
+            branch: fallback,
+            source: 'fallback-default',
+            candidates: res.candidates,
+            reason: res.reason || '未知'
+        };
+        logBranchResolution(value, withFallback);
+        return fallback;
+    }
+    logBranchResolution(value, res);
+    return value;
+}
+module.exports = {
+    isSafeRef,
+    parseContainingRefs,
+    pickBranch,
+    stripRemotePrefix,
+    resolveDefaultBranch,
+    resolveBranchForRef,
+    resolveReportedBranch,
+    logBranchResolution,
+    // 导出默认执行器：仅供单测覆盖（验证参数数组直传、stdout 去空白），生产代码走默认参数
+    runGit
+};
 
 
 /***/ }),
