@@ -17,7 +17,7 @@ const {
   shouldAllowDetachedInference,
   deriveCommitId
 } = require('./utils/multiRepo');
-const { isSafeRef, resolveReportedBranchWithMeta } = require('./utils/branchResolver');
+const { isSafeRef, resolveReportedBranchWithMeta, fallbackReportedBranch, isSameOrigin } = require('./utils/branchResolver');
 const { IS_GITHUB, ciEnv, resolveCiBranch, resolveRepoUrlFromEnv, setCiOutput } = require('./utils/ciContext');
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 import { formatCstTime, buildSummaryMarkdown } from './utils/summary';
@@ -302,7 +302,7 @@ async function run() {
         `ref=${sanitize(refInput)} 不是合法的 git 引用（含非法字符），已忽略解析；` +
           '上报值剥离了内嵌凭证与控制字符'
       );
-      branchName = ciBranch || String(sanitize(refInput));
+      branchName = fallbackReportedBranch(refInput, ciBranch);
     } else if (refInput) {
       if (gitRoot) {
         const resolved = resolveReportedBranchWithMeta(gitCwd, refInput);
@@ -329,10 +329,10 @@ async function run() {
     }
     // 归因自检：ref 解析出的提交与实际扫描的 HEAD 不同源时说明检出内容与声明 ref 不一致
     // （checkout 未生效 / path 指向错仓 / 检出后被覆盖），不阻断扫描但必须可观测
-    if (resolvedRefCommit && targetHeadSha && resolvedRefCommit !== targetHeadSha) {
+    if (!isSameOrigin(resolvedRefCommit, targetHeadSha)) {
       core.warning(
-        `ref 指向的提交 ${sanitize(resolvedRefCommit.slice(0, 12))} 与扫描根 HEAD ` +
-          `${sanitize(targetHeadSha.slice(0, 12))} 不一致，commitId 以扫描根为准`
+        `ref 指向的提交 ${sanitize(String(resolvedRefCommit).slice(0, 12))} 与扫描根 HEAD ` +
+          `${sanitize(String(targetHeadSha).slice(0, 12))} 不一致，commitId 以扫描根为准`
       );
     }
 

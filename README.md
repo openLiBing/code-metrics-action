@@ -265,10 +265,10 @@ jobs:
 
 **分支归因**：服务端按**分支**注册扫描记录，因此插件上报的 `branchName` 始终是分支名，不是 tag / commitId：
 
-1. `ref` 为分支名（本地或远程跟踪分支存在，`origin/x` 自动归一为 `x`）→ 原样上报，**零网络开销**（本地 2–3 次轻量 git 查询：列远程、列分支引用、取分支顶端提交用于同源自检）；
-2. `ref` 为 tag 或 commitId → 先取该提交（`git rev-parse <ref>^{commit}`），再用 `git for-each-ref --contains` 找出包含它的分支，规则为「**分支顶端命中 → 默认分支 → 字典序首个**」（分支 HEAD 正好是该提交优先，其次默认分支，再按名称字典序取首个）；候选分支列表打印在 `[branch]` 日志中，便于复核取了哪个分支；
+1. `ref` 为分支名（本地或远程跟踪分支存在，`origin/x` 自动归一为 `x`）→ 原样上报，**零网络开销**（本地 3–4 次轻量 git 查询：列远程、多远程时读当前分支 upstream 选远程、列分支引用、取分支顶端提交用于同源自检；唯一远程时跳过 upstream 查询）；
+2. `ref` 为 tag 或 commitId → 先取该提交（`git rev-parse <ref>^{commit}`），再用 `git for-each-ref --contains` 找出包含它的分支，规则为「**分支顶端命中 → 默认分支 → 字典序首个**」（分支 HEAD 正好是该提交优先，其次默认分支，再按名称字典序取首个）；候选分支列表打印在 `[branch]` 日志中，便于复核取了哪个分支；候选集可能不完整（浅克隆补历史失败 / 远端不可达）或只能按字典序挑选时，`[branch]` 用 warning 级别提示需人工复核；
    - 注意：`checkout` 检出 tag / 单个 commitId 时通常是**浅克隆**（`git fetch --depth 1 <tag>`/`<sha>`），此时仓内只看得到该 ref，查不到任何分支引用。插件仅在「浅克隆且候选为空或没有顶端命中」时执行一次
-     `git fetch --unshallow --no-tags --no-write-fetch-head <remote> '+refs/heads/*:refs/remotes/<remote>/*'` 补全历史后重查——显式给出 heads refspec 是必需的，否则单 ref 浅克隆的 `remote.origin.fetch` 只含 tag，补完仍没有分支引用；`<remote>` 优先取当前分支的 upstream 远程，其次 `origin`，兼容扫描根不是标准 `origin` 克隆的情形；
+     `git fetch --unshallow --no-tags --no-write-fetch-head <remote> '+refs/heads/*:refs/remotes/<remote>/*'` 补全历史后重查——显式给出 heads refspec 是必需的，否则单 ref 浅克隆的 `remote.origin.fetch` 只含 tag，补完仍没有分支引用（`--no-write-fetch-head` 需 git ≥ 2.29，老版本触发「unknown option」时自动去掉该选项重试一次）；`<remote>` 依次取唯一远程、当前分支的 upstream 远程、`origin`、第一个远程（远程名可含 `/`，按最长前缀匹配），兼容扫描根不是标准 `origin` 克隆的情形；
 3. 解析不到所属分支（远端不可达、补历史失败等）→ 回落默认分支并告警；默认分支按「本地 `<remote>/HEAD` → `git ls-remote --symref <remote> HEAD` → 本地 `master` / `main` 探测 → `git ls-remote --heads <remote>`」依次确定；默认分支也取不到 → 保留原值上报并告警（`[branch]` 日志给出原因），扫描结果仍正常输出。
 
 **归因自检**：解析出的提交（分支形态取其顶端提交）与扫描根 `HEAD` 不一致时，`[branch]` 会告警提示「检出内容与声明 ref 不同源」，`commitId` 始终以扫描根为准。
@@ -278,6 +278,7 @@ jobs:
 **开销与约束**：
 
 - 只有 tag / commitId 且浅克隆时才可能走网络：最坏一次 `fetch --unshallow` + 一两次 `ls-remote`，网络调用带 60s 超时并关闭交互式凭证提示（`GIT_TERMINAL_PROMPT=0`），失败即降级并在 `[branch]` 日志标注「候选集可能不完整」；分支名、非浅克隆下解析完全本地完成，无网络开销。
+- 补历史用到的 `--no-write-fetch-head` 需 git ≥ 2.29，老版本自动重试一次不带该选项；其余命令均为长期稳定选项。
 - 大仓补全历史会下载全部分支历史。若流水线对时长敏感，可在 `checkout` 后自行保证 remote 已 fetch 分支（如设 `fetch-depth: 0`），插件检测到非浅克隆就会跳过 fetch。
 - `ref` 必须是合法的 git 引用名（`git check-ref-format` 口径：不含空白/控制字符与 `~ ^ : ? * [ \`，不含 `..` / `@{` / 单 `@`，不以 `-` 或 `/` 开头、不以 `/` 或 `.` 结尾、不含 `//` 与空路径段、不以 `.` 开头或 `.lock` 结尾）。非法值不会进入 git 参数；有平台分支时按平台分支上报，平台分支不可得时上报剥离内嵌凭证与控制字符后的原值，两种情况都告警。
 

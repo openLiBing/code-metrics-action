@@ -19,13 +19,17 @@ const core = require('@actions/core');
 
 const {
   isSafeRef,
+  isSafeRemoteName,
   parseContainingRefs,
   pickBranch,
   stripRemotePrefix,
+  selectRemote,
   resolveDefaultBranch,
   resolveBranchForRef,
   resolveReportedBranch,
   resolveReportedBranchWithMeta,
+  fallbackReportedBranch,
+  isSameOrigin,
   logBranchResolution,
   runGit,
   runGitNetwork
@@ -252,6 +256,23 @@ describe('stripRemotePrefix', () => {
     expect(stripRemotePrefix('master')).toBe('master');
     expect(stripRemotePrefix('')).toBe('');
   });
+
+  test('指定远程名时按最长前缀剥离（远程名本身可含 /）', () => {
+    expect(stripRemotePrefix('team/fork/main', 'team/fork')).toBe('main');
+    // 名字不带该前缀时原样返回，避免把本地分支误切
+    expect(stripRemotePrefix('feature/x', 'origin')).toBe('feature/x');
+  });
+});
+
+describe('isSafeRemoteName', () => {
+  test('远程名白名单（防 --upload-pack 之类的选项注入）', () => {
+    expect(isSafeRemoteName('origin')).toBe(true);
+    // git 允许远程名含 /，不能因为「名字像分支」就拒绝
+    expect(isSafeRemoteName('team/fork')).toBe(true);
+    expect(isSafeRemoteName('--upload-pack=evil')).toBe(false);
+    expect(isSafeRemoteName('')).toBe(false);
+    expect(isSafeRemoteName('a b')).toBe(false);
+  });
 });
 
 describe('resolveDefaultBranch', () => {
@@ -264,7 +285,7 @@ describe('resolveDefaultBranch', () => {
 
   test('origin/HEAD 为 HEAD 字面量 → 以远端 HEAD 指向为准（避免残留分支误判）', () => {
     const run = makeRunner({ 'symbolic-ref --short refs/remotes/origin/HEAD': 'HEAD' });
-    const net = makeRunner({ 'ls-remote --symref origin HEAD': 'ref: refs/heads/trunk\tHEAD\nabc\tHEAD' });
+    const net = makeRunner({ 'ls-remote --symref -- origin HEAD': 'ref: refs/heads/trunk\tHEAD\nabc\tHEAD' });
     expect(resolveDefaultBranch(CWD, run, net)).toBe('trunk');
   });
 
@@ -292,7 +313,7 @@ describe('resolveDefaultBranch', () => {
       'rev-parse --verify --quiet refs/remotes/origin/main': new Error('not found')
     });
     const net = makeRunner({
-      'ls-remote --symref origin HEAD': 'abc\tHEAD',
+      'ls-remote --symref -- origin HEAD': 'abc\tHEAD',
       'ls-remote --heads origin': 'sha1\trefs/heads/dev\nsha2\trefs/heads/main'
     });
     expect(resolveDefaultBranch(CWD, run, net)).toBe('main');
@@ -305,7 +326,7 @@ describe('resolveDefaultBranch', () => {
       'rev-parse --verify --quiet refs/remotes/origin/main': new Error('not found')
     });
     const net = makeRunner({
-      'ls-remote --symref origin HEAD': new Error('network'),
+      'ls-remote --symref -- origin HEAD': new Error('network'),
       'ls-remote --heads origin': new Error('network')
     });
     expect(resolveDefaultBranch(CWD, run, net)).toBe('');
@@ -887,6 +908,113 @@ describe('logBranchResolution', () => {
   test('ref 中的换行/控制字符在日志里被折叠', () => {
     logBranchResolution('bad\nref', { branch: null, source: 'unresolvable', candidates: [], reason: 'x' });
     expect(core.warning).toHaveBeenCalledWith(expect.stringContaining('ref=bad ref'));
+  });
+});
+
+describe('多远程与上报兜底（R3 修复）', () => {
+  test('selectRemote：唯一远程直接返回，不查 @{upstream}', () => {
+    const run = jestRef.fn();
+    expect(selectRemote(CWD, run as unknown as Runner, ['upstream'])).toBe('upstream');
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  test('selectRemote：@{upstream} 含远程名时按最长前缀匹配', () => {
+    const run = makeRunner({
+      'rev-parse --abbrev-ref --symbolic-full-name @{upstream}': 'team/fork/main'
+    });
+    expect(selectRemote(CWD, run, ['origin', 'team', 'team/fork'])).toBe('team/fork');
+  });
+
+  test('selectRemote：无 upstream 时优先 origin，再退第一个远程', () => {
+    const noUpstream = makeRunner({
+      'rev-parse --abbrev-ref --symbolic-full-name @{upstream}': new Error('detached')
+    });
+    expect(selectRemote(CWD, noUpstream, ['team', 'origin'])).toBe('origin');
+    expect(selectRemote(CWD, noUpstream, ['team', 'fork'])).toBe('team');
+  });
+
+  test('非法远程名被丢弃，不会出现在任何 git 参数里', () => {
+    const calls: string[] = [];
+    const run = (args: string[]): string => {
+      calls.push(args.join(' '));
+      const key = args.join(' ');
+      if (key === 'remote') {
+        return 'origin\n--upload-pack=evil\n';
+      }
+      if (key === ALL_REFS_KEY) {
+        return 'refs/heads/master';
+      }
+      throw new Error(`unstubbed git call: ${key}`);
+    };
+    expect(resolveBranchForRef(CWD, 'master', run as Runner, NET_DOWN).source).toBe('ref-branch');
+    expect(calls.some((item) => item.indexOf('evil') >= 0)).toBe(false);
+    expect(core.warning).toHaveBeenCalledWith(expect.stringContaining('忽略非法远程名'));
+  });
+
+  test('ref 带非选定远程前缀时，顶端提交按命中远程取（同源自检可用）', () => {
+    const run = makeRunner({
+      remote: 'origin\nupstream',
+      'rev-parse --abbrev-ref --symbolic-full-name @{upstream}': 'origin/master',
+      [ALL_REFS_KEY]: 'refs/remotes/upstream/feat',
+      'rev-parse --verify --quiet refs/remotes/upstream/feat^{commit}': SHA
+    });
+    expect(resolveBranchForRef(CWD, 'upstream/feat', run, NET_DOWN)).toEqual({
+      branch: 'feat',
+      source: 'ref-branch',
+      candidates: [],
+      commit: SHA
+    });
+  });
+
+  test('老版本 git 不认 --no-write-fetch-head 时去掉该选项重试一次', () => {
+    const run = makeRunner({
+      'rev-parse --verify --quiet v1.0.5^{commit}': 'aaa111',
+      [feReKey('aaa111')]: '',
+      [feReKey('aaa111', 'refs/heads/')]: '',
+      'rev-parse --is-shallow-repository': 'true',
+      'symbolic-ref --short refs/remotes/origin/HEAD': 'origin/master'
+    });
+    const net = jestRef.fn((args: string[]) => {
+      if (args.indexOf('--no-write-fetch-head') >= 0) {
+        throw new Error("error: unknown option 'no-write-fetch-head'");
+      }
+      return '';
+    });
+    expect(resolveBranchForRef(CWD, 'v1.0.5', run, net as unknown as Runner).source).toBe(
+      'fallback-default'
+    );
+    expect(net).toHaveBeenCalledTimes(2);
+    expect(net.mock.calls[1][0]).toEqual([
+      'fetch',
+      '--unshallow',
+      '--no-tags',
+      'origin',
+      '+refs/heads/*:refs/remotes/origin/*'
+    ]);
+  });
+
+  test('远端返回的默认分支名不合法时忽略（不写进上报值）', () => {
+    const run = makeRunner({
+      'symbolic-ref --short refs/remotes/origin/HEAD': new Error('no symbolic ref'),
+      'rev-parse --verify --quiet refs/remotes/origin/master': 'abc'
+    });
+    const net = makeRunner({
+      'ls-remote --symref -- origin HEAD': 'ref: refs/heads/bad\u0001name\tHEAD'
+    });
+    expect(resolveDefaultBranch(CWD, run, net)).toBe('master');
+  });
+
+  test('fallbackReportedBranch：优先平台分支，否则剥凭证后的原值', () => {
+    expect(fallbackReportedBranch('v1.0.5', 'master')).toBe('master');
+    expect(fallbackReportedBranch('bad\nref', '')).toBe('bad ref');
+    expect(fallbackReportedBranch('bad\tref', '  ')).toBe('bad ref');
+  });
+
+  test('isSameOrigin：任一侧缺失不误报，两侧都有则严格比较', () => {
+    expect(isSameOrigin(null, SHA)).toBe(true);
+    expect(isSameOrigin(SHA, null)).toBe(true);
+    expect(isSameOrigin(SHA, SHA)).toBe(true);
+    expect(isSameOrigin('aaa', 'bbb')).toBe(false);
   });
 });
 

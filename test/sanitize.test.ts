@@ -29,4 +29,18 @@ test('sanitize 剥离 URL 内嵌凭证，保留 scheme/主机与无 scheme 的 g
   expect(sanitize('git remote get-url origin')).toBe('git remote get-url origin');
 });
 
+test('sanitize 覆盖内嵌 @、密码含 /、裸用户名与无 scheme 四种形态', () => {
+  const host = 'gitcode.com/o/r.git';
+  // 密码里含 @：按该段内最后一个 @ 整段剥离，不能把密码后半段残留进日志
+  expect(sanitize(`https://user:p@ss@${host}`)).toBe(`https://${host}`);
+  // 密码里含 /：不能因为「/ 之后才是 @」把整段当成路径内容放过
+  expect(sanitize(`https://user:pa/ss@${host}`)).toBe(`https://${host}`);
+  // 裸用户名（无密码）同样是 userinfo，一并剥离
+  expect(sanitize(`https://user@${host}`)).toBe(`https://${host}`);
+  // 无 scheme 的 user:pass@host/path（git 报错里常见）
+  expect(sanitize(`user:pass@${host}`)).toBe(host);
+  // 路径里本来就带 @ 时不是凭证，必须原样保留
+  expect(sanitize(`https://${host}/a@b`)).toBe(`https://${host}/a@b`);
+});
+
 export {};
