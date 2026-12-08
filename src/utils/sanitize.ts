@@ -22,15 +22,17 @@ const MAX_LOG_LINE_LEN = 2048;
  */
 const MAX_SANITIZE_INPUT = 64 * 1024;
 
-/** 不可见 / 双向覆写字符：会让日志行结构错乱或做视觉伪装，恒等性不受影响（正常值不含）。 */
-const INVISIBLE_CHARS_RE =
-  /[\u00ad\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\u3164\ufeff\u{e0000}-\u{e007f}]/gu;
+/** 全部 Unicode 格式字符（\p{Cf}：零宽、双向覆写、ALM、Hangul Filler、标签字符等）：直接剔除。 */
+const FORMAT_CHARS_RE = /[\p{Cf}]/gu;
 
-/** 变体选择符（U+FE00–FE0F）：会与前一字符组合，单独成类避免字符类误判。 */
-const VARIATION_SELECTOR_RE = /[\ufe00-\ufe0f]/g;
+/** 变体选择符（BMP U+FE00–FE0F + 补充平面 U+E0100–E01EF）：会与前一字符组合，同样剔除。 */
+const VARIATION_SELECTOR_RE = /[\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu;
 
-/** Unicode 空白分隔符（NBSP、EM SPACE、IDEOGRAPHIC SPACE 等）：折叠为空格。 */
-const UNICODE_SPACE_RE = /[\p{Zs}\p{Zl}\p{Zp}]/gu;
+/** 控制字符（\p{Cc}，含 C0/C1）与所有 Unicode 空白分隔符（\p{Z}）：折叠为单个空格。 */
+const CONTROL_OR_SPACE_RE = /[\p{Cc}\p{Z}]+/gu;
+
+/** Hangul 填充字符（U+115F/1160/3164/FFA0）：属字母类但视觉为空，直接剔除。 */
+const FILLER_CHARS_RE = /[\u115f\u1160\u3164\uffa0]/gu;
 
 /**
  * 无 scheme 的 `user:pass@host/path`（git 报错里常见的裸 remote 地址）。
@@ -48,8 +50,13 @@ const TIMESTAMP_USERINFO_RE =
 /** 每个 URL 段的终止符：空白、逗号、分号、右括号、引号。 */
 const URL_TOKEN_END_RE = /[\s,;)\]}"']/;
 
-/** 合法「主机:端口」形态（域名 / 单标签 / IPv6 字面量）；用于排除端口被误判为密码。 */
-const HOST_PORT_RE = /^(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+):\d{1,5}$/;
+/**
+ * 合法「主机:端口」形态：主机必须是含点的域名、`localhost`、IPv4 或方括号 IPv6。
+ * 单标签主机名（如 `user:1234`）不按端口处理，避免「数字开头的密码 + `/`」被放行；
+ * 主机字符集放宽到任意非 `:/@` 字符，兼容下划线、CJK 等内网主机名。
+ */
+const HOST_PORT_RE =
+  /^(?:(?:\[[0-9a-fA-F:.]+\]|localhost)|[^\s/:@]*(?:\.[^\s/:@]*)+):\d{1,5}$/;
 
 /** `scheme://` 起始位置（用于从右向左逐段处理，内层 URL 优先）。 */
 const SCHEME_URL_RE = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\//g;
@@ -167,13 +174,13 @@ function sanitize(value: any, maxLen: any = MAX_LOG_LINE_LEN) {
   const capped = capInputLength(value);
   // 先剔除不可见/双向字符（可能插在 URL 内部打断凭证识别，也防日志行伪装），
   // 再剥 URL 内嵌凭证（git 报错回显 remote URL 时会带出令牌），最后折叠控制字符
-  const visible = capped.replace(INVISIBLE_CHARS_RE, '').replace(VARIATION_SELECTOR_RE, '');
+  const visible = capped
+    .replace(FORMAT_CHARS_RE, '')
+    .replace(VARIATION_SELECTOR_RE, '')
+    .replace(FILLER_CHARS_RE, '');
   const credentialFree = stripSchemelessCredentials(stripSchemeCredentials(visible));
-  // 匹配控制字符正是本函数的功能本体，豁免 no-control-regex（与 sec-comp #37 同款实现）
   const cleaned = credentialFree
-    // eslint-disable-next-line no-control-regex
-    .replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ')
-    .replace(UNICODE_SPACE_RE, ' ')
+    .replace(CONTROL_OR_SPACE_RE, ' ')
     .replace(/ {2,}/g, ' ')
     .trim();
   if (cleaned.length > maxLen) {

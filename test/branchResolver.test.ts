@@ -144,15 +144,21 @@ describe('isSafeRef', () => {
     expect(isSafeRef('feat\u0085x')).toBe(false);
     expect(isSafeRef('feat\u061cx')).toBe(false);
     expect(isSafeRef('feat\u3164x')).toBe(false);
+    expect(isSafeRef('feat\u206ax')).toBe(false);
+    expect(isSafeRef('feat\u0600x')).toBe(false);
+    expect(isSafeRef('feat\ufff9x')).toBe(false);
     expect(isSafeRef('feat\ufe0fx')).toBe(false);
+    expect(isSafeRef(`feat${String.fromCodePoint(0xe0100)}x`)).toBe(false);
     expect(isSafeRef(`feat${String.fromCodePoint(0xe0041)}x`)).toBe(false);
     // Unicode 空白分隔符（git 允许但属空白，R7 回归）
     expect(isSafeRef('feat\u00a0x')).toBe(false);
     expect(isSafeRef('feat\u2003x')).toBe(false);
     expect(isSafeRef('feat\u3000x')).toBe(false);
-    // git refname 上限是 255 字节（UTF-8），中文 3 字节/字
+    // 单段上限 255 字节（文件系统 NAME_MAX），整串无总长限制 → 多段长 ref 合法
     expect(isSafeRef('发'.repeat(100))).toBe(false);
     expect(isSafeRef('发'.repeat(80))).toBe(true);
+    expect(isSafeRef(`${'a'.repeat(100)}/${'b'.repeat(100)}/${'c'.repeat(100)}`)).toBe(true);
+    expect(isSafeRef('a'.repeat(300))).toBe(false);
     expect(isSafeRef('@')).toBe(false);
     // 结构非法
     expect(isSafeRef('/master')).toBe(false);

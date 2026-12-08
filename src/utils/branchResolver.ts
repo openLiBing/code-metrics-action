@@ -110,27 +110,25 @@ function runGitNetwork(args: string[], cwd: string): string {
   });
 }
 
-/** git ref 名长度上限（git 自身对 refname 的上限为 255 字节）。 */
-const MAX_REF_NAME_LEN = 255;
+/**
+ * ref 路径段长度上限：git 本身**不限制** refname 总长，255 是底层文件系统对单段文件名
+ * （NAME_MAX）的限制，故按 `/` 分段后逐段校验，整串可以更长。
+ */
+const MAX_REF_SEGMENT_LEN = 255;
 
 /**
- * 不可见 / 双向覆写字符：`git check-ref-format` 允许它们，但会让日志行结构错乱
- * （U+2028 行分隔符、U+009B 8-bit CSI）或做分支名视觉伪装（U+202E RLO、U+061C ALM、
- * U+3164 Hangul Filler），故 ref 入口与日志输出一律拒绝/剔除。
+ * 会被日志/上报值搞乱的字符类：
+ * - `\p{Cc}` 控制字符（含 C0、C1 的 NEL / 8-bit CSI）
+ * - `\p{Z}` 各种 Unicode 空白分隔符（NBSP、EM SPACE、IDEOGRAPHIC SPACE 等）
+ * - `\p{Cf}` 全部格式字符（零宽、双向覆写、ALM、Hangul Filler、标签字符、预pend 等）
  */
-const INVISIBLE_CHARS_RE =
-  /[\u00ad\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\u3164\ufeff\u{e0000}-\u{e007f}]/u;
-/** 变体选择符（U+FE00–FE0F）：会与前一字符组合，单独成类避免字符类误判。 */
-const VARIATION_SELECTOR_RE = /[\ufe00-\ufe0f]/;
-/** C0 控制符与 ASCII 空白（含空格）：git 拒绝，作为 ref 校验的必拒集合。 */
-// eslint-disable-next-line no-control-regex
-const C0_CONTROL_RE = /[\u0000-\u0020\u007f]/;
+const UNSAFE_REF_CHARS_RE = /[\p{Cc}\p{Z}\p{Cf}]/u;
 
-/** C1 控制符（U+0080–U+009F）：含 NEL 行分隔与 8-bit CSI，可伪造日志行（git 允许，故单独拒绝）。 */
-const C1_CONTROL_RE = /[\u0080-\u009f]/;
+/** 变体选择符（BMP U+FE00–FE0F + 补充平面 U+E0100–E01EF）：会与前一字符组合。 */
+const VARIATION_SELECTOR_RE = /[\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/u;
 
-/** Unicode 空白分隔符（NBSP、EM SPACE、IDEOGRAPHIC SPACE 等）：git 允许但属「空白」，一律拒绝。 */
-const UNICODE_SPACE_RE = /[\p{Zs}\p{Zl}\p{Zp}]/u;
+/** Hangul 填充字符（U+115F/1160/3164/FFA0）：属字母类（Lo）但视觉为空，可做分支名伪装。 */
+const FILLER_CHARS_RE = /[\u115f\u1160\u3164\uffa0]/u;
 
 /**
  * ref 是否可安全用于 git 参数：按 `git check-ref-format` 口径校验。
@@ -143,17 +141,14 @@ const UNICODE_SPACE_RE = /[\p{Zs}\p{Zl}\p{Zp}]/u;
  */
 function isSafeRef(ref: string): boolean {
   const value = String(ref || '').trim();
-  // git 的 refname 上限是 255 **字节**（UTF-8），CJK ref 按字节计可能远超字符数
-  if (!value || value.startsWith('-') || Buffer.byteLength(value, 'utf8') > MAX_REF_NAME_LEN) {
+  if (
+    !value ||
+    value.startsWith('-') ||
+    value.split('/').some((seg) => Buffer.byteLength(seg, 'utf8') > MAX_REF_SEGMENT_LEN)
+  ) {
     return false;
   }
-  if (
-    C0_CONTROL_RE.test(value) ||
-    C1_CONTROL_RE.test(value) ||
-    UNICODE_SPACE_RE.test(value) ||
-    INVISIBLE_CHARS_RE.test(value) ||
-    VARIATION_SELECTOR_RE.test(value)
-  ) {
+  if (UNSAFE_REF_CHARS_RE.test(value) || VARIATION_SELECTOR_RE.test(value) || FILLER_CHARS_RE.test(value)) {
     return false;
   }
   if (/[~^:?*[\]\\]/.test(value)) {

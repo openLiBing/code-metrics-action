@@ -83,8 +83,11 @@ test('sanitize 覆盖 sub-delims 密码与数字开头的斜杠密码，数字�
   expect(sanitize(`https://u:p,q@${host}/x`)).toBe(`https://${host}/x`);
   // 并排两个 URL（无空格）时，整段复判不得跨过第二个 scheme
   expect(sanitize(`https://a:b;c@h1/x,https://u:p@h2/y`)).toBe('https://h1/x,https://h2/y');
-  // 密码以数字开头再跟 `/`：与「主机:端口 + 路径含 @」同形，按正常 URL 处理（README 已记录取舍）
-  expect(sanitize(`https://user:1234/xyz@${host}/x`)).toBe(`https://user:1234/xyz@${host}/x`);
+  // 密码以数字开头再跟 `/`：单标签主机名不当端口 → 仍按凭证剥离（R8 回归）
+  expect(sanitize(`https://user:1234/xyz@${host}/x`)).toBe(`https://${host}/x`);
+  expect(sanitize('https://oauth2:1234/abc' + '@gitcode.com/o/r.git')).toBe(
+    'https://gitcode.com/o/r.git'
+  );
   // 端口 + 路径/查询里的 @：不得截断（R7 回归）
   expect(sanitize('https://h.example:8080/a@b/c')).toBe('https://h.example:8080/a@b/c');
   expect(sanitize('https://registry.example:4873/@scope/pkg')).toBe(
@@ -100,13 +103,18 @@ test('sanitize 覆盖 sub-delims 密码与数字开头的斜杠密码，数字�
 });
 
 test('sanitize 剔除不可见/双向字符，C1 控制符折叠为空格，超长输入先限幅', () => {
-  expect(sanitize('feat\u2028x\u202ey')).toBe('featxy');
+  // 行/段分隔符（Zl/Zp）不得原样进日志：被折叠/剔除后只剩可见文本
+  const lineSep = sanitize('feat\u2028x\u2029y');
+  expect(lineSep).not.toMatch(/[\u2028\u2029]/);
+  expect(sanitize('feat\u2028x')).toBe('feat x');
   expect(sanitize('a\u200bb')).toBe('ab');
   // C1 控制符（U+009B 8-bit CSI / U+0085 NEL）折叠为空格，不能原样进日志
   expect(sanitize('feat\u009b31mX')).toBe('feat 31mX');
   expect(sanitize('a\u0085b')).toBe('a b');
-  // 其它 Cf 不可见字符（ALM / Hangul Filler / 变体选择符 / 标签字符）
+  // 其它 Cf 不可见字符（ALM / Hangul Filler / 预置格式符 / 标签字符）
   expect(sanitize('feat\u061cx\u3164y\ufe0fz')).toBe('featxyz');
+  expect(sanitize('a\u206ab\u0600c\ufff9d')).toBe('abcd');
+  expect(sanitize(`a${String.fromCodePoint(0xe0100)}b`)).toBe('ab');
   expect(sanitize(`a${String.fromCodePoint(0xe0041)}b`)).toBe('ab');
   // Unicode 空白分隔符折成普通空格（NBSP / EM SPACE / IDEOGRAPHIC SPACE）
   expect(sanitize('a\u00a0b')).toBe('a b');
