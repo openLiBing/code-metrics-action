@@ -59213,7 +59213,8 @@ async function run() {
             output: config.output,
             upload: true,
             gitUrl: gitUrl,
-            branchName: branchName,
+            // 分支名可能来自远端 for-each-ref（外部可控）：上报前去不可见/双向字符与凭证
+            branchName: sanitize(branchName),
             pipelineRunId: pipelineRunId,
             runNumber: runNumber,
             commitId: commitId,
@@ -60211,12 +60212,18 @@ function runGitNetwork(args, cwd) {
 /** git ref 名长度上限（git 自身对 refname 的上限为 255 字节）。 */
 const MAX_REF_NAME_LEN = 255;
 /**
+ * 不可见 / 双向覆写字符：`git check-ref-format` 允许它们，但会让日志行结构错乱
+ * （U+2028 行分隔符）或做分支名视觉伪装（U+202E RLO），故 ref 入口与日志输出一律拒绝/剔除。
+ */
+const INVISIBLE_CHARS_RE = /[\u00ad\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/;
+/**
  * ref 是否可安全用于 git 参数：按 `git check-ref-format` 口径校验。
- * 拒绝控制字符/空白、`~ ^ : ? * [ \\`、`..`、`@{`、单 `@`、首尾 `/`、`//`、
- * 以 `.` 开头或结尾的路径段、`.lock` 结尾、前导 `-`、超长（>255）与非 ASCII。
+ * 拒绝控制字符/空白、不可见与双向覆写字符、`~ ^ : ? * [ \\`、`..`、`@{`、单 `@`、
+ * 首尾 `/`、`//`、以 `.` 开头或结尾的路径段、`.lock` 结尾、前导 `-`、超长（>255）。
  * 允许 git 合法的特殊字符（`+ = ! # $ % & ' ( ) , ; < > | " { }` 等）——
- * 调用走 argv 数组不经 shell，这些字符无命令注入语义；非 ASCII 的 Unicode 分隔符、
- * 双向覆写字符等一律拒绝，避免日志与上报值出现不可见字符。
+ * 调用走 argv 数组不经 shell，这些字符无命令注入语义；非 ASCII 的 CJK 等可见字符
+ * 是 git 合法 ref（`git check-ref-format --branch "v1.0.0-发布"` 通过），必须放行，
+ * 只拒绝会把日志/上报值搞乱或视觉伪装的不可见字符。
  */
 function isSafeRef(ref) {
     const value = String(ref || '').trim();
@@ -60224,7 +60231,7 @@ function isSafeRef(ref) {
         return false;
     }
     // eslint-disable-next-line no-control-regex
-    if (/[\u0000-\u0020\u007f]/.test(value) || !/^[\x21-\x7e]+$/.test(value)) {
+    if (/[\u0000-\u0020\u007f]/.test(value) || INVISIBLE_CHARS_RE.test(value)) {
         return false;
     }
     if (/[~^:?*[\]\\]/.test(value)) {
@@ -61583,16 +61590,26 @@ Object.defineProperty(exports, "__esModule", ({ value: true }));
 /** 日志/输出行最大长度（字符） */
 const MAX_LOG_LINE_LEN = 2048;
 /**
+ * 清洗入口的长度上限：超出部分最终会被截断，先整体切到上限可避免超长输入
+ * （服务端响应、git stderr 可达数百 KB）在逐段剥离时出现平方级耗时。
+ * 切点回退到最近的空白，避免把「user:pass@host」从中间切断后留下半截密码。
+ */
+const MAX_SANITIZE_INPUT = 64 * 1024;
+/** 不可见 / 双向覆写字符：会让日志行结构错乱或做视觉伪装，恒等性不受影响（正常值不含）。 */
+const INVISIBLE_CHARS_RE = /[\u00ad\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g;
+/**
  * 无 scheme 的 `user:pass@host/path`（git 报错里常见的裸 remote 地址）。
  * 密码字符集含 `:`（令牌里可能出现），时间戳形态在替换回调里单独放行，
  * 避免把「`time:12:30` 紧跟 `@` 与域名」的普通日志当成凭证；
  * host 允许单标签与可选端口（如 localhost 加 `:8080`），尾部仍要求 `/<path>`。
  */
 const SCHEMELESS_CREDENTIALS_RE = /(?<![\w/:@.-])([A-Za-z0-9._%+-]{1,64}):([^\s/@]{1,64})@(?=[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*(?::\d+)?\/)/g;
-/** 形如 `time:12:30` / `date:12:30:00` 的时间戳，不是凭证。 */
-const TIMESTAMP_USERINFO_RE = /^[A-Za-z]{2,8}(:\d{1,2}){1,3}$/;
+/** 形如 `time:12:30` / `09:30:00` / `date:2026-12-08T12:30` 的时间戳，不是凭证。 */
+const TIMESTAMP_USERINFO_RE = /^(?:(?:[A-Za-z]{2,8}|\d{1,2})(?::\d{1,2}){1,3}|[A-Za-z]{2,8}:\d{4}-\d{2}-\d{2}[T ][\d:]{5,8})$/;
 /** 每个 URL 段的终止符：空白、逗号、分号、右括号、引号。 */
 const URL_TOKEN_END_RE = /[\s,;)\]}"']/;
+/** 合法「主机:端口」形态（域名 / 单标签 / IPv6 字面量）；用于排除端口被误判为密码。 */
+const HOST_PORT_RE = /^(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+):\d{1,5}$/;
 /** `scheme://` 起始位置（用于从右向左逐段处理，内层 URL 优先）。 */
 const SCHEME_URL_RE = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\//g;
 /** `git` 是 SSH 场景的标准登录名（无密码），不属于泄露面，不能误剥。 */
@@ -61621,12 +61638,16 @@ function findCredentialEnd(token) {
     if (colon < 0 || authority.startsWith('[')) {
         return -1;
     }
-    // 端口形态（host:8080）不是凭证；其余 `xxx:yyy/zzz@host` 视为密码含 `/`
-    if (/^\d{1,5}$/.test(authority.slice(colon + 1))) {
+    const later = token.indexOf('@', boundary);
+    if (later < 0) {
         return -1;
     }
-    const later = token.indexOf('@', boundary);
-    return later < 0 ? -1 : later + 1;
+    // 端口形态（host:8080 / [::1]:8080）不是凭证；只有形如 `user:1234/xyz@host/x`
+    // （@ 之后仍像主机 + 路径）才回归「密码含 `/`」判定，避免把正常 URL 截成 `https://b`。
+    if (HOST_PORT_RE.test(authority)) {
+        return /[./]/.test(token.slice(later + 1)) ? later + 1 : -1;
+    }
+    return later + 1;
 }
 /**
  * 剥离 `scheme://userinfo@host` 中的内嵌凭证。
@@ -61648,30 +61669,56 @@ function stripSchemeCredentials(value) {
         const { at, schemeLen } = starts[i];
         const rest = out.slice(at + schemeLen);
         const tokenEnd = rest.search(URL_TOKEN_END_RE);
-        const token = tokenEnd < 0 ? rest : rest.slice(0, tokenEnd);
-        const stripTo = findCredentialEnd(token);
+        let segment = tokenEnd < 0 ? rest : rest.slice(0, tokenEnd);
+        let stripTo = findCredentialEnd(segment);
+        if (stripTo < 0 && tokenEnd >= 0) {
+            // 终止符（`,` `;` `)` 等）可能落在 userinfo 内部（密码含 RFC 3986 sub-delims）：
+            // 用「到空白为止」的整段再判一次；并排的第二个 URL（`://`）不并入同一段。
+            const ws = rest.search(/\s/);
+            let wide = ws < 0 ? rest : rest.slice(0, ws);
+            const nested = wide.search(/[a-zA-Z][a-zA-Z0-9+.-]*:\/\//);
+            if (nested > 0) {
+                wide = wide.slice(0, nested).replace(/[,;)\]}"']+$/, '');
+            }
+            const wideStrip = findCredentialEnd(wide);
+            if (wideStrip >= 0) {
+                stripTo = wideStrip;
+                segment = wide;
+            }
+        }
         if (stripTo < 0) {
             continue;
         }
-        if (URL_SAFE_USERINFO.has(token.slice(0, stripTo - 1).toLowerCase())) {
+        if (URL_SAFE_USERINFO.has(segment.slice(0, stripTo - 1).toLowerCase())) {
             continue;
         }
         out =
             out.slice(0, at + schemeLen) +
-                token.slice(stripTo) +
-                out.slice(at + schemeLen + token.length);
+                segment.slice(stripTo) +
+                out.slice(at + schemeLen + segment.length);
     }
     return out;
 }
 function stripSchemelessCredentials(value) {
     return value.replace(SCHEMELESS_CREDENTIALS_RE, (match, user, password) => TIMESTAMP_USERINFO_RE.test(`${user}:${password}`) ? match : '');
 }
+/** 超长输入先切到上限（回退到最近空白，避免把凭证切断后留下半截密码）。 */
+function capInputLength(value) {
+    if (value.length <= MAX_SANITIZE_INPUT) {
+        return value;
+    }
+    const cut = value.lastIndexOf(' ', MAX_SANITIZE_INPUT);
+    return value.slice(0, cut > 0 ? cut : MAX_SANITIZE_INPUT);
+}
 function sanitize(value, maxLen = MAX_LOG_LINE_LEN) {
     if (typeof value !== 'string') {
         return value;
     }
-    // 先剥 URL 内嵌凭证（git 报错回显 remote URL 时会带出令牌），再折叠控制字符
-    const credentialFree = stripSchemelessCredentials(stripSchemeCredentials(value));
+    const capped = capInputLength(value);
+    // 先剔除不可见/双向字符（可能插在 URL 内部打断凭证识别，也防日志行伪装），
+    // 再剥 URL 内嵌凭证（git 报错回显 remote URL 时会带出令牌），最后折叠控制字符
+    const visible = capped.replace(INVISIBLE_CHARS_RE, '');
+    const credentialFree = stripSchemelessCredentials(stripSchemeCredentials(visible));
     // 匹配控制字符正是本函数的功能本体，豁免 no-control-regex（与 sec-comp #37 同款实现）
     // eslint-disable-next-line no-control-regex
     const cleaned = credentialFree.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/ {2,}/g, ' ').trim();

@@ -114,6 +114,9 @@ describe('isSafeRef', () => {
     expect(isSafeRef('a|b')).toBe(true);
     expect(isSafeRef('a$(whoami)')).toBe(true);
     expect(isSafeRef('a"b')).toBe(true);
+    // git 合法 UTF-8 ref（`git check-ref-format --branch "v1.0.0-发布"` exit 0）必须放行
+    expect(isSafeRef('v1.0.0-发布')).toBe(true);
+    expect(isSafeRef('功能/多仓扫描')).toBe(true);
   });
 
   test('非法 / 危险 ref 拒绝', () => {
@@ -132,6 +135,10 @@ describe('isSafeRef', () => {
     expect(isSafeRef('a*b')).toBe(false);
     expect(isSafeRef('a[b')).toBe(false);
     expect(isSafeRef('a\\b')).toBe(false);
+    // 不可见 / 双向覆写字符（git 允许，但会破坏日志行结构或做视觉伪装）
+    expect(isSafeRef('feat\u2028x')).toBe(false);
+    expect(isSafeRef('feat\u202ex')).toBe(false);
+    expect(isSafeRef('feat\u200bx')).toBe(false);
     expect(isSafeRef('@')).toBe(false);
     // 结构非法
     expect(isSafeRef('/master')).toBe(false);

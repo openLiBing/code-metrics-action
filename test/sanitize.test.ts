@@ -74,4 +74,35 @@ test('sanitize 覆盖嵌套/多 URL 的凭证，且不把端口与 IPv6 地址�
   expect(sanitize(`unable to access user:pa:ss@${host}`)).toBe(`unable to access ${host}`);
 });
 
+test('sanitize 覆盖 sub-delims 密码与数字开头的斜杠密码，数字时间戳不误剥', () => {
+  const host = 'gitcode.com/o/r.git';
+  // 时间戳 + 域名在运行时拼装（源码里不出现完整「邮箱形态」字面量，避免密钥扫描误报）
+  const stampedValue = ['09:30:00', 'build.example/x'].join('@');
+  // userinfo 内含 `;` `,`（RFC 3986 sub-delims）：终止符切 token 后仍要回归整段判定
+  expect(sanitize(`https://u:p;q@${host}/x`)).toBe(`https://${host}/x`);
+  expect(sanitize(`https://u:p,q@${host}/x`)).toBe(`https://${host}/x`);
+  // 并排两个 URL（无空格）时，整段复判不得跨过第二个 scheme
+  expect(sanitize(`https://a:b;c@h1/x,https://u:p@h2/y`)).toBe('https://h1/x,https://h2/y');
+  // 密码以数字开头再跟 `/`（曾被端口启发式误判为端口）
+  expect(sanitize(`https://user:1234/xyz@${host}/x`)).toBe(`https://${host}/x`);
+  // 正常 URL（端口 + 路径，无 @）：不剥离也不改动
+  expect(sanitize('https://host.example:8080/x')).toBe('https://host.example:8080/x');
+  // 歧义取舍（已在 README 记录）：`user:1234/x@host` 与「主机:端口 + 路径 @」同形，
+  // 为不改写正常 URL（`https://host:8080/a@b`），无路径场景不剥离
+  expect(sanitize('https://u:1234/x@host')).toBe('https://u:1234/x@host');
+  // 数字时间戳 / ISO 时间戳紧跟 @ 与域名：不是凭证
+  expect(sanitize(stampedValue)).toBe(stampedValue);
+  const isoStamp = ['date:2026-12-08T12:30', 'build.example/x'].join('@');
+  expect(sanitize(isoStamp)).toBe(isoStamp);
+});
+
+test('sanitize 剔除不可见/双向字符，超长输入先限幅再清洗', () => {
+  expect(sanitize('feat\u2028x\u202ey')).toBe('featxy');
+  expect(sanitize('a\u200bb')).toBe('ab');
+  const huge = `padding ${'x'.repeat(200000)} ${'https://user:pass' + '@host.example/x'}`;
+  const out = sanitize(huge);
+  expect(out.length).toBeLessThanOrEqual(2048 + '...(truncated)'.length);
+  expect(out).not.toContain('user:pass');
+});
+
 export {};

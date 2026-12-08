@@ -455,7 +455,8 @@ async function run() {
       output: config.output,
       upload: true,
       gitUrl: gitUrl,
-      branchName: branchName,
+      // 分支名可能来自远端 for-each-ref（外部可控）：上报前去不可见/双向字符与凭证
+      branchName: sanitize(branchName),
       pipelineRunId: pipelineRunId,
       runNumber: runNumber,
       commitId: commitId,

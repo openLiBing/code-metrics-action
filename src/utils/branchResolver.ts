@@ -114,12 +114,19 @@ function runGitNetwork(args: string[], cwd: string): string {
 const MAX_REF_NAME_LEN = 255;
 
 /**
+ * 不可见 / 双向覆写字符：`git check-ref-format` 允许它们，但会让日志行结构错乱
+ * （U+2028 行分隔符）或做分支名视觉伪装（U+202E RLO），故 ref 入口与日志输出一律拒绝/剔除。
+ */
+const INVISIBLE_CHARS_RE = /[\u00ad\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/;
+
+/**
  * ref 是否可安全用于 git 参数：按 `git check-ref-format` 口径校验。
- * 拒绝控制字符/空白、`~ ^ : ? * [ \\`、`..`、`@{`、单 `@`、首尾 `/`、`//`、
- * 以 `.` 开头或结尾的路径段、`.lock` 结尾、前导 `-`、超长（>255）与非 ASCII。
+ * 拒绝控制字符/空白、不可见与双向覆写字符、`~ ^ : ? * [ \\`、`..`、`@{`、单 `@`、
+ * 首尾 `/`、`//`、以 `.` 开头或结尾的路径段、`.lock` 结尾、前导 `-`、超长（>255）。
  * 允许 git 合法的特殊字符（`+ = ! # $ % & ' ( ) , ; < > | " { }` 等）——
- * 调用走 argv 数组不经 shell，这些字符无命令注入语义；非 ASCII 的 Unicode 分隔符、
- * 双向覆写字符等一律拒绝，避免日志与上报值出现不可见字符。
+ * 调用走 argv 数组不经 shell，这些字符无命令注入语义；非 ASCII 的 CJK 等可见字符
+ * 是 git 合法 ref（`git check-ref-format --branch "v1.0.0-发布"` 通过），必须放行，
+ * 只拒绝会把日志/上报值搞乱或视觉伪装的不可见字符。
  */
 function isSafeRef(ref: string): boolean {
   const value = String(ref || '').trim();
@@ -127,7 +134,7 @@ function isSafeRef(ref: string): boolean {
     return false;
   }
   // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u0020\u007f]/.test(value) || !/^[\x21-\x7e]+$/.test(value)) {
+  if (/[\u0000-\u0020\u007f]/.test(value) || INVISIBLE_CHARS_RE.test(value)) {
     return false;
   }
   if (/[~^:?*[\]\\]/.test(value)) {
