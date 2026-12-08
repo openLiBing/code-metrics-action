@@ -135,6 +135,9 @@ describe('isSafeRef', () => {
     expect(isSafeRef('a*b')).toBe(false);
     expect(isSafeRef('a[b')).toBe(false);
     expect(isSafeRef('a\\b')).toBe(false);
+    // `]` 是 git 合法字符（check-ref-format 通过），不得与 `[` 一起被误拒
+    expect(isSafeRef('a]b')).toBe(true);
+    expect(isSafeRef('hotfix/issue-123]')).toBe(true);
     // 不可见 / 双向覆写字符（git 允许，但会破坏日志行结构或做视觉伪装）
     expect(isSafeRef('feat\u2028x')).toBe(false);
     expect(isSafeRef('feat\u202ex')).toBe(false);

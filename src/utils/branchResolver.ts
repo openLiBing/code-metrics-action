@@ -151,7 +151,7 @@ function isSafeRef(ref: string): boolean {
   if (UNSAFE_REF_CHARS_RE.test(value) || VARIATION_SELECTOR_RE.test(value) || FILLER_CHARS_RE.test(value)) {
     return false;
   }
-  if (/[~^:?*[\]\\]/.test(value)) {
+  if (/[~^:?*[\\]/.test(value)) {
     return false;
   }
   if (value === '@' || value.indexOf('..') >= 0 || value.indexOf('@{') >= 0) {
