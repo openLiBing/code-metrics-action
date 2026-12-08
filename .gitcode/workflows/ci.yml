@@ -15,8 +15,7 @@ on:
       - "*"
 
 permissions:
-  repository: read # checkout 插件最低权限要求
-  id-token: write # upload-ut-action OIDC 上传需要
+  repository: read # checkout 插件最低权限要求；id-token 只在 ut job 内按需开放
 
 env:
   # UT增量行覆盖率门禁阈值：低于该值 PR 流水线失败，可通过仓库变量覆盖，未配置默认 80
@@ -73,6 +72,11 @@ jobs:
   ut:
     name: ut
     runs-on: ["self-hosted", "large"]
+    # 仅 ut 需要 OIDC 临时凭证（upload-ut-action）；build / pre-commit 继承 workflow 顶层只读权限，
+    # 避免执行 PR 受控代码的 job 拿到可换证的 ID Token
+    permissions:
+      repository: read
+      id-token: write
     steps:
       - name: checkout
         uses: checkout
