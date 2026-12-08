@@ -265,11 +265,19 @@ jobs:
 
 **分支归因**：服务端按**分支**注册扫描记录，因此插件上报的 `branchName` 始终是分支名，不是 tag / commitId：
 
-1. `ref` 为分支名（本地或远程跟踪分支存在）→ 原样上报；
-2. `ref` 为 tag 或 commitId → 先解析该提交所属分支再上报，规则为「**分支顶端命中 → 默认分支 → 字典序首个**」（分支 HEAD 正好是该提交优先，其次默认分支，再按名称字典序取首个）；候选分支列表打印在 `[branch]` 日志中，便于复核取值为哪个分支；
-3. 解析不到所属分支（如浅克隆未取回分支引用）→ 回落默认分支（`origin/HEAD` → `master` / `main` 探测）并告警；默认分支也取不到 → 保留原值上报并告警（`[branch]` 日志给出原因），扫描结果仍正常输出。
+1. `ref` 为分支名（本地或远程跟踪分支存在，`origin/x` 自动归一为 `x`）→ 原样上报，零额外 git 开销；
+2. `ref` 为 tag 或 commitId → 先取该提交（`git rev-parse <ref>^{commit}`），再用 `git for-each-ref --contains` 找出包含它的分支，规则为「**分支顶端命中 → 默认分支 → 字典序首个**」（分支 HEAD 正好是该提交优先，其次默认分支，再按名称字典序取首个）；候选分支列表打印在 `[branch]` 日志中，便于复核取了哪个分支；
+   - 注意：`checkout` 检出 tag / 单个 commitId 时通常是**浅克隆**（`git fetch --depth 1 <tag>`/`<sha>`），此时仓内只看得到该 ref，查不到任何分支引用。插件检测到「浅克隆且候选为空或没有顶端命中」会执行一次
+     `git fetch --unshallow --no-tags origin '+refs/heads/*:refs/remotes/origin/*'` 补全历史后重查——显式给出 heads refspec 是必需的，否则单 ref 浅克隆的 `remote.origin.fetch` 只含 tag，补完仍没有分支引用；
+3. 解析不到所属分支（远端不可达、补历史失败等）→ 回落默认分支并告警；默认分支按「本地 `origin/HEAD` → `git ls-remote --symref origin HEAD` → 本地 `master` / `main` 探测 → `git ls-remote --heads origin`」依次确定；默认分支也取不到 → 保留原值上报并告警（`[branch]` 日志给出原因），扫描结果仍正常输出。
 
 > 无需为 tag / commit 维度的归档在平台手工建立分支视图；同一次 tag 构建会归入其所属分支的扫描记录。
+
+**开销与约束**：
+
+- 只有 tag / commitId 且浅克隆时才可能走网络：最坏一次 `fetch --unshallow` + 一两次 `ls-remote`，网络调用带 60s 超时并关闭交互式凭证提示（`GIT_TERMINAL_PROMPT=0`），失败即降级；分支名、非浅克隆下解析完全本地完成，无网络开销。
+- 大仓补全历史会下载全部分支历史。若流水线对时长敏感，可在 `checkout` 后自行保证 remote 已 fetch 分支（如设 `fetch-depth: 0`），插件检测到非浅克隆就会跳过 fetch。
+- `ref` 必须是合法的 git 引用名（`git check-ref-format` 口径：不含空白/控制字符与 `~ ^ : ? * [ \`，不含 `..` / `@{`，不以 `/` 开头结尾、不以 `.` 开头或 `.lock` 结尾）。非法值不会进入 git 参数，按平台分支上报并告警。
 
 ## 触发方式
 

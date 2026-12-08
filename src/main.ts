@@ -17,7 +17,7 @@ const {
   shouldAllowDetachedInference,
   deriveCommitId
 } = require('./utils/multiRepo');
-const { resolveReportedBranch } = require('./utils/branchResolver');
+const { isSafeRef, resolveReportedBranchWithMeta } = require('./utils/branchResolver');
 const { IS_GITHUB, ciEnv, resolveCiBranch, resolveRepoUrlFromEnv, setCiOutput } = require('./utils/ciContext');
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 import { formatCstTime, buildSummaryMarkdown } from './utils/summary';
@@ -223,7 +223,10 @@ async function run() {
     const gitRoot = findGitRoot(sourceDir);
     const gitCwd = gitRoot || process.cwd();
     if (!gitRoot) {
-      core.warning(`未在 sourceDir(${sourceDir}) 的上级目录找到 .git，将使用工作区根目录的 git remote，可能与被扫描仓库不一致`);
+      core.warning(
+        `未在 sourceDir(${sanitize(sourceDir)}) 的上级目录找到 .git，` +
+          '将使用工作区根目录的 git remote，可能与被扫描仓库不一致'
+      );
     }
     try {
       const remoteUrl = execSync('git remote get-url origin', { encoding: 'utf8', cwd: gitCwd }).trim();
@@ -231,7 +234,7 @@ async function run() {
       // 保留 ssh://git@ 标准用户名（Ref #45 #66，与 sec-comp #38 已批准实施同款）
       gitUrl = extractCleanGitUrl(remoteUrl);
     } catch (e: any) {
-      core.warning(`从 git 命令获取仓库 remote 失败: ${e.message}`);
+      core.warning(`从 git 命令获取仓库 remote 失败: ${sanitize(e && e.message)}`);
     }
     // 多仓模式归因可观测性：输入与扫描根不在目标仓时，若 commitId 只能回落平台 sha 须显式提示
     // repository 可能内嵌凭证，先剥凭证再 sanitize（Ref #45 #64）
@@ -253,20 +256,20 @@ async function run() {
       try {
         abbrevRef = execSync('git rev-parse --abbrev-ref HEAD', { encoding: 'utf8', cwd: gitCwd }).trim();
       } catch (e: any) {
-        core.warning(`从 git 命令获取引用失败: ${e.message}`);
+        core.warning(`从 git 命令获取引用失败: ${sanitize(e && e.message)}`);
       }
       // detached HEAD（checkout 了 tag / commitId）时依次尝试 tag 名与短 sha（commit 形态归因）
       if (abbrevRef === 'HEAD') {
         try {
           tagName = execSync('git describe --tags --exact-match', { encoding: 'utf8', cwd: gitCwd }).trim();
         } catch (e: any) {
-          core.warning(`当前为 detached HEAD 且无精确匹配 tag（${e.message}），采集短 sha 备用`);
+          core.warning(`当前为 detached HEAD 且无精确匹配 tag（${sanitize(e && e.message)}），采集短 sha 备用`);
         }
         if (!tagName) {
           try {
             shortSha = execSync('git rev-parse --short HEAD', { encoding: 'utf8', cwd: gitCwd }).trim();
           } catch (e: any) {
-            core.warning(`当前为 detached HEAD 且无法获取短 sha: ${e.message}`);
+            core.warning(`当前为 detached HEAD 且无法获取短 sha: ${sanitize(e && e.message)}`);
           }
         }
       }
@@ -291,13 +294,26 @@ async function run() {
     }
     // ref 显式覆盖优先级最高（分支 / tag / commitId 三形态）：
     // 分支名原样上报；tag / commitId 先解析到该提交所属分支再上报
-    // （服务端按分支注册扫描记录，直接上报 tag/sha 会「分支未录入」且不建记录，2026-12-08 用户要求）
-    if (refInput) {
-      branchName = gitRoot ? resolveReportedBranch(gitCwd, refInput) : refInput;
+    // （服务端按分支注册扫描记录，直接上报 tag/sha 会「分支未录入」且不建记录，2026-12-08 用户要求）。
+    // ref 来自 action 输入（外部可控）：非法 refname 不进入 git 参数，回落平台分支并告警。
+    let resolvedRefCommit: string | null = null;
+    if (refInput && !isSafeRef(refInput)) {
+      core.warning(`ref=${sanitize(refInput)} 不是合法的 git 引用（含非法字符），已忽略按平台分支上报`);
+      branchName = ciBranch || refInput;
+    } else if (refInput) {
+      if (gitRoot) {
+        const resolved = resolveReportedBranchWithMeta(gitCwd, refInput);
+        branchName = resolved.branch;
+        resolvedRefCommit = resolved.commit;
+      } else {
+        branchName = refInput;
+      }
     } else if (gitRoot && branchName && (branchName === tagName || (shortSha && branchName === shortSha))) {
       // 推断链产出 tag 名 / 短 sha（单仓 tag 检出、多仓/目标仓 detached HEAD）→ 同样解析到所属分支；
       // 平台分支兜底值（ciBranch）属分支形态，不进入解析；PR 事件的合并提交无 tag/短 sha，保持原链路
-      branchName = resolveReportedBranch(gitCwd, branchName);
+      const resolved = resolveReportedBranchWithMeta(gitCwd, branchName);
+      branchName = resolved.branch;
+      resolvedRefCommit = resolved.commit;
     }
     // commitId 无条件取扫描根（目标仓）真实 HEAD：多仓模式 = 目标仓提交；
     // 单仓模式与平台触发 sha 同值，零回归。取不到回落平台触发 sha（可溯源流水线）
@@ -305,8 +321,16 @@ async function run() {
       try {
         targetHeadSha = execSync('git rev-parse HEAD', { encoding: 'utf8', cwd: gitRoot }).trim();
       } catch (e: any) {
-        core.warning(`获取扫描根 HEAD 失败，commitId 回落平台触发 sha: ${e.message}`);
+        core.warning(`获取扫描根 HEAD 失败，commitId 回落平台触发 sha: ${sanitize(e && e.message)}`);
       }
+    }
+    // 归因自检：ref 解析出的提交与实际扫描的 HEAD 不同源时说明检出内容与声明 ref 不一致
+    // （checkout 未生效 / path 指向错仓 / 检出后被覆盖），不阻断扫描但必须可观测
+    if (resolvedRefCommit && targetHeadSha && resolvedRefCommit !== targetHeadSha) {
+      core.warning(
+        `ref 指向的提交 ${sanitize(resolvedRefCommit.slice(0, 12))} 与扫描根 HEAD ` +
+          `${sanitize(targetHeadSha.slice(0, 12))} 不一致，commitId 以扫描根为准`
+      );
     }
 
     // payload 的 repository 字段已移除（勿与 v1.0.7 新增的同名输入混淆）：
