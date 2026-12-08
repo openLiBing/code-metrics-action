@@ -163,7 +163,7 @@ function isSafeRef(ref: string): boolean {
   if (value.endsWith('.') || value.endsWith('.lock')) {
     return false;
   }
-  return value.split('/').every((part) => Boolean(part) && !part.startsWith('.'));
+  return value.split('/').every((part) => Boolean(part) && !part.startsWith('.') && !part.endsWith('.lock'));
 }
 
 /**

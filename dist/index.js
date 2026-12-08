@@ -60256,7 +60256,7 @@ function isSafeRef(ref) {
     if (value.endsWith('.') || value.endsWith('.lock')) {
         return false;
     }
-    return value.split('/').every((part) => Boolean(part) && !part.startsWith('.'));
+    return value.split('/').every((part) => Boolean(part) && !part.startsWith('.') && !part.endsWith('.lock'));
 }
 /**
  * 解析 `git for-each-ref --contains <commit> --format='%(refname) %(objectname)'` 的输出

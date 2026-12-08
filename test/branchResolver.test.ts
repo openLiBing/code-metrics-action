@@ -168,6 +168,7 @@ describe('isSafeRef', () => {
     expect(isSafeRef('feat/.hidden')).toBe(false);
     expect(isSafeRef('master.')).toBe(false);
     expect(isSafeRef('master.lock')).toBe(false);
+    expect(isSafeRef('foo.lock/bar')).toBe(false);
   });
 });
 
