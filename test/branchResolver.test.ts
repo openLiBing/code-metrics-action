@@ -36,7 +36,7 @@ type Runner = (args: string[], cwd: string) => string;
 /** 所有用例的公共桩：远程名与「全量引用列表」（未命中即非分支引用）。 */
 const BASE_STUBS: Record<string, string> = {
   remote: 'origin',
-  'for-each-ref --format=%(refname)': ''
+  'for-each-ref --format=%(refname) refs/heads/ refs/remotes/': ''
 };
 
 /** 构造打桩 runner：key = 参数数组 join(' ')，value 为 stdout 或 Error（抛出）。 */
@@ -88,7 +88,7 @@ function feReKey(sha: string, namespace = 'refs/remotes/'): string {
 }
 
 /** 全量引用列表桩 key。 */
-const ALL_REFS_KEY = 'for-each-ref --format=%(refname)';
+const ALL_REFS_KEY = 'for-each-ref --format=%(refname) refs/heads/ refs/remotes/';
 
 beforeEach(() => {
   jestRef.clearAllMocks();
@@ -365,27 +365,28 @@ describe('resolveBranchForRef', () => {
     });
   });
 
-  test('引用不存在且无分支引用 → unresolvable', () => {
+  test('引用不存在 → 回落默认分支（带失败原因）', () => {
     const run = makeRunner({
       'rev-parse --verify --quiet nope^{commit}': new Error('bad revision'),
       'symbolic-ref --short refs/remotes/origin/HEAD': 'origin/master'
     });
     expect(resolveBranchForRef(CWD, 'nope', run, NET_DOWN)).toEqual({
-      branch: null,
-      source: 'unresolvable',
+      branch: 'master',
+      source: 'fallback-default',
       candidates: [],
       reason: 'ref 无法解析为提交'
     });
   });
 
-  test('for-each-ref 失败 → unresolvable 并带原因与提交', () => {
+  test('for-each-ref 失败 → 回落默认分支并带原因与提交', () => {
     const run = makeRunner({
       'rev-parse --verify --quiet v1.0.5^{commit}': SHA,
       [feReKey(SHA)]: new Error('fatal: bad object'),
       'symbolic-ref --short refs/remotes/origin/HEAD': 'origin/master'
     });
     const res = resolveBranchForRef(CWD, 'v1.0.5', run, NET_DOWN);
-    expect(res.source).toBe('unresolvable');
+    expect(res.source).toBe('fallback-default');
+    expect(res.branch).toBe('master');
     expect(res.commit).toBe(SHA);
     expect(res.reason).toContain('读取分支引用失败');
     expect(res.reason).toContain('fatal: bad object');
@@ -488,7 +489,14 @@ describe('resolveBranchForRef', () => {
     });
     // 单 ref 浅克隆必须显式给出 heads refspec，否则补完仍无远程分支引用
     expect(net).toHaveBeenCalledWith(
-      ['fetch', '--unshallow', '--no-tags', 'origin', '+refs/heads/*:refs/remotes/origin/*'],
+      [
+        'fetch',
+        '--unshallow',
+        '--no-tags',
+        '--no-write-fetch-head',
+        'origin',
+        '+refs/heads/*:refs/remotes/origin/*'
+      ],
       CWD
     );
   });
@@ -509,6 +517,7 @@ describe('resolveBranchForRef', () => {
       source: 'fallback-default',
       candidates: [],
       commit: 'aaa111',
+      degraded: true,
       reason: '无包含该提交的分支引用（浅克隆补历史未取得或远端不可达）'
     });
   });
@@ -680,6 +689,131 @@ describe('resolveReportedBranch / WithMeta', () => {
       'symbolic-ref --short refs/remotes/origin/HEAD': 'origin/master'
     });
     expect(resolveReportedBranchWithMeta(CWD, 'v1.0.5', run, NET_DOWN).commit).toBeNull();
+  });
+
+  test('多个远程时优先当前分支 upstream 远程（ref 归一与顶端提交同源）', () => {
+    const run = makeRunner({
+      remote: 'origin\nupstream',
+      'rev-parse --abbrev-ref --symbolic-full-name @{upstream}': 'upstream/master',
+      [ALL_REFS_KEY]: 'refs/remotes/upstream/master',
+      'rev-parse --verify --quiet refs/remotes/upstream/master^{commit}': 'aaa111'
+    });
+    expect(resolveBranchForRef(CWD, 'master', run, NET_DOWN)).toEqual({
+      branch: 'master',
+      source: 'ref-branch',
+      candidates: [],
+      commit: 'aaa111'
+    });
+  });
+
+  test('无远程时按 origin 语义解析', () => {
+    const run = makeRunner({
+      remote: '',
+      [ALL_REFS_KEY]: 'refs/heads/master',
+      'rev-parse --verify --quiet refs/heads/master^{commit}': 'bbb222'
+    });
+    const res = resolveBranchForRef(CWD, 'master', run, NET_DOWN);
+    expect(res.branch).toBe('master');
+    expect(res.commit).toBe('bbb222');
+  });
+
+  test('有多个远程但无 upstream 且无 origin → 取第一个远程', () => {
+    const run = makeRunner({
+      remote: 'aaa\nbbb',
+      'rev-parse --abbrev-ref --symbolic-full-name @{upstream}': new Error('no upstream'),
+      [ALL_REFS_KEY]: 'refs/remotes/aaa/master',
+      'rev-parse --verify --quiet refs/remotes/aaa/master^{commit}': new Error('not local')
+    });
+    expect(resolveBranchForRef(CWD, 'master', run, NET_DOWN).branch).toBe('master');
+  });
+
+  test('git 输出超限（ENOBUFS）→ 先告警再抛错', () => {
+    jestRef.resetModules();
+    jestRef.doMock('child_process', () => ({
+      execFileSync: () => {
+        const err: any = new Error('spawnSync git ENOBUFS');
+        err.code = 'ENOBUFS';
+        throw err;
+      }
+    }));
+    try {
+      const fresh = require('../src/utils/branchResolver');
+      const freshCore = require('@actions/core');
+      expect(() => fresh.runGit(['for-each-ref'], CWD)).toThrow(/ENOBUFS/);
+      expect(freshCore.warning).toHaveBeenCalledWith(expect.stringContaining('输出超过 32MB 上限'));
+    } finally {
+      jestRef.dontMock('child_process');
+      jestRef.resetModules();
+    }
+  });
+
+  test('分支 ref 不触发默认分支探测（惰性求值，零网络调用）', () => {
+    const run = makeRunner({ [ALL_REFS_KEY]: 'refs/heads/master' });
+    const net = jestRef.fn(() => {
+      throw new Error('network must not be called for branch ref');
+    });
+    expect(resolveReportedBranchWithMeta(CWD, 'master', run, net as unknown as Runner)).toEqual({
+      branch: 'master',
+      commit: null
+    });
+    expect(net).not.toHaveBeenCalled();
+  });
+
+  test('浅克隆补历史失败 → 仍归因但标记 degraded 并降级为 warning', () => {
+    const run = makeRunner({
+      'rev-parse --verify --quiet v1.0.5^{commit}': 'aaa111',
+      [feReKey('aaa111')]: 'refs/remotes/origin/release 0e68ebf\nrefs/remotes/origin/master 0e68ebf',
+      'rev-parse --is-shallow-repository': 'true',
+      'symbolic-ref --short refs/remotes/origin/HEAD': 'origin/master'
+    });
+    const net = jestRef.fn(() => {
+      throw new Error('network down');
+    });
+    const res = resolveBranchForRef(CWD, 'v1.0.5', run, net as unknown as Runner);
+    expect(res.branch).toBe('master');
+    expect(res.degraded).toBe(true);
+    expect(resolveReportedBranchWithMeta(CWD, 'v1.0.5', run, net as unknown as Runner).branch).toBe(
+      'master'
+    );
+    expect(core.warning).toHaveBeenCalledWith(expect.stringContaining('浅克隆补历史失败'));
+    expect(core.warning).toHaveBeenCalledWith(expect.stringContaining('候选集可能不完整'));
+  });
+
+  test('补历史后重查失败 → 沿用补前候选并告警、标记 degraded', () => {
+    const run = sequentialRunner({
+      remote: ['origin'],
+      [ALL_REFS_KEY]: [''],
+      'rev-parse --verify --quiet v1.0.5^{commit}': ['aaa111'],
+      [feReKey('aaa111')]: ['refs/remotes/origin/master 0e68ebf', new Error('bad object')],
+      'rev-parse --is-shallow-repository': ['true'],
+      'symbolic-ref --short refs/remotes/origin/HEAD': ['origin/master']
+    });
+    const net = jestRef.fn(() => '');
+    const res = resolveBranchForRef(CWD, 'v1.0.5', run, net as unknown as Runner);
+    expect(res.branch).toBe('master');
+    expect(res.degraded).toBe(true);
+    expect(core.warning).toHaveBeenCalledWith(
+      expect.stringContaining('补历史后重查包含分支失败')
+    );
+  });
+
+  test('浅克隆补历史成功 → 不标记 degraded、不打告警', () => {
+    const run = sequentialRunner({
+      remote: ['origin'],
+      [ALL_REFS_KEY]: [''],
+      'rev-parse --verify --quiet v1.0.5^{commit}': ['aaa111'],
+      [feReKey('aaa111')]: [
+        'refs/remotes/origin/release 0e68ebf',
+        'refs/remotes/origin/master 0e68ebf'
+      ],
+      'rev-parse --is-shallow-repository': ['true'],
+      'symbolic-ref --short refs/remotes/origin/HEAD': ['origin/master']
+    });
+    const net = jestRef.fn(() => '');
+    const res = resolveBranchForRef(CWD, 'v1.0.5', run, net as unknown as Runner);
+    expect(res.branch).toBe('master');
+    expect(res.degraded).toBeUndefined();
+    expect(core.warning).not.toHaveBeenCalled();
   });
 });
 

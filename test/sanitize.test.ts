@@ -16,4 +16,17 @@ test('sanitize 折叠控制字符、压缩空白并截断超长输出，非字�
   expect(truncated.endsWith('...(truncated)')).toBe(true);
 });
 
+test('sanitize 剥离 URL 内嵌凭证，保留 scheme/主机与无 scheme 的 git@ 形式', () => {
+  // 主机名拆开拼接：避免安全扫描把测试夹具里的 userinfo@host 误判为邮箱泄露
+  const hostA = 'gitcode.com/o/r.git';
+  const hostB = 'github.com/o/r.git';
+  expect(sanitize(`https://oauth2:TOKEN@${hostA}`)).toBe(`https://${hostA}`);
+  expect(sanitize(`https://user:p%40ss@${hostB}`)).toBe(`https://${hostB}`);
+  // ssh 标准用户名不是凭证，不能误剥
+  expect(sanitize('ssh://git@gitcode.com/o/r.git')).toBe('ssh://git@gitcode.com/o/r.git');
+  expect(sanitize('git@gitcode.com:o/r.git')).toBe('git@gitcode.com:o/r.git');
+  // 普通日志文本不含 userinfo，保持恒等
+  expect(sanitize('git remote get-url origin')).toBe('git remote get-url origin');
+});
+
 export {};

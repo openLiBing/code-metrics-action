@@ -298,8 +298,11 @@ async function run() {
     // ref 来自 action 输入（外部可控）：非法 refname 不进入 git 参数，回落平台分支并告警。
     let resolvedRefCommit: string | null = null;
     if (refInput && !isSafeRef(refInput)) {
-      core.warning(`ref=${sanitize(refInput)} 不是合法的 git 引用（含非法字符），已忽略按平台分支上报`);
-      branchName = ciBranch || refInput;
+      core.warning(
+        `ref=${sanitize(refInput)} 不是合法的 git 引用（含非法字符），已忽略解析；` +
+          '上报值剥离了内嵌凭证与控制字符'
+      );
+      branchName = ciBranch || String(sanitize(refInput));
     } else if (refInput) {
       if (gitRoot) {
         const resolved = resolveReportedBranchWithMeta(gitCwd, refInput);
