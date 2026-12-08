@@ -61626,10 +61626,16 @@ const TIMESTAMP_USERINFO_RE = /^(?:(?:[A-Za-z]{2,8}|\d{1,2})(?::\d{1,2}){1,3}|[A
 const URL_TOKEN_END_RE = /[\s,;)\]}"']/;
 /**
  * 合法「主机:端口」形态：主机必须是含点的域名、`localhost`、IPv4 或方括号 IPv6。
- * 单标签主机名（如 `user:1234`）不按端口处理，避免「数字开头的密码 + `/`」被放行；
- * 主机字符集放宽到任意非 `:/@` 字符，兼容下划线、CJK 等内网主机名。
+ * 单标签主机名（如 `user:1234`）默认按凭证处理，避免「数字开头的密码 + `/`」被放行。
  */
 const HOST_PORT_RE = /^(?:(?:\[[0-9a-fA-F:.]+\]|localhost)|[^\s/:@]*(?:\.[^\s/:@]*)+):\d{1,5}$/;
+/**
+ * 单标签主机 + 端口的歧义形态（`registry:4873`、`user:1234`）：
+ * 仅当 `@` 紧跟路径分隔符（`registry:4873/@babel/core`）时按端口处理——
+ * 这是内网 scoped registry 的常见形状，`@` 前没有用户名/密码段，剥离会截断正常 URL；
+ * 反之 `user:1234/xyz@host` 在 `/` 与 `@` 之间还有内容，按凭证剥离。
+ */
+const SINGLE_LABEL_HOST_PORT_RE = /^[^\s/:@]+:\d{1,5}$/;
 /** `scheme://` 起始位置（用于从右向左逐段处理，内层 URL 优先）。 */
 const SCHEME_URL_RE = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\//g;
 /** `git` 是 SSH 场景的标准登录名（无密码），不属于泄露面，不能误剥。 */
@@ -61664,8 +61670,13 @@ function findCredentialEnd(token) {
     }
     // `host:8080` / `[::1]:8080` 是端口形态，按正常 URL 处理：路径/查询里出现 `@`
     // （`/@scope/pkg`、`/a@b/c`、`?email=u@h2/y`）远比「纯数字开头的密码 + `/`」常见，
-    // 剥离会截断正常 URL。该取舍已写进 README（无尾路径的 `user:1234/x@host` 也不剥）。
+    // 剥离会截断正常 URL。该取舍已写进 README。
     if (HOST_PORT_RE.test(authority)) {
+        return -1;
+    }
+    // 单标签主机 + 端口的歧义形态（`registry:4873/@babel/core` vs `user:1234/xyz@host`）：
+    // `@` 紧贴路径分隔符时按端口处理（内网 scoped registry），否则按凭证剥离。
+    if (SINGLE_LABEL_HOST_PORT_RE.test(authority) && later === boundary + 1) {
         return -1;
     }
     return later + 1;

@@ -281,7 +281,7 @@ jobs:
 - 补历史用到的 `--no-write-fetch-head` 需 git ≥ 2.29，老版本自动重试一次不带该选项；其余命令均为长期稳定选项。
 - 大仓补全历史会下载全部分支历史。若流水线对时长敏感，可在 `checkout` 后自行保证 remote 已 fetch 分支（如设 `fetch-depth: 0`），插件检测到非浅克隆就会跳过 fetch。
 - `ref` 必须是合法的 git 引用名（`git check-ref-format` 口径：不含控制字符/空白（含 C1 控制符）、全部 Unicode 格式字符（`\p{Cf}`：零宽、双向覆写、ALM、标签字符 U+E0000–E007F 等）、变体选择符（U+FE00–FE0F、U+E0100–E01EF）与 Hangul 填充字符（U+115F/1160/3164/FFA0），不含 `~ ^ : ? * [ \`，不含 `..` / `@{` / 单 `@`，不以 `-` 或 `/` 开头、不以 `/` 或 `.` 结尾、不含 `//` 与空路径段、不以 `.` 开头或 `.lock` 结尾，且**每个 `/` 分段**的 UTF-8 字节数 ≤255——git 对 refname 总长无限制，255 是文件系统单段文件名上限，故多段长 ref 合法）；CJK 等可见的非 ASCII 字符是合法 ref（如 `v1.0.0-发布`），予以放行。非法值不会进入 git 参数；有平台分支时按平台分支上报，平台分支不可得时上报剥离内嵌凭证与控制字符后的原值，两种情况都告警。
-- 日志/输出行中的 git 错误信息会先剔除 URL 内嵌凭证（`scheme://user:pass@host`、无 scheme 的 `user:pass@host`）再输出。端口判定只在主机部分含 `.`（域名/IPv4）或为 `localhost`/方括号 IPv6 时生效，此时 `@` 之后的路径/查询内容不剥离（`host.example:8080/a@b`、`registry.example:4873/@scope/pkg` 保持原样）；主机为单标签（`user:1234`）时按凭证剥离，避免「数字开头的密码 + `/`」泄漏。密码含 `;`/`,` 等 sub-delims 时按「到空白为止」的整段复判，并排的第二个 URL 不并入。
+- 日志/输出行中的 git 错误信息会先剔除 URL 内嵌凭证（`scheme://user:pass@host`、无 scheme 的 `user:pass@host`）再输出。端口判定只在主机部分含 `.`（域名/IPv4）或为 `localhost`/方括号 IPv6 时生效，此时 `@` 之后的路径/查询内容不剥离（`host.example:8080/a@b`、`registry.example:4873/@scope/pkg` 保持原样）；主机为单标签时（`user:1234`）按凭证剥离，避免「数字开头的密码 + `/`」泄漏；但 `@` 紧贴路径分隔符的内网 scoped registry 形态（`registry:4873/@babel/core`、`gitlab:8080/@scope/pkg`）按端口保留——该类 URL 不含用户名，剥离会截断正常地址。密码含 `;`/`,` 等 sub-delims 时按「到空白为止」的整段复判，并排的第二个 URL 不并入。
 
 ## 触发方式
 

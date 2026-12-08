@@ -93,6 +93,9 @@ test('sanitize 覆盖 sub-delims 密码与数字开头的斜杠密码，数字�
   expect(sanitize('https://registry.example:4873/@scope/pkg')).toBe(
     'https://registry.example:4873/@scope/pkg'
   );
+  // 单标签主机 + 端口的内网 scoped registry：`@` 紧贴 `/`，不得截断（R8 回归）
+  expect(sanitize('https://registry:4873/@babel/core')).toBe('https://registry:4873/@babel/core');
+  expect(sanitize('https://gitlab:8080/@scope/pkg')).toBe('https://gitlab:8080/@scope/pkg');
   expect(sanitize('https://h.example:8080/x?email=u@h2/y')).toBe(
     'https://h.example:8080/x?email=u@h2/y'
   );
