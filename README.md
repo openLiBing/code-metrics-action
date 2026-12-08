@@ -226,7 +226,7 @@ jobs:
         - name: parse-repos
           id: parse
           run: |
-            MATRIX=$(node -e "const cfg=require('./scan-config/repos.json'); const re=/^[\w.-]+\/[\w.-]+$/, br=/^[\w.\/-]+$/; if(!Array.isArray(cfg.repos)||cfg.repos.length===0) throw new Error('repos.json is empty'); if(cfg.repos.length>256) throw new Error('repos.json exceeds GitHub matrix limit (256)'); cfg.repos.forEach(r=>{if(!re.test(r.repository)||!br.test(r.ref)) throw new Error('invalid repository/ref: '+JSON.stringify(r))}); process.stdout.write(JSON.stringify(cfg.repos.map(r=>({repo_name:r.repository.split('/').pop(), repository:r.repository, ref:r.ref}))))")
+            MATRIX=$(node -e "const cfg=require('./scan-config/repos.json'); const re=/^[\w.-]+\/[\w.-]+$/, br=/^(?!\/)(?!.*\/$)(?!\.{1,2}$)[\w.\/-]+$/; if(!Array.isArray(cfg.repos)||cfg.repos.length===0) throw new Error('repos.json is empty'); if(cfg.repos.length>256) throw new Error('repos.json exceeds GitHub matrix limit (256)'); cfg.repos.forEach(r=>{if(!r||typeof r.repository!=='string'||!re.test(r.repository)||typeof r.ref!=='string'||!r.ref.trim()||!br.test(r.ref)) throw new Error('invalid repository/ref: '+JSON.stringify(r))}); process.stdout.write(JSON.stringify(cfg.repos.map(r=>({repo_name:r.repository.split('/').pop(), repository:r.repository, ref:r.ref}))))")
             echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
     metrics-scan:
       needs: setup
