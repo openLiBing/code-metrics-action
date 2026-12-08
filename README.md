@@ -226,7 +226,7 @@ jobs:
         - name: parse-repos
           id: parse
           run: |
-            MATRIX=$(node -e "const r=require('./scan-config/repos.json').repos; if(!r.length||r.length>256) throw new Error('repos.json \u9700 1-256 \u6761'); process.stdout.write(JSON.stringify(r.map(x=>({repo_name:x.repository.split('/').pop(),repository:x.repository,ref:x.ref}))))")
+            MATRIX=$(node -e "const r=require('./scan-config/repos.json').repos; if(!r.length||r.length>256) throw new Error('repos.json 需要 1-256 条'); process.stdout.write(JSON.stringify(r.map(x=>({repo_name:x.repository.split('/').pop(),repository:x.repository,ref:x.ref}))))")
             echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
     metrics-scan:
       needs: setup
@@ -261,7 +261,7 @@ jobs:
   }
   ```
 
-  说明：`repos.json` 条目字段与 `actions/checkout` 同名，可直接透传；`repository` 填 `owner/name` 短写。setup 输出条目数组，scan job 用 `matrix.include` 消费。
+  说明：`repos.json` 条目字段与 `actions/checkout` 同名，`repository` 填 `owner/name` 短写；setup 输出数组，scan job 用 `matrix.include` 消费。
 
 **分支归因**：服务端按分支注册扫描记录，因此 `branchName` 上报的是分支名：
 
@@ -269,7 +269,7 @@ jobs:
 2. `ref` 为 tag 或 commitId → 插件查找包含该提交的分支，按「分支顶端命中 → 默认分支 → 字典序首个」选取，并在日志中打印所选分支。
 3. 查不到所属分支（如远端不可达）→ 回落默认分支并告警；默认分支也取不到时保留原值上报，扫描结果不受影响。
 
-检出 tag / 单个 commit 时通常是浅克隆、看不到分支引用，插件会在需要时自动补全历史后重查（仅这一种情况可能产生网络请求）。
+检出 tag / 单个 commit 时通常是浅克隆，看不到分支引用，插件会自动补全历史后重查（仅此场景有额外网络请求）。
 
 **归因自检**：解析出的提交与扫描根 `HEAD` 不一致时告警，`commitId` 始终以扫描根为准。
 
