@@ -115,9 +115,22 @@ const MAX_REF_NAME_LEN = 255;
 
 /**
  * 不可见 / 双向覆写字符：`git check-ref-format` 允许它们，但会让日志行结构错乱
- * （U+2028 行分隔符）或做分支名视觉伪装（U+202E RLO），故 ref 入口与日志输出一律拒绝/剔除。
+ * （U+2028 行分隔符、U+009B 8-bit CSI）或做分支名视觉伪装（U+202E RLO、U+061C ALM、
+ * U+3164 Hangul Filler），故 ref 入口与日志输出一律拒绝/剔除。
  */
-const INVISIBLE_CHARS_RE = /[\u00ad\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/;
+const INVISIBLE_CHARS_RE =
+  /[\u00ad\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\u3164\ufeff\u{e0000}-\u{e007f}]/u;
+/** 变体选择符（U+FE00–FE0F）：会与前一字符组合，单独成类避免字符类误判。 */
+const VARIATION_SELECTOR_RE = /[\ufe00-\ufe0f]/;
+/** C0 控制符与 ASCII 空白（含空格）：git 拒绝，作为 ref 校验的必拒集合。 */
+// eslint-disable-next-line no-control-regex
+const C0_CONTROL_RE = /[\u0000-\u0020\u007f]/;
+
+/** C1 控制符（U+0080–U+009F）：含 NEL 行分隔与 8-bit CSI，可伪造日志行（git 允许，故单独拒绝）。 */
+const C1_CONTROL_RE = /[\u0080-\u009f]/;
+
+/** Unicode 空白分隔符（NBSP、EM SPACE、IDEOGRAPHIC SPACE 等）：git 允许但属「空白」，一律拒绝。 */
+const UNICODE_SPACE_RE = /[\p{Zs}\p{Zl}\p{Zp}]/u;
 
 /**
  * ref 是否可安全用于 git 参数：按 `git check-ref-format` 口径校验。
@@ -130,11 +143,17 @@ const INVISIBLE_CHARS_RE = /[\u00ad\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-
  */
 function isSafeRef(ref: string): boolean {
   const value = String(ref || '').trim();
-  if (!value || value.startsWith('-') || value.length > MAX_REF_NAME_LEN) {
+  // git 的 refname 上限是 255 **字节**（UTF-8），CJK ref 按字节计可能远超字符数
+  if (!value || value.startsWith('-') || Buffer.byteLength(value, 'utf8') > MAX_REF_NAME_LEN) {
     return false;
   }
-  // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u0020\u007f]/.test(value) || INVISIBLE_CHARS_RE.test(value)) {
+  if (
+    C0_CONTROL_RE.test(value) ||
+    C1_CONTROL_RE.test(value) ||
+    UNICODE_SPACE_RE.test(value) ||
+    INVISIBLE_CHARS_RE.test(value) ||
+    VARIATION_SELECTOR_RE.test(value)
+  ) {
     return false;
   }
   if (/[~^:?*[\]\\]/.test(value)) {

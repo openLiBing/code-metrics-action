@@ -83,22 +83,40 @@ test('sanitize 覆盖 sub-delims 密码与数字开头的斜杠密码，数字�
   expect(sanitize(`https://u:p,q@${host}/x`)).toBe(`https://${host}/x`);
   // 并排两个 URL（无空格）时，整段复判不得跨过第二个 scheme
   expect(sanitize(`https://a:b;c@h1/x,https://u:p@h2/y`)).toBe('https://h1/x,https://h2/y');
-  // 密码以数字开头再跟 `/`（曾被端口启发式误判为端口）
-  expect(sanitize(`https://user:1234/xyz@${host}/x`)).toBe(`https://${host}/x`);
-  // 正常 URL（端口 + 路径，无 @）：不剥离也不改动
-  expect(sanitize('https://host.example:8080/x')).toBe('https://host.example:8080/x');
-  // 歧义取舍（已在 README 记录）：`user:1234/x@host` 与「主机:端口 + 路径 @」同形，
-  // 为不改写正常 URL（`https://host:8080/a@b`），无路径场景不剥离
-  expect(sanitize('https://u:1234/x@host')).toBe('https://u:1234/x@host');
+  // 密码以数字开头再跟 `/`：与「主机:端口 + 路径含 @」同形，按正常 URL 处理（README 已记录取舍）
+  expect(sanitize(`https://user:1234/xyz@${host}/x`)).toBe(`https://user:1234/xyz@${host}/x`);
+  // 端口 + 路径/查询里的 @：不得截断（R7 回归）
+  expect(sanitize('https://h.example:8080/a@b/c')).toBe('https://h.example:8080/a@b/c');
+  expect(sanitize('https://registry.example:4873/@scope/pkg')).toBe(
+    'https://registry.example:4873/@scope/pkg'
+  );
+  expect(sanitize('https://h.example:8080/x?email=u@h2/y')).toBe(
+    'https://h.example:8080/x?email=u@h2/y'
+  );
   // 数字时间戳 / ISO 时间戳紧跟 @ 与域名：不是凭证
   expect(sanitize(stampedValue)).toBe(stampedValue);
   const isoStamp = ['date:2026-12-08T12:30', 'build.example/x'].join('@');
   expect(sanitize(isoStamp)).toBe(isoStamp);
 });
 
-test('sanitize 剔除不可见/双向字符，超长输入先限幅再清洗', () => {
+test('sanitize 剔除不可见/双向字符，C1 控制符折叠为空格，超长输入先限幅', () => {
   expect(sanitize('feat\u2028x\u202ey')).toBe('featxy');
   expect(sanitize('a\u200bb')).toBe('ab');
+  // C1 控制符（U+009B 8-bit CSI / U+0085 NEL）折叠为空格，不能原样进日志
+  expect(sanitize('feat\u009b31mX')).toBe('feat 31mX');
+  expect(sanitize('a\u0085b')).toBe('a b');
+  // 其它 Cf 不可见字符（ALM / Hangul Filler / 变体选择符 / 标签字符）
+  expect(sanitize('feat\u061cx\u3164y\ufe0fz')).toBe('featxyz');
+  expect(sanitize(`a${String.fromCodePoint(0xe0041)}b`)).toBe('ab');
+  // Unicode 空白分隔符折成普通空格（NBSP / EM SPACE / IDEOGRAPHIC SPACE）
+  expect(sanitize('a\u00a0b')).toBe('a b');
+  expect(sanitize('a\u2003b')).toBe('a b');
+  expect(sanitize('a\u3000b')).toBe('a b');
+  // 截断阈值内（< 2048）的凭证必须仍被剥掉，不能靠「超长截断」蒙过
+  const withinCap = `${'x'.repeat(1500)} https://user:pass` + '@host.example/x tail';
+  expect(sanitize(withinCap)).toBe(`${'x'.repeat(1500)} https://host.example/x tail`);
+  // 无空白且超长：回退切 65536 → 清洗 → 截 2048
+  expect(sanitize('y'.repeat(70000))).toHaveLength(2048 + '...(truncated)'.length);
   const huge = `padding ${'x'.repeat(200000)} ${'https://user:pass' + '@host.example/x'}`;
   const out = sanitize(huge);
   expect(out.length).toBeLessThanOrEqual(2048 + '...(truncated)'.length);

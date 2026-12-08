@@ -60213,9 +60213,19 @@ function runGitNetwork(args, cwd) {
 const MAX_REF_NAME_LEN = 255;
 /**
  * 不可见 / 双向覆写字符：`git check-ref-format` 允许它们，但会让日志行结构错乱
- * （U+2028 行分隔符）或做分支名视觉伪装（U+202E RLO），故 ref 入口与日志输出一律拒绝/剔除。
+ * （U+2028 行分隔符、U+009B 8-bit CSI）或做分支名视觉伪装（U+202E RLO、U+061C ALM、
+ * U+3164 Hangul Filler），故 ref 入口与日志输出一律拒绝/剔除。
  */
-const INVISIBLE_CHARS_RE = /[\u00ad\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/;
+const INVISIBLE_CHARS_RE = /[\u00ad\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\u3164\ufeff\u{e0000}-\u{e007f}]/u;
+/** 变体选择符（U+FE00–FE0F）：会与前一字符组合，单独成类避免字符类误判。 */
+const VARIATION_SELECTOR_RE = /[\ufe00-\ufe0f]/;
+/** C0 控制符与 ASCII 空白（含空格）：git 拒绝，作为 ref 校验的必拒集合。 */
+// eslint-disable-next-line no-control-regex
+const C0_CONTROL_RE = /[\u0000-\u0020\u007f]/;
+/** C1 控制符（U+0080–U+009F）：含 NEL 行分隔与 8-bit CSI，可伪造日志行（git 允许，故单独拒绝）。 */
+const C1_CONTROL_RE = /[\u0080-\u009f]/;
+/** Unicode 空白分隔符（NBSP、EM SPACE、IDEOGRAPHIC SPACE 等）：git 允许但属「空白」，一律拒绝。 */
+const UNICODE_SPACE_RE = /[\p{Zs}\p{Zl}\p{Zp}]/u;
 /**
  * ref 是否可安全用于 git 参数：按 `git check-ref-format` 口径校验。
  * 拒绝控制字符/空白、不可见与双向覆写字符、`~ ^ : ? * [ \\`、`..`、`@{`、单 `@`、
@@ -60227,11 +60237,15 @@ const INVISIBLE_CHARS_RE = /[\u00ad\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-
  */
 function isSafeRef(ref) {
     const value = String(ref || '').trim();
-    if (!value || value.startsWith('-') || value.length > MAX_REF_NAME_LEN) {
+    // git 的 refname 上限是 255 **字节**（UTF-8），CJK ref 按字节计可能远超字符数
+    if (!value || value.startsWith('-') || Buffer.byteLength(value, 'utf8') > MAX_REF_NAME_LEN) {
         return false;
     }
-    // eslint-disable-next-line no-control-regex
-    if (/[\u0000-\u0020\u007f]/.test(value) || INVISIBLE_CHARS_RE.test(value)) {
+    if (C0_CONTROL_RE.test(value) ||
+        C1_CONTROL_RE.test(value) ||
+        UNICODE_SPACE_RE.test(value) ||
+        INVISIBLE_CHARS_RE.test(value) ||
+        VARIATION_SELECTOR_RE.test(value)) {
         return false;
     }
     if (/[~^:?*[\]\\]/.test(value)) {
@@ -61596,7 +61610,11 @@ const MAX_LOG_LINE_LEN = 2048;
  */
 const MAX_SANITIZE_INPUT = 64 * 1024;
 /** 不可见 / 双向覆写字符：会让日志行结构错乱或做视觉伪装，恒等性不受影响（正常值不含）。 */
-const INVISIBLE_CHARS_RE = /[\u00ad\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g;
+const INVISIBLE_CHARS_RE = /[\u00ad\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\u3164\ufeff\u{e0000}-\u{e007f}]/gu;
+/** 变体选择符（U+FE00–FE0F）：会与前一字符组合，单独成类避免字符类误判。 */
+const VARIATION_SELECTOR_RE = /[\ufe00-\ufe0f]/g;
+/** Unicode 空白分隔符（NBSP、EM SPACE、IDEOGRAPHIC SPACE 等）：折叠为空格。 */
+const UNICODE_SPACE_RE = /[\p{Zs}\p{Zl}\p{Zp}]/gu;
 /**
  * 无 scheme 的 `user:pass@host/path`（git 报错里常见的裸 remote 地址）。
  * 密码字符集含 `:`（令牌里可能出现），时间戳形态在替换回调里单独放行，
@@ -61642,10 +61660,11 @@ function findCredentialEnd(token) {
     if (later < 0) {
         return -1;
     }
-    // 端口形态（host:8080 / [::1]:8080）不是凭证；只有形如 `user:1234/xyz@host/x`
-    // （@ 之后仍像主机 + 路径）才回归「密码含 `/`」判定，避免把正常 URL 截成 `https://b`。
+    // `host:8080` / `[::1]:8080` 是端口形态，按正常 URL 处理：路径/查询里出现 `@`
+    // （`/@scope/pkg`、`/a@b/c`、`?email=u@h2/y`）远比「纯数字开头的密码 + `/`」常见，
+    // 剥离会截断正常 URL。该取舍已写进 README（无尾路径的 `user:1234/x@host` 也不剥）。
     if (HOST_PORT_RE.test(authority)) {
-        return /[./]/.test(token.slice(later + 1)) ? later + 1 : -1;
+        return -1;
     }
     return later + 1;
 }
@@ -61717,11 +61736,15 @@ function sanitize(value, maxLen = MAX_LOG_LINE_LEN) {
     const capped = capInputLength(value);
     // 先剔除不可见/双向字符（可能插在 URL 内部打断凭证识别，也防日志行伪装），
     // 再剥 URL 内嵌凭证（git 报错回显 remote URL 时会带出令牌），最后折叠控制字符
-    const visible = capped.replace(INVISIBLE_CHARS_RE, '');
+    const visible = capped.replace(INVISIBLE_CHARS_RE, '').replace(VARIATION_SELECTOR_RE, '');
     const credentialFree = stripSchemelessCredentials(stripSchemeCredentials(visible));
     // 匹配控制字符正是本函数的功能本体，豁免 no-control-regex（与 sec-comp #37 同款实现）
-    // eslint-disable-next-line no-control-regex
-    const cleaned = credentialFree.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/ {2,}/g, ' ').trim();
+    const cleaned = credentialFree
+        // eslint-disable-next-line no-control-regex
+        .replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ')
+        .replace(UNICODE_SPACE_RE, ' ')
+        .replace(/ {2,}/g, ' ')
+        .trim();
     if (cleaned.length > maxLen) {
         return cleaned.slice(0, maxLen) + '...(truncated)';
     }
