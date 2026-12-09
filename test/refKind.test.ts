@@ -11,6 +11,7 @@ const {
   isCommitSha,
   stripRemotePrefix,
   classifyRef,
+  parseRefInventory,
   buildUnsupportedRefMessage,
   planRefAttribution
 } = require('../src/utils/refKind');
@@ -156,35 +157,52 @@ describe('classifyRef', () => {
     expect(classifyRef('master', null)).toBe('branch');
     expect(classifyRef(SHA, null)).toBe('commit');
     expect(classifyRef('master~1', null)).toBe('illegal');
+    expect(classifyRef('refs/tags/v1.0.6', null)).toBe('tag');
+  });
+
+  test('显式 refs/tags/<name> 一律判 tag，不依赖本地清单', () => {
+    expect(classifyRef('refs/tags/v1.0.6', inv(['master'], []))).toBe('tag');
+  });
+
+  test('远端跟踪写法自身是分支时不剥前缀（origin/x）', () => {
+    expect(classifyRef('origin/x', inv(['origin/x', 'x'], []))).toBe('branch');
+  });
+});
+
+describe('parseRefInventory', () => {
+  test('过滤符号引用 HEAD，只保留分支与 tag 短名', () => {
+    expect(
+      parseRefInventory([
+        'refs/heads/main',
+        'refs/remotes/origin/main',
+        'refs/remotes/origin/HEAD',
+        'refs/tags/v1.0.6'
+      ])
+    ).toEqual({ branches: ['main'], tags: ['v1.0.6'] });
   });
 });
 
 describe('buildUnsupportedRefMessage', () => {
-  test('tag / commit 提示包含平台名称与「跳过上报」', () => {
-    const tagMsg = buildUnsupportedRefMessage('v1.0.6', 'tag');
+  test('tag / commit 提示说明无法上传 openLiBing、跳过上报但不阻断扫描', () => {
+    const tagMsg = buildUnsupportedRefMessage('tag');
     expect(tagMsg).toContain('tag');
     expect(tagMsg).toContain('openLiBing');
     expect(tagMsg).toContain('跳过上报');
-    const shaMsg = buildUnsupportedRefMessage(SHA, 'commit');
+    const shaMsg = buildUnsupportedRefMessage('commit');
     expect(shaMsg).toContain('commitId');
     expect(shaMsg).toContain('跳过上报');
   });
 
   test('unknown 提示要求确认分支名', () => {
-    const msg = buildUnsupportedRefMessage('no-such-branch', 'unknown');
+    const msg = buildUnsupportedRefMessage('unknown');
     expect(msg).toContain('未找到');
     expect(msg).toContain('跳过上报');
   });
 
   test('illegal 提示指明非法分支名', () => {
-    const msg = buildUnsupportedRefMessage('a b', 'illegal');
+    const msg = buildUnsupportedRefMessage('illegal');
     expect(msg).toContain('不是合法的 git 分支名');
     expect(msg).toContain('跳过上报');
-  });
-
-  test('提示文本压平换行，避免破坏日志行结构', () => {
-    const msg = buildUnsupportedRefMessage('bad\nref', 'unknown');
-    expect(msg).not.toContain('\n');
   });
 });
 
@@ -210,6 +228,13 @@ describe('planRefAttribution', () => {
   test('未传 ref：回落到平台上下文分支，不跳过上报', () => {
     expect(planRefAttribution('', inv(['main'], []), 'main')).toEqual({
       branchName: 'main',
+      skipUploadReason: ''
+    });
+  });
+
+  test('本地分支精确命中：原样上报（不剥前缀）', () => {
+    expect(planRefAttribution('master', inv(['master'], []), 'main')).toEqual({
+      branchName: 'master',
       skipUploadReason: ''
     });
   });

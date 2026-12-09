@@ -123,6 +123,14 @@ test('buildSummaryMarkdown 编码破坏链接结构的字符，非法协议降�
   );
   expect(jsScheme).not.toMatch(/javascript:/);
   expect(jsScheme).toMatch(/> 链接不可用/);
+
+  // 连 URL 解析都失败的畸形链接：直接降级，不抛异常
+  const malformed = buildSummaryMarkdown(
+    { ...baseCtx, detailLink: 'http://[bad', detailTip: '链接不可用' },
+    result
+  );
+  expect(malformed).not.toMatch(/\[bad/);
+  expect(malformed).toMatch(/> 链接不可用/);
 });
 
 test('buildSummaryMarkdown GitHub 平台输出全英文摘要', () => {
@@ -176,6 +184,23 @@ test('buildSummaryMarkdown GitHub 平台输出全英文摘要', () => {
   );
   expect(fallbackMd).toMatch(/> Detail link is unavailable/);
   expect(fallbackMd).not.toMatch(/[\u4e00-\u9fa5]/);
+});
+
+test('buildSummaryMarkdown 跳过上报时分支单元格双语标注', () => {
+  const metrics = {
+    codeScale: 1,
+    avgFunctionLoc: 1,
+    avgCyclomaticComplexity: 1,
+    totalCodeDuplicationRate: 0,
+    totalFileDuplicationRate: 0
+  };
+  const zhMd = buildSummaryMarkdown({ branchName: 'v1.0.6', uploadSkipped: true }, metrics);
+  expect(zhMd).toContain('v1.0.6（未上报）');
+  const enMd = buildSummaryMarkdown({ branchName: 'v1.0.6', uploadSkipped: true }, metrics, {
+    english: true
+  });
+  expect(enMd).toContain('v1.0.6 (not uploaded)');
+  expect(enMd).not.toMatch(/[\u4e00-\u9fa5]/);
 });
 
 export {};

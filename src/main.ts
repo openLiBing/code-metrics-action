@@ -17,7 +17,13 @@ const {
   shouldAllowDetachedInference,
   deriveCommitId
 } = require('./utils/multiRepo');
-const { planRefAttribution, stripRemotePrefix, buildUnsupportedRefMessage } = require('./utils/refKind');
+const {
+  planRefAttribution,
+  parseRefInventory,
+  isSafeRef,
+  isCommitSha,
+  buildUnsupportedRefMessage
+} = require('./utils/refKind');
 const { IS_GITHUB, ciEnv, resolveCiBranch, resolveRepoUrlFromEnv, setCiOutput } = require('./utils/ciContext');
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 import { formatCstTime, buildSummaryMarkdown } from './utils/summary';
@@ -300,7 +306,8 @@ async function run() {
     // 本地 ref 清单（一次 for-each-ref，不触网）：本地分支 + 任意 remote 的跟踪分支 + tag 短名。
     // 无 .git 或 git 命令失败时返回 null，ref 形态按分支 best effort 处理（后续 HEAD 自检兜底）。
     const readRefInventory = () => {
-      if (!gitRoot) {
+      // 完整 sha 无需清单（形态已确定），省一次 git 进程
+      if (!gitRoot || isCommitSha(refInput)) {
         return null;
       }
       try {
@@ -309,20 +316,7 @@ async function run() {
           ['for-each-ref', '--format=%(refname)', 'refs/heads/', 'refs/remotes/', 'refs/tags/'],
           { cwd: gitCwd, encoding: 'utf8' }
         );
-        const branches = [];
-        const tags = [];
-        for (const line of out.split('\n')) {
-          const name = line.trim();
-          if (!name) {
-            continue;
-          }
-          if (name.startsWith('refs/tags/')) {
-            tags.push(name.slice('refs/tags/'.length));
-          } else {
-            branches.push(stripRemotePrefix(name));
-          }
-        }
-        return { branches: branches, tags: tags };
+        return parseRefInventory(out.split('\n'));
       } catch (e: any) {
         core.warning(`读取本地 ref 清单失败，ref 形态按分支 best effort 处理: ${sanitize(e && e.message)}`);
         return null;
@@ -334,7 +328,7 @@ async function run() {
       skipUploadReason = plan.skipUploadReason;
     } else if (gitRoot && branchName && (branchName === tagName || (shortSha && branchName === shortSha))) {
       // 未显式传 ref，但检出的是 tag / 短 sha（detached HEAD）：同样无法按分支上报，仅扫描并输出
-      skipUploadReason = buildUnsupportedRefMessage(branchName, branchName === tagName ? 'tag' : 'commit');
+      skipUploadReason = buildUnsupportedRefMessage(branchName === tagName ? 'tag' : 'commit');
     }
 
     // commitId 无条件取扫描根（目标仓）真实 HEAD：多仓模式 = 目标仓提交；
@@ -347,8 +341,9 @@ async function run() {
       }
     }
     // 归因自检：ref 指向的提交与实际扫描 HEAD 不一致时，说明检出内容与声明 ref 不符
-    // （checkout 未生效 / path 指向错仓 / 检出后被覆盖）。不阻断扫描但必须可观测
-    if (refInput && gitRoot && targetHeadSha) {
+    // （checkout 未生效 / path 指向错仓 / 检出后被覆盖）。不阻断扫描但必须可观测。
+    // ref 是外部输入，进 git argv 前先过 ref 安全白名单（与上报路径同一口径）
+    if (refInput && isSafeRef(refInput) && gitRoot && targetHeadSha) {
       try {
         const resolved = execFileSync('git', ['rev-parse', '--verify', '--quiet', `${refInput}^{commit}`], {
           cwd: gitCwd,
@@ -365,9 +360,11 @@ async function run() {
         // ref 无法解析到提交（浅克隆未取到该 ref 等）：不重复告警，形态判定已覆盖
       }
     }
-    // tag / commitId / 非法 ref：warning 告知用户「可扫描但不上报」，不阻断扫描过程
+    // tag / commitId / 非法 ref / 未知 ref：warning 告知用户「可扫描但不上报」，不阻断扫描过程。
+    // 原因文案只含固定文本 + 用户原值（已 sanitize），避免控制字符伪造日志行
+    const refWarningText = sanitize(refInput ? `ref=${refInput} ${skipUploadReason}` : skipUploadReason);
     if (skipUploadReason) {
-      core.warning(skipUploadReason);
+      core.warning(refWarningText);
     }
 
     // payload 的 repository 字段已移除（勿与 v1.0.7 新增的同名输入混淆）：
@@ -492,9 +489,7 @@ async function run() {
       skipUpload: Boolean(skipUploadReason),
       gitUrl: gitUrl,
       // 分支名可能来自远端 for-each-ref（外部可控）：上报前去不可见/双向字符与凭证
-      branchName: sanitize(
-        skipUploadReason ? `${branchName}${IS_GITHUB ? ' (not uploaded)' : '（未上报）'}` : branchName
-      ),
+      branchName: sanitize(branchName),
       pipelineRunId: pipelineRunId,
       runNumber: runNumber,
       commitId: commitId,
@@ -514,9 +509,7 @@ async function run() {
     // detailLink/tip 为服务端响应字段，拼进日志/输出行前过 sanitize 防换行注入（Ref #64）
     // tag / commitId 跳过上报时给固定提示，避免复用「上报失败」文案造成误解
     const detailLink = skipUploadReason ? '' : sanitize(result.uploadInfo?.detailLink || '');
-    const detailTip = skipUploadReason
-      ? `本次未上报：${skipUploadReason.replace(/^ref=[^ ]+ /, '')}`
-      : sanitize(result.uploadInfo?.tip || '');
+    const detailTip = skipUploadReason ? `本次未上报：${skipUploadReason}` : sanitize(result.uploadInfo?.tip || '');
     if (detailLink) {
       core.info(`${DETAIL_LINK_LABEL}: ${detailLink}`);
     } else if (detailTip) {
@@ -550,7 +543,8 @@ async function run() {
       buildSummaryMarkdown(
         {
           gitUrl: sanitize(gitUrl),
-          branchName: sanitize(skipUploadReason ? `${branchName}（未上报）` : branchName),
+          branchName: sanitize(branchName),
+          uploadSkipped: Boolean(skipUploadReason),
           commitId,
           pipelineRunId,
           runNumber,

@@ -2,13 +2,13 @@
  * ref 形态判定（v1.0.7 修正：只支持分支名）。
  *
  * 背景：openLiBing 服务端按分支登记扫描记录，上报 tag / commitId 会命中「分支未录入」。
- * v1.0.7 初版在本地把 tag / commitId 解析到「包含该提交的分支」再上报，但同一提交常同时
- * 位于多个分支（master / release_* / 特性分支），解析结果可能把数据挂到错误分支——归因不可靠。
  * 本次修正按用户要求收敛口径：ref 只接受分支名；tag / commitId 仍可检出并完成扫描，
  * 但跳过上报（warning 提示），用户在流水线输出与步骤摘要中仍能看到扫描结果。
  *
  * 本模块只放纯函数（不执行 git），git 探测留在入口（src/main.ts），便于单测覆盖判定逻辑。
  */
+
+const { sanitize } = require('./sanitize');
 
 /** 单段 refname 长度上限（文件系统 NAME_MAX；git 本身不限制 refname 总长）。 */
 const MAX_REF_SEGMENT_LEN = 255;
@@ -29,6 +29,11 @@ const FILLER_CHARS_RE = /[\u115f\u1160\u3164\uffa0]/u;
 
 /** 完整 commitId（40 位十六进制）。短 sha 与分支名有歧义（如分支叫 deadbeef），只按完整 sha 判定。 */
 const FULL_COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
+
+/** 符号引用（HEAD）或其远程形态（refs/remotes/<remote>/HEAD）不是可上报的分支名。 */
+function isHeadRefName(ref: string): boolean {
+  return ref === 'HEAD' || /^refs\/remotes\/[^/]+\/HEAD$/.test(ref);
+}
 
 /**
  * ref 是否可安全用于 git 参数：按 `git check-ref-format` 口径校验。
@@ -59,7 +64,7 @@ function isSafeRef(ref: string): boolean {
   if (value.startsWith('/') || value.endsWith('/') || value.indexOf('//') >= 0) {
     return false;
   }
-  if (value.endsWith('.') || value.endsWith('.lock')) {
+  if (value.endsWith('.')) {
     return false;
   }
   return value.split('/').every((part) => Boolean(part) && !part.startsWith('.') && !part.endsWith('.lock'));
@@ -83,6 +88,7 @@ export type RefKind = 'branch' | 'tag' | 'commit' | 'unknown' | 'illegal';
 /**
  * 把 ref 归一到短名：`refs/heads/x`、`refs/remotes/<remote>/x`、`origin/x`、`upstream/x` 都归一为 `x`。
  * 只剥一层远程名（`refs/remotes/origin/feature/a` → `feature/a`），避免误伤含 `/` 的分支名。
+ * 注意：`origin/x` 也可能是合法分支名本身，是否剥前缀由调用方按清单是否存在决定。
  */
 function stripRemotePrefix(ref: string): string {
   const value = String(ref || '').trim();
@@ -98,6 +104,34 @@ function stripRemotePrefix(ref: string): string {
   return remoteMatch ? remoteMatch[1] : value;
 }
 
+/** 解析 for-each-ref 输出行，得到分支/tag 短名清单（过滤 HEAD 符号引用与重复项）。 */
+function parseRefInventory(refnames: string[]): RefInventory {
+  const branches: string[] = [];
+  const tags: string[] = [];
+  for (const raw of refnames) {
+    const name = String(raw || '').trim();
+    if (!name || isHeadRefName(name)) {
+      continue;
+    }
+    if (name.startsWith('refs/tags/')) {
+      tags.push(name.slice('refs/tags/'.length));
+    } else if (name.startsWith('refs/')) {
+      branches.push(stripRemotePrefix(name));
+    }
+  }
+  const unique = (items: string[]) => items.filter((item, index) => Boolean(item) && items.indexOf(item) === index);
+  return { branches: unique(branches), tags: unique(tags) };
+}
+
+/** 把 ref 解析成上报用的分支短名：优先按清单精确命中，其次剥远程/refs 前缀。 */
+function resolveBranchName(ref: string, inventory: RefInventory | null): string {
+  const value = String(ref || '').trim();
+  if (inventory && inventory.branches.indexOf(value) >= 0) {
+    return value;
+  }
+  return stripRemotePrefix(value);
+}
+
 /**
  * 判定 ref 形态：commit > 分支 > tag > 未知。
  * - 完整 40 位 sha 直接判定，不依赖本地清单；
@@ -109,33 +143,36 @@ function classifyRef(ref: string, inventory: RefInventory | null): RefKind {
   const value = String(ref || '').trim();
   if (!isSafeRef(value)) return 'illegal';
   if (isCommitSha(value)) return 'commit';
+  if (isHeadRefName(value)) return 'unknown';
+  // 显式 refs/tags/<name> 本身就是 tag 形态，不必依赖清单（清单只用于区分同名分支/未知拼写）
+  if (value.startsWith('refs/tags/')) return 'tag';
   if (!inventory) return 'branch';
+  if (inventory.branches.indexOf(value) >= 0) return 'branch';
   const name = stripRemotePrefix(value);
-  if (inventory.branches.indexOf(name) >= 0) return 'branch';
-  if (inventory.tags.indexOf(name) >= 0) return 'tag';
+  if (name !== value && inventory.branches.indexOf(name) >= 0) return 'branch';
+  if (inventory.tags.indexOf(value) >= 0 || inventory.tags.indexOf(name) >= 0) return 'tag';
   return 'unknown';
 }
 
 /** 上报前给用户的统一提示（tag / commitId / 未知 ref 不支持上报，仅扫描）。 */
-function buildUnsupportedRefMessage(ref: string, kind: RefKind): string {
-  const safeRef = String(ref || '').replace(/[\r\n\t]/g, ' ');
+function buildUnsupportedRefMessage(kind: RefKind): string {
   if (kind === 'tag') {
     return (
-      `ref=${safeRef} 指向 tag。tag 无法上传到 openLiBing 平台（服务端按分支登记扫描记录），` +
+      '指向 tag。tag 无法上传到 openLiBing 平台（服务端按分支登记扫描记录），' +
       '本次仅执行扫描并输出结果，跳过上报；如需上报请改用分支名'
     );
   }
   if (kind === 'commit') {
     return (
-      `ref=${safeRef} 是 commitId。commitId 无法上传到 openLiBing 平台（服务端按分支登记扫描记录），` +
+      '是 commitId。commitId 无法上传到 openLiBing 平台（服务端按分支登记扫描记录），' +
       '本次仅执行扫描并输出结果，跳过上报；如需上报请改用分支名'
     );
   }
   if (kind === 'illegal') {
-    return `ref=${safeRef} 不是合法的 git 分支名（含非法字符），本次仅执行扫描并输出结果，跳过上报`;
+    return '不是合法的 git 分支名（含非法字符），本次仅执行扫描并输出结果，跳过上报';
   }
   return (
-    `ref=${safeRef} 在本地未找到对应分支（也不是 tag/commitId）。` +
+    '在本地未找到对应分支（也不是 tag/commitId）。' +
     '为避免把数据挂到错误分支，本次仅执行扫描并输出结果，跳过上报；请确认 ref 为分支名'
   );
 }
@@ -157,10 +194,18 @@ function planRefAttribution(refInput: string, inventory: RefInventory | null, ci
   }
   const kind = classifyRef(value, inventory);
   if (kind === 'branch') {
-    return { branchName: stripRemotePrefix(value), skipUploadReason: '' };
+    return { branchName: resolveBranchName(value, inventory), skipUploadReason: '' };
   }
-  return { branchName: value, skipUploadReason: buildUnsupportedRefMessage(value, kind) };
+  return { branchName: sanitize(value), skipUploadReason: buildUnsupportedRefMessage(kind) };
 }
 
-export { isSafeRef, isCommitSha, stripRemotePrefix, classifyRef, buildUnsupportedRefMessage, planRefAttribution };
+export {
+  isSafeRef,
+  isCommitSha,
+  stripRemotePrefix,
+  parseRefInventory,
+  classifyRef,
+  buildUnsupportedRefMessage,
+  planRefAttribution
+};
 export {};
