@@ -14,7 +14,8 @@ const {
   classifyRef,
   parseRefInventory,
   buildUnsupportedRefMessage,
-  planRefAttribution
+  planRefAttribution,
+  selfCheckCandidates
 } = require('../src/utils/refKind');
 
 const SHA = 'a'.repeat(40);
@@ -239,9 +240,11 @@ describe('planRefAttribution', () => {
 
   test('tag / commitId：保留原值展示并跳过上报', () => {
     const tagPlan = planRefAttribution('v1.0.6', inv([], ['v1.0.6']), 'main');
+    expect(tagPlan.skipUploadReason.startsWith('ref=v1.0.6 指向 tag。')).toBe(true);
     expect(tagPlan.branchName).toBe('v1.0.6');
     expect(tagPlan.skipUploadReason).toContain('tag');
     const shaPlan = planRefAttribution(SHA, inv([], []), 'main');
+    expect(shaPlan.skipUploadReason.startsWith(`ref=${SHA} 为 commitId。`)).toBe(true);
     expect(shaPlan.branchName).toBe(SHA);
     expect(shaPlan.skipUploadReason).toContain('commitId');
   });
@@ -276,3 +279,31 @@ describe('needsInventory：只有可能落在分支/tag 清单上的 ref 才需�
 });
 
 export {};
+
+describe('selfCheckCandidates', () => {
+  test('分支：全限定 heads 引用 + 远端跟踪通配', () => {
+    expect(selfCheckCandidates('branch', 'origin/master', 'master')).toEqual({
+      revParse: ['refs/heads/master^{commit}'],
+      forEachRef: 'refs/remotes/*/master'
+    });
+  });
+
+  test('分支：短名为空时不下发候选', () => {
+    expect(selfCheckCandidates('branch', 'x', '')).toEqual({ revParse: [], forEachRef: undefined });
+  });
+
+  test('tag：用全限定 tags 引用，避免同名分支抢先命中', () => {
+    expect(selfCheckCandidates('tag', 'v1.0.6', 'v1.0.6')).toEqual({
+      revParse: ['refs/tags/v1.0.6^{commit}']
+    });
+  });
+
+  test('commit：直接用 sha 解析', () => {
+    expect(selfCheckCandidates('commit', SHA, SHA)).toEqual({ revParse: [`${SHA}^{commit}`] });
+  });
+
+  test('unknown / illegal：不自检', () => {
+    expect(selfCheckCandidates('unknown', 'nope', 'nope')).toEqual({ revParse: [] });
+    expect(selfCheckCandidates('illegal', 'bad name', 'bad name')).toEqual({ revParse: [] });
+  });
+});

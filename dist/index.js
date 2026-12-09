@@ -58796,7 +58796,7 @@ const os = __nccwpck_require__(857);
 const { execSync, execFile, execFileSync } = __nccwpck_require__(5317);
 const { sanitize } = __nccwpck_require__(3262);
 const { normalizePathInput, resolveSourceDir, extractCleanGitUrl, isFullGitUrl, isValidRepoShortName, isWithinWorkspace, resolveGitUrl, resolveRefFromGit, shouldAllowDetachedInference, deriveCommitId } = __nccwpck_require__(3316);
-const { planRefAttribution, parseRefInventory, needsInventory, isSafeRef, buildUnsupportedRefMessage } = __nccwpck_require__(8626);
+const { planRefAttribution, parseRefInventory, needsInventory, isSafeRef, buildUnsupportedRefMessage, classifyRef, selfCheckCandidates } = __nccwpck_require__(8626);
 const { IS_GITHUB, ciEnv, resolveCiBranch, resolveRepoUrlFromEnv, setCiOutput } = __nccwpck_require__(42);
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 const summary_1 = __nccwpck_require__(8633);
@@ -59075,8 +59075,12 @@ async function run() {
                 return null;
             }
         };
+        // 显式 ref 的形态判定结果：归因自检据此选全限定引用，避免同名 tag 抢先命中
+        let explicitRefKind = '';
         if (refInput) {
-            const plan = planRefAttribution(refInput, readRefInventory(), ciBranch);
+            const inventory = readRefInventory();
+            explicitRefKind = classifyRef(refInput, inventory);
+            const plan = planRefAttribution(refInput, inventory, ciBranch);
             branchName = plan.branchName;
             skipUploadReason = plan.skipUploadReason;
         }
@@ -59099,24 +59103,41 @@ async function run() {
         // 归因自检：ref 指向的提交与实际扫描 HEAD 不一致时，说明检出内容与声明 ref 不符
         // （checkout 未生效 / path 指向错仓 / 检出后被覆盖）。不阻断扫描但必须可观测。
         // ref 是外部输入，进 git argv 前先过 ref 安全白名单（与上报路径同一口径）
-        if (refInput && isSafeRef(refInput) && gitRoot && targetHeadSha) {
-            try {
-                const resolved = execFileSync('git', ['rev-parse', '--verify', '--quiet', `${refInput}^{commit}`], {
-                    cwd: gitCwd,
-                    encoding: 'utf8'
-                }).trim();
-                if (resolved && resolved !== targetHeadSha) {
-                    core.warning(`ref=${sanitize(refInput)} 指向的提交 ${sanitize(resolved)} 与扫描根 HEAD ${sanitize(targetHeadSha)} 不一致，commitId 以扫描根为准（请确认 checkout 的 ref 与 path 是否指向目标仓）`);
+        if (refInput && isSafeRef(refInput) && gitRoot && targetHeadSha && explicitRefKind) {
+            // 按全限定引用解析（分支用 refs/heads/<branch>，tag 用 refs/tags/<tag>）：
+            // 裸名按 gitrevisions(7) 先命中 refs/tags/<name>，同名分支 + tag 并存时会拿 tag 的提交去比 HEAD
+            const { revParse, forEachRef } = selfCheckCandidates(explicitRefKind, refInput, branchName);
+            let resolved = '';
+            for (const ref of revParse) {
+                try {
+                    resolved = execFileSync('git', ['rev-parse', '--verify', '--quiet', ref], {
+                        cwd: gitCwd,
+                        encoding: 'utf8'
+                    }).trim();
+                }
+                catch (e) {
+                    resolved = '';
+                }
+                if (resolved) {
+                    break;
                 }
             }
-            catch (e) {
-                // ref 无法解析到提交（浅克隆未取到该 ref 等）：不重复告警，形态判定已覆盖
+            if (!resolved && forEachRef) {
+                try {
+                    resolved = execFileSync('git', ['for-each-ref', '--format=%(objectname)', '--count=1', forEachRef], { cwd: gitCwd, encoding: 'utf8' }).trim();
+                }
+                catch (e) {
+                    resolved = '';
+                }
+            }
+            if (resolved && resolved !== targetHeadSha) {
+                core.warning(`ref=${sanitize(refInput)} 指向的提交 ${sanitize(resolved)} 与扫描根 HEAD ${sanitize(targetHeadSha)} 不一致，commitId 以扫描根为准（请确认 checkout 的 ref 与 path 是否指向目标仓）`);
             }
         }
         // tag / commitId / 非法 ref / 未知 ref：warning 告知用户「可扫描但不上报」，不阻断扫描过程。
         // 原因文案只含固定文本 + 用户原值（已 sanitize），避免控制字符伪造日志行；
-        // 显式 ref 拼 `ref=<value> ` 前缀，推断出的 tag/短 sha 已在文案内自带「检出引用」主语
-        const refWarningText = sanitize(refInput ? `ref=${refInput} ${skipUploadReason}` : skipUploadReason);
+        // 跳过原因已自带归因主体（显式 ref 为 `ref=<value> …`，推断路径为 `检出引用 <value> …`）
+        const refWarningText = sanitize(skipUploadReason);
         if (skipUploadReason) {
             core.warning(refWarningText);
         }
@@ -60927,7 +60948,7 @@ module.exports = {
  * 本模块只放纯函数（不执行 git），git 探测留在入口（src/main.ts），便于单测覆盖判定逻辑。
  */
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.planRefAttribution = exports.buildUnsupportedRefMessage = exports.classifyRef = exports.needsInventory = exports.parseRefInventory = exports.stripRemotePrefix = exports.isCommitSha = exports.isSafeRef = void 0;
+exports.selfCheckCandidates = exports.planRefAttribution = exports.buildUnsupportedRefMessage = exports.classifyRef = exports.needsInventory = exports.parseRefInventory = exports.stripRemotePrefix = exports.isCommitSha = exports.isSafeRef = void 0;
 const { sanitize } = __nccwpck_require__(3262);
 /** 单段 refname 长度上限（文件系统 NAME_MAX；git 本身不限制 refname 总长）。 */
 const MAX_REF_SEGMENT_LEN = 255;
@@ -61137,9 +61158,37 @@ function planRefAttribution(refInput, inventory, ciBranch) {
     if (kind === 'branch') {
         return { branchName: resolveBranchName(value, inventory), skipUploadReason: '' };
     }
-    return { branchName: sanitize(value), skipUploadReason: buildUnsupportedRefMessage(kind) };
+    // 跳过原因自带归因主体（ref=<value>）：warning / 结果面板 / 步骤摘要三处复用同一文案，
+    // 用户在任何一处都能看到是哪个 ref 被跳过。value 先 sanitize，避免控制字符伪造日志行。
+    return {
+        branchName: sanitize(value),
+        skipUploadReason: `ref=${sanitize(value)} ${buildUnsupportedRefMessage(kind)}`
+    };
 }
 exports.planRefAttribution = planRefAttribution;
+/**
+ * 归因自检要解析的引用候选。
+ *
+ * 必须用全限定引用：`git rev-parse <name>` 按 gitrevisions(7) 先命中 refs/tags/<name>，
+ * 同名分支 + tag 并存时会拿 tag 的提交去比 HEAD，产出假告警（与 classifyRef「分支优先」相反）。
+ * 远端跟踪分支无法枚举 remote 名，用 for-each-ref 的 `refs/remotes/<any-remote>/<branch>` 通配。
+ */
+function selfCheckCandidates(kind, refValue, branchName) {
+    if (kind === 'branch') {
+        return {
+            revParse: branchName ? [`refs/heads/${branchName}^{commit}`] : [],
+            forEachRef: branchName ? `refs/remotes/*/${branchName}` : undefined
+        };
+    }
+    if (kind === 'tag') {
+        return { revParse: [`refs/tags/${refValue}^{commit}`] };
+    }
+    if (kind === 'commit') {
+        return { revParse: [`${refValue}^{commit}`] };
+    }
+    return { revParse: [] };
+}
+exports.selfCheckCandidates = selfCheckCandidates;
 
 
 /***/ }),

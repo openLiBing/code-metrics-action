@@ -204,3 +204,17 @@ test('buildSummaryMarkdown 跳过上报时分支单元格双语标注', () => {
 });
 
 export {};
+
+test('buildSummaryMarkdown 步骤摘要引用 detailTip 原文（含 ref 值）', () => {
+  const detailTip = `本次未上报：ref=v1.0.6 指向 tag。tag 无法上传到 openLiBing 平台`;
+  const md = buildSummaryMarkdown({ branchName: 'v1.0.6', uploadSkipped: true, detailTip }, {
+    codeScale: 1,
+    avgFunctionLoc: 1,
+    avgCyclomaticComplexity: 1,
+    totalCodeDuplicationRate: 0,
+    totalFileDuplicationRate: 0
+  });
+  expect(md).toContain('未上报：ref=v1.0.6');
+});
+
+export {};

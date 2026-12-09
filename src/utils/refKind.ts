@@ -240,7 +240,39 @@ function planRefAttribution(refInput: string, inventory: RefInventory | null, ci
   if (kind === 'branch') {
     return { branchName: resolveBranchName(value, inventory), skipUploadReason: '' };
   }
-  return { branchName: sanitize(value), skipUploadReason: buildUnsupportedRefMessage(kind) };
+  // 跳过原因自带归因主体（ref=<value>）：warning / 结果面板 / 步骤摘要三处复用同一文案，
+  // 用户在任何一处都能看到是哪个 ref 被跳过。value 先 sanitize，避免控制字符伪造日志行。
+  return {
+    branchName: sanitize(value),
+    skipUploadReason: `ref=${sanitize(value)} ${buildUnsupportedRefMessage(kind)}`
+  };
+}
+
+/**
+ * 归因自检要解析的引用候选。
+ *
+ * 必须用全限定引用：`git rev-parse <name>` 按 gitrevisions(7) 先命中 refs/tags/<name>，
+ * 同名分支 + tag 并存时会拿 tag 的提交去比 HEAD，产出假告警（与 classifyRef「分支优先」相反）。
+ * 远端跟踪分支无法枚举 remote 名，用 for-each-ref 的 `refs/remotes/<any-remote>/<branch>` 通配。
+ */
+function selfCheckCandidates(
+  kind: RefKind,
+  refValue: string,
+  branchName: string
+): { revParse: string[]; forEachRef?: string } {
+  if (kind === 'branch') {
+    return {
+      revParse: branchName ? [`refs/heads/${branchName}^{commit}`] : [],
+      forEachRef: branchName ? `refs/remotes/*/${branchName}` : undefined
+    };
+  }
+  if (kind === 'tag') {
+    return { revParse: [`refs/tags/${refValue}^{commit}`] };
+  }
+  if (kind === 'commit') {
+    return { revParse: [`${refValue}^{commit}`] };
+  }
+  return { revParse: [] };
 }
 
 export {
@@ -251,6 +283,7 @@ export {
   needsInventory,
   classifyRef,
   buildUnsupportedRefMessage,
-  planRefAttribution
+  planRefAttribution,
+  selfCheckCandidates
 };
 export {};

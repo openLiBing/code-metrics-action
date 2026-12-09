@@ -22,7 +22,9 @@ const {
   parseRefInventory,
   needsInventory,
   isSafeRef,
-  buildUnsupportedRefMessage
+  buildUnsupportedRefMessage,
+  classifyRef,
+  selfCheckCandidates
 } = require('./utils/refKind');
 const { IS_GITHUB, ciEnv, resolveCiBranch, resolveRepoUrlFromEnv, setCiOutput } = require('./utils/ciContext');
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
@@ -322,8 +324,12 @@ async function run() {
         return null;
       }
     };
+    // 显式 ref 的形态判定结果：归因自检据此选全限定引用，避免同名 tag 抢先命中
+    let explicitRefKind: ReturnType<typeof classifyRef> | '' = '';
     if (refInput) {
-      const plan = planRefAttribution(refInput, readRefInventory(), ciBranch);
+      const inventory = readRefInventory();
+      explicitRefKind = classifyRef(refInput, inventory);
+      const plan = planRefAttribution(refInput, inventory, ciBranch);
       branchName = plan.branchName;
       skipUploadReason = plan.skipUploadReason;
     } else if (gitRoot && branchName && (branchName === tagName || (shortSha && branchName === shortSha))) {
@@ -345,27 +351,47 @@ async function run() {
     // 归因自检：ref 指向的提交与实际扫描 HEAD 不一致时，说明检出内容与声明 ref 不符
     // （checkout 未生效 / path 指向错仓 / 检出后被覆盖）。不阻断扫描但必须可观测。
     // ref 是外部输入，进 git argv 前先过 ref 安全白名单（与上报路径同一口径）
-    if (refInput && isSafeRef(refInput) && gitRoot && targetHeadSha) {
-      try {
-        const resolved = execFileSync('git', ['rev-parse', '--verify', '--quiet', `${refInput}^{commit}`], {
-          cwd: gitCwd,
-          encoding: 'utf8'
-        }).trim();
-        if (resolved && resolved !== targetHeadSha) {
-          core.warning(
-            `ref=${sanitize(refInput)} 指向的提交 ${sanitize(resolved)} 与扫描根 HEAD ${sanitize(
-              targetHeadSha
-            )} 不一致，commitId 以扫描根为准（请确认 checkout 的 ref 与 path 是否指向目标仓）`
-          );
+    if (refInput && isSafeRef(refInput) && gitRoot && targetHeadSha && explicitRefKind) {
+      // 按全限定引用解析（分支用 refs/heads/<branch>，tag 用 refs/tags/<tag>）：
+      // 裸名按 gitrevisions(7) 先命中 refs/tags/<name>，同名分支 + tag 并存时会拿 tag 的提交去比 HEAD
+      const { revParse, forEachRef } = selfCheckCandidates(explicitRefKind, refInput, branchName);
+      let resolved = '';
+      for (const ref of revParse) {
+        try {
+          resolved = execFileSync('git', ['rev-parse', '--verify', '--quiet', ref], {
+            cwd: gitCwd,
+            encoding: 'utf8'
+          }).trim();
+        } catch (e) {
+          resolved = '';
         }
-      } catch (e) {
-        // ref 无法解析到提交（浅克隆未取到该 ref 等）：不重复告警，形态判定已覆盖
+        if (resolved) {
+          break;
+        }
+      }
+      if (!resolved && forEachRef) {
+        try {
+          resolved = execFileSync(
+            'git',
+            ['for-each-ref', '--format=%(objectname)', '--count=1', forEachRef],
+            { cwd: gitCwd, encoding: 'utf8' }
+          ).trim();
+        } catch (e) {
+          resolved = '';
+        }
+      }
+      if (resolved && resolved !== targetHeadSha) {
+        core.warning(
+          `ref=${sanitize(refInput)} 指向的提交 ${sanitize(resolved)} 与扫描根 HEAD ${sanitize(
+            targetHeadSha
+          )} 不一致，commitId 以扫描根为准（请确认 checkout 的 ref 与 path 是否指向目标仓）`
+        );
       }
     }
     // tag / commitId / 非法 ref / 未知 ref：warning 告知用户「可扫描但不上报」，不阻断扫描过程。
     // 原因文案只含固定文本 + 用户原值（已 sanitize），避免控制字符伪造日志行；
-    // 显式 ref 拼 `ref=<value> ` 前缀，推断出的 tag/短 sha 已在文案内自带「检出引用」主语
-    const refWarningText = sanitize(refInput ? `ref=${refInput} ${skipUploadReason}` : skipUploadReason);
+    // 跳过原因已自带归因主体（显式 ref 为 `ref=<value> …`，推断路径为 `检出引用 <value> …`）
+    const refWarningText = sanitize(skipUploadReason);
     if (skipUploadReason) {
       core.warning(refWarningText);
     }
