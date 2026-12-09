@@ -81,6 +81,8 @@ export interface RefInventory {
   branches: string[];
   /** tag 短名（已剥 `refs/tags/`） */
   tags: string[];
+  /** 清单中出现过的 remote 名（来自 `refs/remotes/<remote>/...`），用于 `fork/x` 这类短写的精确归一 */
+  remotes: string[];
 }
 
 export type RefKind = 'branch' | 'tag' | 'commit' | 'unknown' | 'illegal';
@@ -104,10 +106,11 @@ function stripRemotePrefix(ref: string): string {
   return remoteMatch ? remoteMatch[1] : value;
 }
 
-/** 解析 for-each-ref 输出行，得到分支/tag 短名清单（过滤 HEAD 符号引用与重复项）。 */
+/** 解析 for-each-ref 输出行，得到分支/tag 短名与 remote 名清单（过滤 HEAD 符号引用与重复项）。 */
 function parseRefInventory(refnames: string[]): RefInventory {
   const branches: string[] = [];
   const tags: string[] = [];
+  const remotes: string[] = [];
   for (const raw of refnames) {
     const name = String(raw || '').trim();
     if (!name || isHeadRefName(name)) {
@@ -115,21 +118,39 @@ function parseRefInventory(refnames: string[]): RefInventory {
     }
     if (name.startsWith('refs/tags/')) {
       tags.push(name.slice('refs/tags/'.length));
+    } else if (name.startsWith('refs/remotes/')) {
+      const rest = name.slice('refs/remotes/'.length);
+      const slash = rest.indexOf('/');
+      if (slash > 0) {
+        remotes.push(rest.slice(0, slash));
+      }
+      branches.push(stripRemotePrefix(name));
     } else if (name.startsWith('refs/')) {
       branches.push(stripRemotePrefix(name));
     }
   }
   const unique = (items: string[]) => items.filter((item, index) => Boolean(item) && items.indexOf(item) === index);
-  return { branches: unique(branches), tags: unique(tags) };
+  return { branches: unique(branches), tags: unique(tags), remotes: unique(remotes) };
 }
 
-/** 把 ref 解析成上报用的分支短名：优先按清单精确命中，其次剥远程/refs 前缀。 */
+/** 把 ref 解析成上报用的分支短名：清单命中才归一，避免把 `origin/x` 静默上报成不存在的 `x`。 */
 function resolveBranchName(ref: string, inventory: RefInventory | null): string {
   const value = String(ref || '').trim();
-  if (inventory && inventory.branches.indexOf(value) >= 0) {
+  if (!inventory) {
     return value;
   }
-  return stripRemotePrefix(value);
+  if (inventory.branches.indexOf(value) >= 0) {
+    return value;
+  }
+  const remote = inventory.remotes.find((name) => value.startsWith(`${name}/`));
+  if (remote) {
+    const short = value.slice(remote.length + 1);
+    if (inventory.branches.indexOf(short) >= 0) {
+      return short;
+    }
+  }
+  const stripped = stripRemotePrefix(value);
+  return stripped !== value && inventory.branches.indexOf(stripped) >= 0 ? stripped : value;
 }
 
 /**
@@ -148,10 +169,33 @@ function classifyRef(ref: string, inventory: RefInventory | null): RefKind {
   if (value.startsWith('refs/tags/')) return 'tag';
   if (!inventory) return 'branch';
   if (inventory.branches.indexOf(value) >= 0) return 'branch';
+  const remote = inventory.remotes.find((name) => value.startsWith(`${name}/`));
+  if (remote) {
+    const short = value.slice(remote.length + 1);
+    if (inventory.branches.indexOf(short) >= 0) return 'branch';
+    if (inventory.tags.indexOf(short) >= 0) return 'tag';
+  }
   const name = stripRemotePrefix(value);
-  if (name !== value && inventory.branches.indexOf(name) >= 0) return 'branch';
-  if (inventory.tags.indexOf(value) >= 0 || inventory.tags.indexOf(name) >= 0) return 'tag';
+  if (name !== value) {
+    if (inventory.branches.indexOf(name) >= 0) return 'branch';
+    if (inventory.tags.indexOf(name) >= 0) return 'tag';
+  }
+  if (inventory.tags.indexOf(value) >= 0) return 'tag';
   return 'unknown';
+}
+
+/**
+ * 是否需要读取本地 ref 清单：完整 sha / 非法 ref / tag 显式写法 / HEAD 符号引用
+ * 在 classifyRef 里都会先行判定，不必白跑一次 `git for-each-ref`。
+ */
+function needsInventory(ref: string): boolean {
+  const value = String(ref || '').trim();
+  return (
+    isSafeRef(value) &&
+    !isCommitSha(value) &&
+    !isHeadRefName(value) &&
+    !value.startsWith('refs/tags/')
+  );
 }
 
 /** 上报前给用户的统一提示（tag / commitId / 未知 ref 不支持上报，仅扫描）。 */
@@ -164,7 +208,7 @@ function buildUnsupportedRefMessage(kind: RefKind): string {
   }
   if (kind === 'commit') {
     return (
-      '是 commitId。commitId 无法上传到 openLiBing 平台（服务端按分支登记扫描记录），' +
+      '为 commitId。commitId 无法上传到 openLiBing 平台（服务端按分支登记扫描记录），' +
       '本次仅执行扫描并输出结果，跳过上报；如需上报请改用分支名'
     );
   }
@@ -204,6 +248,7 @@ export {
   isCommitSha,
   stripRemotePrefix,
   parseRefInventory,
+  needsInventory,
   classifyRef,
   buildUnsupportedRefMessage,
   planRefAttribution

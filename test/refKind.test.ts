@@ -118,7 +118,7 @@ describe('stripRemotePrefix', () => {
 });
 
 describe('classifyRef', () => {
-  const inv = (branches: string[], tags: string[]) => ({ branches, tags });
+  const inv = (branches: string[], tags: string[], remotes: string[] = []) => ({ branches, tags, remotes });
 
   test('分支优先于同名 tag（本版只支持分支，同名时按分支意图处理）', () => {
     expect(classifyRef('v1.0.6', inv(['v1.0.6'], ['v1.0.6']))).toBe('branch');
@@ -135,8 +135,9 @@ describe('classifyRef', () => {
     expect(classifyRef('feat/multi-repo-scan', inv(['feat/multi-repo-scan'], []))).toBe('branch');
   });
 
-  test('仅存在于任意 remote 的跟踪分支也判为 branch（不硬编码 origin/upstream）', () => {
+  test('任意 remote 的跟踪分支短写也判为 branch（不硬编码 origin/upstream）', () => {
     expect(classifyRef('action-package', inv(['action-package'], []))).toBe('branch');
+    expect(classifyRef('fork/x', inv(['x'], [], ['fork']))).toBe('branch');
   });
 
   test('本地存在同名 tag 且无分支时判为 tag', () => {
@@ -170,15 +171,16 @@ describe('classifyRef', () => {
 });
 
 describe('parseRefInventory', () => {
-  test('过滤符号引用 HEAD，只保留分支与 tag 短名', () => {
+  test('过滤符号引用 HEAD，保留分支/tag 短名与 remote 名', () => {
     expect(
       parseRefInventory([
         'refs/heads/main',
         'refs/remotes/origin/main',
         'refs/remotes/origin/HEAD',
+        'refs/remotes/fork/x',
         'refs/tags/v1.0.6'
       ])
-    ).toEqual({ branches: ['main'], tags: ['v1.0.6'] });
+    ).toEqual({ branches: ['main', 'x'], tags: ['v1.0.6'], remotes: ['origin', 'fork'] });
   });
 });
 
@@ -207,11 +209,25 @@ describe('buildUnsupportedRefMessage', () => {
 });
 
 describe('planRefAttribution', () => {
-  const inv = (branches: string[], tags: string[]) => ({ branches, tags });
+  const inv = (branches: string[], tags: string[], remotes: string[] = []) => ({ branches, tags, remotes });
 
-  test('分支：上报剥远程前缀后的短名，不跳过上报', () => {
+  test('分支：清单命中时上报短名，不跳过上报', () => {
     expect(planRefAttribution('origin/master', inv(['master'], []), 'main')).toEqual({
       branchName: 'master',
+      skipUploadReason: ''
+    });
+  });
+
+  test('清单为 null（无 .git）时不剥前缀：origin/x 原样上报', () => {
+    expect(planRefAttribution('origin/x', null, 'main')).toEqual({
+      branchName: 'origin/x',
+      skipUploadReason: ''
+    });
+  });
+
+  test('任意 remote 的跟踪分支短写（fork/x）归一为 x', () => {
+    expect(planRefAttribution('fork/x', inv(['x'], [], ['fork']), 'main')).toEqual({
+      branchName: 'x',
       skipUploadReason: ''
     });
   });

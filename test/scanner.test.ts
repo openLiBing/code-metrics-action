@@ -168,7 +168,7 @@ test('scan 成功但 skipUpload=true 时不上报（tag / commitId 场景）', a
     const result = await scanner.scan({
       output: path.join(tempDir, 'out.json'),
       upload: true,
-      branchName: 'v1.0.6（未上报）',
+      branchName: 'v1.0.6',
       skipUpload: true
     });
 

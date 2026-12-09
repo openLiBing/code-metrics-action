@@ -58796,7 +58796,7 @@ const os = __nccwpck_require__(857);
 const { execSync, execFile, execFileSync } = __nccwpck_require__(5317);
 const { sanitize } = __nccwpck_require__(3262);
 const { normalizePathInput, resolveSourceDir, extractCleanGitUrl, isFullGitUrl, isValidRepoShortName, isWithinWorkspace, resolveGitUrl, resolveRefFromGit, shouldAllowDetachedInference, deriveCommitId } = __nccwpck_require__(3316);
-const { planRefAttribution, parseRefInventory, isSafeRef, isCommitSha, buildUnsupportedRefMessage } = __nccwpck_require__(8626);
+const { planRefAttribution, parseRefInventory, needsInventory, isSafeRef, buildUnsupportedRefMessage } = __nccwpck_require__(8626);
 const { IS_GITHUB, ciEnv, resolveCiBranch, resolveRepoUrlFromEnv, setCiOutput } = __nccwpck_require__(42);
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 const summary_1 = __nccwpck_require__(8633);
@@ -59062,8 +59062,8 @@ async function run() {
         // 本地 ref 清单（一次 for-each-ref，不触网）：本地分支 + 任意 remote 的跟踪分支 + tag 短名。
         // 无 .git 或 git 命令失败时返回 null，ref 形态按分支 best effort 处理（后续 HEAD 自检兜底）。
         const readRefInventory = () => {
-            // 完整 sha 无需清单（形态已确定），省一次 git 进程
-            if (!gitRoot || isCommitSha(refInput)) {
+            // 完整 sha / 非法 ref / tag 显式写法在 classifyRef 里先行判定，无需清单，省一次 git 进程
+            if (!gitRoot || !needsInventory(refInput)) {
                 return null;
             }
             try {
@@ -59081,8 +59081,10 @@ async function run() {
             skipUploadReason = plan.skipUploadReason;
         }
         else if (gitRoot && branchName && (branchName === tagName || (shortSha && branchName === shortSha))) {
-            // 未显式传 ref，但检出的是 tag / 短 sha（detached HEAD）：同样无法按分支上报，仅扫描并输出
-            skipUploadReason = buildUnsupportedRefMessage(branchName === tagName ? 'tag' : 'commit');
+            // 未显式传 ref，但检出的是 tag / 短 sha（detached HEAD）：同样无法按分支上报，仅扫描并输出。
+            // 文案自带主语（检出引用 + 形态），避免日志出现「指向 tag。」这类缺主语的行
+            const kind = branchName === tagName ? 'tag' : 'commit';
+            skipUploadReason = `检出引用 ${sanitize(branchName)} ${buildUnsupportedRefMessage(kind)}`;
         }
         // commitId 无条件取扫描根（目标仓）真实 HEAD：多仓模式 = 目标仓提交；
         // 单仓模式与平台触发 sha 同值，零回归。取不到回落平台触发 sha（可溯源流水线）
@@ -59112,7 +59114,8 @@ async function run() {
             }
         }
         // tag / commitId / 非法 ref / 未知 ref：warning 告知用户「可扫描但不上报」，不阻断扫描过程。
-        // 原因文案只含固定文本 + 用户原值（已 sanitize），避免控制字符伪造日志行
+        // 原因文案只含固定文本 + 用户原值（已 sanitize），避免控制字符伪造日志行；
+        // 显式 ref 拼 `ref=<value> ` 前缀，推断出的 tag/短 sha 已在文案内自带「检出引用」主语
         const refWarningText = sanitize(refInput ? `ref=${refInput} ${skipUploadReason}` : skipUploadReason);
         if (skipUploadReason) {
             core.warning(refWarningText);
@@ -60924,7 +60927,7 @@ module.exports = {
  * 本模块只放纯函数（不执行 git），git 探测留在入口（src/main.ts），便于单测覆盖判定逻辑。
  */
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.planRefAttribution = exports.buildUnsupportedRefMessage = exports.classifyRef = exports.parseRefInventory = exports.stripRemotePrefix = exports.isCommitSha = exports.isSafeRef = void 0;
+exports.planRefAttribution = exports.buildUnsupportedRefMessage = exports.classifyRef = exports.needsInventory = exports.parseRefInventory = exports.stripRemotePrefix = exports.isCommitSha = exports.isSafeRef = void 0;
 const { sanitize } = __nccwpck_require__(3262);
 /** 单段 refname 长度上限（文件系统 NAME_MAX；git 本身不限制 refname 总长）。 */
 const MAX_REF_SEGMENT_LEN = 255;
@@ -61002,10 +61005,11 @@ function stripRemotePrefix(ref) {
     return remoteMatch ? remoteMatch[1] : value;
 }
 exports.stripRemotePrefix = stripRemotePrefix;
-/** 解析 for-each-ref 输出行，得到分支/tag 短名清单（过滤 HEAD 符号引用与重复项）。 */
+/** 解析 for-each-ref 输出行，得到分支/tag 短名与 remote 名清单（过滤 HEAD 符号引用与重复项）。 */
 function parseRefInventory(refnames) {
     const branches = [];
     const tags = [];
+    const remotes = [];
     for (const raw of refnames) {
         const name = String(raw || '').trim();
         if (!name || isHeadRefName(name)) {
@@ -61014,21 +61018,40 @@ function parseRefInventory(refnames) {
         if (name.startsWith('refs/tags/')) {
             tags.push(name.slice('refs/tags/'.length));
         }
+        else if (name.startsWith('refs/remotes/')) {
+            const rest = name.slice('refs/remotes/'.length);
+            const slash = rest.indexOf('/');
+            if (slash > 0) {
+                remotes.push(rest.slice(0, slash));
+            }
+            branches.push(stripRemotePrefix(name));
+        }
         else if (name.startsWith('refs/')) {
             branches.push(stripRemotePrefix(name));
         }
     }
     const unique = (items) => items.filter((item, index) => Boolean(item) && items.indexOf(item) === index);
-    return { branches: unique(branches), tags: unique(tags) };
+    return { branches: unique(branches), tags: unique(tags), remotes: unique(remotes) };
 }
 exports.parseRefInventory = parseRefInventory;
-/** 把 ref 解析成上报用的分支短名：优先按清单精确命中，其次剥远程/refs 前缀。 */
+/** 把 ref 解析成上报用的分支短名：清单命中才归一，避免把 `origin/x` 静默上报成不存在的 `x`。 */
 function resolveBranchName(ref, inventory) {
     const value = String(ref || '').trim();
-    if (inventory && inventory.branches.indexOf(value) >= 0) {
+    if (!inventory) {
         return value;
     }
-    return stripRemotePrefix(value);
+    if (inventory.branches.indexOf(value) >= 0) {
+        return value;
+    }
+    const remote = inventory.remotes.find((name) => value.startsWith(`${name}/`));
+    if (remote) {
+        const short = value.slice(remote.length + 1);
+        if (inventory.branches.indexOf(short) >= 0) {
+            return short;
+        }
+    }
+    const stripped = stripRemotePrefix(value);
+    return stripped !== value && inventory.branches.indexOf(stripped) >= 0 ? stripped : value;
 }
 /**
  * 判定 ref 形态：commit > 分支 > tag > 未知。
@@ -61052,14 +61075,38 @@ function classifyRef(ref, inventory) {
         return 'branch';
     if (inventory.branches.indexOf(value) >= 0)
         return 'branch';
+    const remote = inventory.remotes.find((name) => value.startsWith(`${name}/`));
+    if (remote) {
+        const short = value.slice(remote.length + 1);
+        if (inventory.branches.indexOf(short) >= 0)
+            return 'branch';
+        if (inventory.tags.indexOf(short) >= 0)
+            return 'tag';
+    }
     const name = stripRemotePrefix(value);
-    if (name !== value && inventory.branches.indexOf(name) >= 0)
-        return 'branch';
-    if (inventory.tags.indexOf(value) >= 0 || inventory.tags.indexOf(name) >= 0)
+    if (name !== value) {
+        if (inventory.branches.indexOf(name) >= 0)
+            return 'branch';
+        if (inventory.tags.indexOf(name) >= 0)
+            return 'tag';
+    }
+    if (inventory.tags.indexOf(value) >= 0)
         return 'tag';
     return 'unknown';
 }
 exports.classifyRef = classifyRef;
+/**
+ * 是否需要读取本地 ref 清单：完整 sha / 非法 ref / tag 显式写法 / HEAD 符号引用
+ * 在 classifyRef 里都会先行判定，不必白跑一次 `git for-each-ref`。
+ */
+function needsInventory(ref) {
+    const value = String(ref || '').trim();
+    return (isSafeRef(value) &&
+        !isCommitSha(value) &&
+        !isHeadRefName(value) &&
+        !value.startsWith('refs/tags/'));
+}
+exports.needsInventory = needsInventory;
 /** 上报前给用户的统一提示（tag / commitId / 未知 ref 不支持上报，仅扫描）。 */
 function buildUnsupportedRefMessage(kind) {
     if (kind === 'tag') {
@@ -61067,7 +61114,7 @@ function buildUnsupportedRefMessage(kind) {
             '本次仅执行扫描并输出结果，跳过上报；如需上报请改用分支名');
     }
     if (kind === 'commit') {
-        return ('是 commitId。commitId 无法上传到 openLiBing 平台（服务端按分支登记扫描记录），' +
+        return ('为 commitId。commitId 无法上传到 openLiBing 平台（服务端按分支登记扫描记录），' +
             '本次仅执行扫描并输出结果，跳过上报；如需上报请改用分支名');
     }
     if (kind === 'illegal') {

@@ -20,8 +20,8 @@ const {
 const {
   planRefAttribution,
   parseRefInventory,
+  needsInventory,
   isSafeRef,
-  isCommitSha,
   buildUnsupportedRefMessage
 } = require('./utils/refKind');
 const { IS_GITHUB, ciEnv, resolveCiBranch, resolveRepoUrlFromEnv, setCiOutput } = require('./utils/ciContext');
@@ -306,8 +306,8 @@ async function run() {
     // 本地 ref 清单（一次 for-each-ref，不触网）：本地分支 + 任意 remote 的跟踪分支 + tag 短名。
     // 无 .git 或 git 命令失败时返回 null，ref 形态按分支 best effort 处理（后续 HEAD 自检兜底）。
     const readRefInventory = () => {
-      // 完整 sha 无需清单（形态已确定），省一次 git 进程
-      if (!gitRoot || isCommitSha(refInput)) {
+      // 完整 sha / 非法 ref / tag 显式写法在 classifyRef 里先行判定，无需清单，省一次 git 进程
+      if (!gitRoot || !needsInventory(refInput)) {
         return null;
       }
       try {
@@ -327,8 +327,10 @@ async function run() {
       branchName = plan.branchName;
       skipUploadReason = plan.skipUploadReason;
     } else if (gitRoot && branchName && (branchName === tagName || (shortSha && branchName === shortSha))) {
-      // 未显式传 ref，但检出的是 tag / 短 sha（detached HEAD）：同样无法按分支上报，仅扫描并输出
-      skipUploadReason = buildUnsupportedRefMessage(branchName === tagName ? 'tag' : 'commit');
+      // 未显式传 ref，但检出的是 tag / 短 sha（detached HEAD）：同样无法按分支上报，仅扫描并输出。
+      // 文案自带主语（检出引用 + 形态），避免日志出现「指向 tag。」这类缺主语的行
+      const kind = branchName === tagName ? 'tag' : 'commit';
+      skipUploadReason = `检出引用 ${sanitize(branchName)} ${buildUnsupportedRefMessage(kind)}`;
     }
 
     // commitId 无条件取扫描根（目标仓）真实 HEAD：多仓模式 = 目标仓提交；
@@ -361,7 +363,8 @@ async function run() {
       }
     }
     // tag / commitId / 非法 ref / 未知 ref：warning 告知用户「可扫描但不上报」，不阻断扫描过程。
-    // 原因文案只含固定文本 + 用户原值（已 sanitize），避免控制字符伪造日志行
+    // 原因文案只含固定文本 + 用户原值（已 sanitize），避免控制字符伪造日志行；
+    // 显式 ref 拼 `ref=<value> ` 前缀，推断出的 tag/短 sha 已在文案内自带「检出引用」主语
     const refWarningText = sanitize(refInput ? `ref=${refInput} ${skipUploadReason}` : skipUploadReason);
     if (skipUploadReason) {
       core.warning(refWarningText);
