@@ -10,6 +10,7 @@ const {
   isSafeRef,
   isCommitSha,
   stripRemotePrefix,
+  needsInventory,
   classifyRef,
   parseRefInventory,
   buildUnsupportedRefMessage,
@@ -142,6 +143,10 @@ describe('classifyRef', () => {
 
   test('本地存在同名 tag 且无分支时判为 tag', () => {
     expect(classifyRef('v1.0.6', inv([], ['v1.0.6']))).toBe('tag');
+    // 带 remote 前缀的 tag 短写（清单里有该 remote 时）
+    expect(classifyRef('origin/v1.0.6', inv([], ['v1.0.6'], ['origin']))).toBe('tag');
+    // refs/remotes 全名剥前缀后命中 tag
+    expect(classifyRef('refs/remotes/origin/v1.0.6', inv([], ['v1.0.6']))).toBe('tag');
   });
 
   test('本地查不到的分支判为 unknown（防拼错 ref 挂错分支）', () => {
@@ -253,6 +258,20 @@ describe('planRefAttribution', () => {
       branchName: 'master',
       skipUploadReason: ''
     });
+  });
+});
+
+describe('needsInventory：只有可能落在分支/tag 清单上的 ref 才需要读清单', () => {
+  test('分支名需要清单', () => {
+    expect(needsInventory('master')).toBe(true);
+    expect(needsInventory('origin/feature-x')).toBe(true);
+  });
+
+  test('commitId / 显式 tag / HEAD / 非法 ref 不需要清单', () => {
+    expect(needsInventory('a'.repeat(40))).toBe(false);
+    expect(needsInventory('refs/tags/v1.0.6')).toBe(false);
+    expect(needsInventory('HEAD')).toBe(false);
+    expect(needsInventory('bad..ref')).toBe(false);
   });
 });
 
