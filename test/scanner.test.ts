@@ -1,7 +1,7 @@
 /**
  * 扫描器构造与导出单测（不执行真实扫描）。
  */
-const { test, expect } = require('@jest/globals');
+const { test, expect, jest: jestRef } = require('@jest/globals');
 const path = require('path');
 const {
   MetricsScanner,
@@ -67,6 +67,113 @@ test('scan 全流程返回总体指标与文件明细（不上传）', async () 
     // detectionInfo 携带解析后的 source 列表与三个探测器的启用状态
     expect(result.detectionInfo.sources).toEqual([tempDir]);
     expect(result.detectionInfo.tools).toEqual({ sloc: true, lizard: true, duplication: true });
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('scan 异常时仍上报错误报告（uploader 启用）', async () => {
+  const os = require('os');
+  const fs = require('fs');
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scan-fail-'));
+  try {
+    const scanner = new MetricsScanner({
+      sourceDir: tempDir,
+      detectors: { sloc: { enabled: false }, lizard: { enabled: false }, duplication: { enabled: false } },
+      uploader: { enabled: true }
+    });
+    scanner.uploader = { upload: jestRef.fn(async () => ({ success: true, obsUrl: '', detailLink: '', tip: '' })) };
+
+    // output 指向目录 → writeJsonFile 抛错，走 scan 的 catch 分支
+    await expect(scanner.scan({ output: tempDir, upload: true })).rejects.toThrow();
+    expect(scanner.uploader.upload).toHaveBeenCalledTimes(1);
+    const payload = scanner.uploader.upload.mock.calls[0][0];
+    expect(payload).toEqual({});
+    const meta = scanner.uploader.upload.mock.calls[0][1];
+    expect(meta.status).toBe(1);
+    expect(String(meta.errorMessage)).toBeTruthy();
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('skipUpload=true 时 scan 异常也不上报（仅抛错）', async () => {
+  const os = require('os');
+  const fs = require('fs');
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scan-fail-skip-'));
+  try {
+    const scanner = new MetricsScanner({
+      sourceDir: tempDir,
+      detectors: { sloc: { enabled: false }, lizard: { enabled: false }, duplication: { enabled: false } },
+      uploader: { enabled: true }
+    });
+    scanner.uploader = { upload: jestRef.fn(async () => ({ success: true, obsUrl: '', detailLink: '', tip: '' })) };
+
+    await expect(scanner.scan({ output: tempDir, upload: true, skipUpload: true })).rejects.toThrow();
+    expect(scanner.uploader.upload).not.toHaveBeenCalled();
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+
+test('scan 成功时按 upload 开关上报', async () => {
+  const os = require('os');
+  const fs = require('fs');
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scan-ok-upload-'));
+  try {
+    fs.writeFileSync(path.join(tempDir, 'a.js'), 'function add(a, b) {\n  return a + b;\n}\n');
+    const scanner = new MetricsScanner({
+      sourceDir: tempDir,
+      detectors: { sloc: { enabled: true }, lizard: { enabled: true }, duplication: { enabled: true } },
+      uploader: { enabled: true }
+    });
+    scanner.uploader = {
+      upload: jestRef.fn(async () => ({ success: true, obsUrl: '', detailLink: '', tip: 'ok' }))
+    };
+
+    const result = await scanner.scan({
+      output: path.join(tempDir, 'out.json'),
+      upload: true,
+      gitUrl: 'https://gitcode.com/openlibing/demo.git',
+      branchName: 'master',
+      commitId: 'abc1234',
+      skipUpload: false
+    });
+
+    expect(result.codeScale).toBeGreaterThan(0);
+    expect(scanner.uploader.upload).toHaveBeenCalledTimes(1);
+    const meta = scanner.uploader.upload.mock.calls[0][1];
+    expect(meta.gitUrl).toBe('https://gitcode.com/openlibing/demo.git');
+    expect(meta.branchName).toBe('master');
+    expect(result.uploadInfo.tip).toBe('ok');
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('scan 成功但 skipUpload=true 时不上报（tag / commitId 场景）', async () => {
+  const os = require('os');
+  const fs = require('fs');
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scan-ok-skip-'));
+  try {
+    fs.writeFileSync(path.join(tempDir, 'a.js'), 'function add(a, b) {\n  return a + b;\n}\n');
+    const scanner = new MetricsScanner({
+      sourceDir: tempDir,
+      detectors: { sloc: { enabled: true }, lizard: { enabled: true }, duplication: { enabled: true } },
+      uploader: { enabled: true }
+    });
+    scanner.uploader = { upload: jestRef.fn(async () => ({ success: true, obsUrl: '', detailLink: '', tip: '' })) };
+
+    const result = await scanner.scan({
+      output: path.join(tempDir, 'out.json'),
+      upload: true,
+      branchName: 'v1.0.6',
+      skipUpload: true
+    });
+
+    expect(result.codeScale).toBeGreaterThan(0);
+    expect(scanner.uploader.upload).not.toHaveBeenCalled();
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }

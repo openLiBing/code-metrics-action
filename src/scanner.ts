@@ -212,7 +212,8 @@ class MetricsScanner {
         this.logger.info(`Local output size approx: ${JSON.stringify(compactResult).length} bytes`);
       }
 
-      if (options.upload || this.config.uploader?.enabled) {
+      // skipUpload：ref 为 tag / commitId / 非法值时入口要求只扫描不上报（服务端按分支登记记录）
+      if (!options.skipUpload && (options.upload || this.config.uploader?.enabled)) {
         const uploadResult = await this.uploader.upload(formattedMetrics, {
           gitUrl: options.gitUrl,
           branchName: options.branchName,
@@ -251,8 +252,8 @@ class MetricsScanner {
         this.logger.error(`Stack head: ${error.stack.split('\n').slice(0, 12).join('\n')}`);
       }
 
-      // 失败时也上传报告，附带错误信息
-      if (options.upload || this.config.uploader?.enabled) {
+      // 失败时也上传报告，附带错误信息；skipUpload 时同样跳过
+      if (!options.skipUpload && (options.upload || this.config.uploader?.enabled)) {
         const endTimeFormatted = formatDateTime(new Date());
         try {
           await this.uploader.upload({}, {

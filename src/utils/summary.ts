@@ -11,7 +11,7 @@ const SUMMARY_TEXT = {
     scanTableHeader: '| 扫描信息 | 扫描值 |',
     labels: {
       repo: '仓库',
-      branch: '分支',
+      branch: '目标引用',
       commit: '提交',
       pipeline: '流水线',
       finishedAt: '扫描完成时间'
@@ -34,7 +34,7 @@ const SUMMARY_TEXT = {
     scanTableHeader: '| Scan Info | Value |',
     labels: {
       repo: 'Repository',
-      branch: 'Branch',
+      branch: 'Ref',
       commit: 'Commit',
       pipeline: 'Pipeline',
       finishedAt: 'Scan Completed At'
@@ -86,6 +86,8 @@ interface SummaryContext {
   finishedAt?: string;
   detailLink?: string;
   detailTip?: string;
+  /** 本次跳过上报（ref 为 tag/commitId 等）：分支单元格加「未上报 / not uploaded」后缀 */
+  uploadSkipped?: boolean;
 }
 
 /** 摘要展示的 5 项指标（无函数时两个均值为 null，展示为 -- 表示无数据） */
@@ -165,10 +167,14 @@ export function buildSummaryMarkdown(
     ? `[${escapeCell(pipelineLabel)}](${pipelineUrl})`
     : escapeCell(pipelineLabel);
 
+  // 跳过上报时在分支单元格加后缀：中文侧与英文侧各用本语言文案，避免中文文案混进英文摘要
+  const branchCell = ctx.uploadSkipped
+    ? `${String(ctx.branchName || '')}${options.english ? ' (not uploaded)' : '（未上报）'}`
+    : ctx.branchName;
   // 每行为 [标签, 展示值]；ctx 各字段允许缺省（如 GitCode 无 runNumber），转义时统一兜底
   const scanRows: Array<[string, string | undefined]> = [
     [text.labels.repo, ctx.gitUrl],
-    [text.labels.branch, ctx.branchName],
+    [text.labels.branch, branchCell],
     [text.labels.commit, ctx.commitId ? String(ctx.commitId).slice(0, 8) : ''],
     [text.labels.pipeline, pipelineCell],
     [text.labels.finishedAt, ctx.finishedAt]
