@@ -6,7 +6,14 @@
  */
 const { describe, test, expect } = require('@jest/globals');
 
-const { isSafeRef, isCommitSha, classifyRef, buildUnsupportedRefMessage } = require('../src/utils/refKind');
+const {
+  isSafeRef,
+  isCommitSha,
+  stripRemotePrefix,
+  classifyRef,
+  buildUnsupportedRefMessage,
+  planRefAttribution
+} = require('../src/utils/refKind');
 
 const SHA = 'a'.repeat(40);
 
@@ -99,30 +106,56 @@ describe('isCommitSha', () => {
   });
 });
 
+describe('stripRemotePrefix', () => {
+  test('远程跟踪分支与 refs 全名都归一为短名', () => {
+    expect(stripRemotePrefix('origin/master')).toBe('master');
+    expect(stripRemotePrefix('upstream/release/1.0')).toBe('release/1.0');
+    expect(stripRemotePrefix('refs/heads/feature/a')).toBe('feature/a');
+    expect(stripRemotePrefix('refs/remotes/github/deep/branch')).toBe('deep/branch');
+    expect(stripRemotePrefix('refs/tags/v1.0.6')).toBe('refs/tags/v1.0.6');
+  });
+});
+
 describe('classifyRef', () => {
-  test('tag 优先于同名分支（git 检出本身需消歧，按 tag 跳过上报宁缺勿错）', () => {
-    expect(classifyRef('v1.0.6', { tagExists: true, branchExists: true })).toBe('tag');
-    expect(classifyRef('v1.0.6', { tagExists: true, branchExists: false })).toBe('tag');
+  const inv = (branches: string[], tags: string[]) => ({ branches, tags });
+
+  test('分支优先于同名 tag（本版只支持分支，同名时按分支意图处理）', () => {
+    expect(classifyRef('v1.0.6', inv(['v1.0.6'], ['v1.0.6']))).toBe('branch');
   });
 
-  test('完整 commitId 判为 commit（即使本地没有 .git）', () => {
-    expect(classifyRef(SHA, { tagExists: false, branchExists: false })).toBe('commit');
-    expect(classifyRef(SHA, { tagExists: false, branchExists: true })).toBe('commit');
+  test('完整 commitId 优先判定，即使本地存在同名分支/tag', () => {
+    expect(classifyRef(SHA, inv([SHA], [SHA]))).toBe('commit');
   });
 
-  test('本地存在的分支判为 branch', () => {
-    expect(classifyRef('master', { tagExists: false, branchExists: true })).toBe('branch');
-    expect(classifyRef('feat/multi-repo-scan', { tagExists: false, branchExists: true })).toBe('branch');
+  test('本地存在的分支（含远程跟踪写法）判为 branch', () => {
+    expect(classifyRef('master', inv(['master'], []))).toBe('branch');
+    expect(classifyRef('origin/master', inv(['master'], []))).toBe('branch');
+    expect(classifyRef('refs/remotes/github/feature/a', inv(['feature/a'], []))).toBe('branch');
+    expect(classifyRef('feat/multi-repo-scan', inv(['feat/multi-repo-scan'], []))).toBe('branch');
+  });
+
+  test('仅存在于任意 remote 的跟踪分支也判为 branch（不硬编码 origin/upstream）', () => {
+    expect(classifyRef('action-package', inv(['action-package'], []))).toBe('branch');
+  });
+
+  test('本地存在同名 tag 且无分支时判为 tag', () => {
+    expect(classifyRef('v1.0.6', inv([], ['v1.0.6']))).toBe('tag');
   });
 
   test('本地查不到的分支判为 unknown（防拼错 ref 挂错分支）', () => {
-    expect(classifyRef('no-such-branch', { tagExists: false, branchExists: false })).toBe('unknown');
-    expect(classifyRef('v1.0.05', { tagExists: false, branchExists: false })).toBe('unknown');
+    expect(classifyRef('no-such-branch', inv(['master'], []))).toBe('unknown');
+    expect(classifyRef('v1.0.05', inv([], []))).toBe('unknown');
   });
 
-  test('非法 ref 判为 unknown，不进入 git 参数', () => {
-    expect(classifyRef('master~1', { tagExists: false, branchExists: true })).toBe('unknown');
-    expect(classifyRef('a b', { tagExists: true, branchExists: true })).toBe('unknown');
+  test('非法 ref 判为 illegal，不进入 git 参数', () => {
+    expect(classifyRef('master~1', inv(['master'], []))).toBe('illegal');
+    expect(classifyRef('a b', inv(['a b'], []))).toBe('illegal');
+  });
+
+  test('本地无 .git（清单为 null）时按分支 best effort', () => {
+    expect(classifyRef('master', null)).toBe('branch');
+    expect(classifyRef(SHA, null)).toBe('commit');
+    expect(classifyRef('master~1', null)).toBe('illegal');
   });
 });
 
@@ -139,14 +172,46 @@ describe('buildUnsupportedRefMessage', () => {
 
   test('unknown 提示要求确认分支名', () => {
     const msg = buildUnsupportedRefMessage('no-such-branch', 'unknown');
-    expect(msg).toContain('可识别');
+    expect(msg).toContain('未找到');
+    expect(msg).toContain('跳过上报');
+  });
+
+  test('illegal 提示指明非法分支名', () => {
+    const msg = buildUnsupportedRefMessage('a b', 'illegal');
+    expect(msg).toContain('不是合法的 git 分支名');
     expect(msg).toContain('跳过上报');
   });
 
   test('提示文本压平换行，避免破坏日志行结构', () => {
     const msg = buildUnsupportedRefMessage('bad\nref', 'unknown');
     expect(msg).not.toContain('\n');
-    expect(msg).toContain('bad ref');
+  });
+});
+
+describe('planRefAttribution', () => {
+  const inv = (branches: string[], tags: string[]) => ({ branches, tags });
+
+  test('分支：上报剥远程前缀后的短名，不跳过上报', () => {
+    expect(planRefAttribution('origin/master', inv(['master'], []), 'main')).toEqual({
+      branchName: 'master',
+      skipUploadReason: ''
+    });
+  });
+
+  test('tag / commitId：保留原值展示并跳过上报', () => {
+    const tagPlan = planRefAttribution('v1.0.6', inv([], ['v1.0.6']), 'main');
+    expect(tagPlan.branchName).toBe('v1.0.6');
+    expect(tagPlan.skipUploadReason).toContain('tag');
+    const shaPlan = planRefAttribution(SHA, inv([], []), 'main');
+    expect(shaPlan.branchName).toBe(SHA);
+    expect(shaPlan.skipUploadReason).toContain('commitId');
+  });
+
+  test('未传 ref：回落到平台上下文分支，不跳过上报', () => {
+    expect(planRefAttribution('', inv(['main'], []), 'main')).toEqual({
+      branchName: 'main',
+      skipUploadReason: ''
+    });
   });
 });
 

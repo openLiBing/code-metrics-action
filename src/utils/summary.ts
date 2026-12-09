@@ -11,7 +11,7 @@ const SUMMARY_TEXT = {
     scanTableHeader: '| 扫描信息 | 扫描值 |',
     labels: {
       repo: '仓库',
-      branch: '分支',
+      branch: '目标引用',
       commit: '提交',
       pipeline: '流水线',
       finishedAt: '扫描完成时间'
@@ -34,7 +34,7 @@ const SUMMARY_TEXT = {
     scanTableHeader: '| Scan Info | Value |',
     labels: {
       repo: 'Repository',
-      branch: 'Branch',
+      branch: 'Ref',
       commit: 'Commit',
       pipeline: 'Pipeline',
       finishedAt: 'Scan Completed At'

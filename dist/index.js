@@ -58796,7 +58796,7 @@ const os = __nccwpck_require__(857);
 const { execSync, execFile, execFileSync } = __nccwpck_require__(5317);
 const { sanitize } = __nccwpck_require__(3262);
 const { normalizePathInput, resolveSourceDir, extractCleanGitUrl, isFullGitUrl, isValidRepoShortName, isWithinWorkspace, resolveGitUrl, resolveRefFromGit, shouldAllowDetachedInference, deriveCommitId } = __nccwpck_require__(3316);
-const { isSafeRef, classifyRef, buildUnsupportedRefMessage } = __nccwpck_require__(8626);
+const { planRefAttribution, stripRemotePrefix, buildUnsupportedRefMessage } = __nccwpck_require__(8626);
 const { IS_GITHUB, ciEnv, resolveCiBranch, resolveRepoUrlFromEnv, setCiOutput } = __nccwpck_require__(42);
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 const summary_1 = __nccwpck_require__(8633);
@@ -58891,7 +58891,8 @@ async function run() {
         // 缺省即推断：单仓自扫沿用 v1.0.6 行为（tag 归因不受影响，短 sha 归因仅多仓/目标仓模式启用）
         // repository：目标仓标识（完整 .git URL 或 owner/name 短写）。非空时作为上报 gitUrl（短写拼 host 成完整 URL）
         const repositoryInput = getInput('repository').trim();
-        // ref：目标仓引用（分支 / tag / commitId 三形态）。非空时优先于 git 推断链与平台分支兜底
+        // ref：目标仓引用（v1.0.7 修正后只支持分支名）。非空时优先于 git 推断链与平台分支兜底；
+        // tag / commitId 仍可检出扫描，但跳过上报（warning 提示）
         const refInput = getInput('ref').trim();
         // path：显式扫描根目录（'./' 与 '.' 归一化为未提供，见 multiRepo.ts 说明）
         const pathInput = normalizePathInput(getInput('path'));
@@ -59058,42 +59059,39 @@ async function run() {
         // 服务端按分支登记扫描记录，tag / commitId 无法准确归因（同一提交常位于多个分支），
         // 因此 tag / commitId 仍然执行扫描并输出结果，但跳过上报，用 warning 告知用户。
         let skipUploadReason = '';
-        // 本地探测 ref 形态（不触网）：先看 tag，再看本地/远程跟踪分支；无 .git 时无法探测，按分支处理（best effort）
-        const probeRef = (value) => {
+        // 本地 ref 清单（一次 for-each-ref，不触网）：本地分支 + 任意 remote 的跟踪分支 + tag 短名。
+        // 无 .git 或 git 命令失败时返回 null，ref 形态按分支 best effort 处理（后续 HEAD 自检兜底）。
+        const readRefInventory = () => {
             if (!gitRoot) {
-                return { tagExists: false, branchExists: true };
+                return null;
             }
-            const refExists = (spec) => {
-                try {
-                    execFileSync('git', ['show-ref', '--verify', '--quiet', spec], { cwd: gitCwd, stdio: 'ignore' });
-                    return true;
+            try {
+                const out = execFileSync('git', ['for-each-ref', '--format=%(refname)', 'refs/heads/', 'refs/remotes/', 'refs/tags/'], { cwd: gitCwd, encoding: 'utf8' });
+                const branches = [];
+                const tags = [];
+                for (const line of out.split('\n')) {
+                    const name = line.trim();
+                    if (!name) {
+                        continue;
+                    }
+                    if (name.startsWith('refs/tags/')) {
+                        tags.push(name.slice('refs/tags/'.length));
+                    }
+                    else {
+                        branches.push(stripRemotePrefix(name));
+                    }
                 }
-                catch (e) {
-                    return false;
-                }
-            };
-            const branchExists = refExists(`refs/heads/${value}`) ||
-                refExists(`refs/remotes/origin/${value}`) ||
-                refExists(`refs/remotes/upstream/${value}`);
-            return { tagExists: refExists(`refs/tags/${value}`), branchExists };
+                return { branches: branches, tags: tags };
+            }
+            catch (e) {
+                core.warning(`读取本地 ref 清单失败，ref 形态按分支 best effort 处理: ${sanitize(e && e.message)}`);
+                return null;
+            }
         };
         if (refInput) {
-            if (!isSafeRef(refInput)) {
-                core.warning(`ref=${sanitize(refInput)} 不是合法的 git 分支名（含非法字符），本次仅执行扫描，跳过上报`);
-                skipUploadReason = `ref=${sanitize(refInput)} 不是合法的 git 分支名，本次仅执行扫描并输出结果，跳过上报`;
-                branchName = ciBranch || '';
-            }
-            else {
-                const kind = classifyRef(refInput, probeRef(refInput));
-                if (kind === 'branch') {
-                    branchName = refInput;
-                }
-                else {
-                    skipUploadReason = buildUnsupportedRefMessage(refInput, kind);
-                    // 展示层保留用户传入的 ref（tag/commitId 原样显示，便于在流水线输出中对照）
-                    branchName = refInput;
-                }
-            }
+            const plan = planRefAttribution(refInput, readRefInventory(), ciBranch);
+            branchName = plan.branchName;
+            skipUploadReason = plan.skipUploadReason;
         }
         else if (gitRoot && branchName && (branchName === tagName || (shortSha && branchName === shortSha))) {
             // 未显式传 ref，但检出的是 tag / 短 sha（detached HEAD）：同样无法按分支上报，仅扫描并输出
@@ -59107,6 +59105,22 @@ async function run() {
             }
             catch (e) {
                 core.warning(`获取扫描根 HEAD 失败，commitId 回落平台触发 sha: ${sanitize(e && e.message)}`);
+            }
+        }
+        // 归因自检：ref 指向的提交与实际扫描 HEAD 不一致时，说明检出内容与声明 ref 不符
+        // （checkout 未生效 / path 指向错仓 / 检出后被覆盖）。不阻断扫描但必须可观测
+        if (refInput && gitRoot && targetHeadSha) {
+            try {
+                const resolved = execFileSync('git', ['rev-parse', '--verify', '--quiet', `${refInput}^{commit}`], {
+                    cwd: gitCwd,
+                    encoding: 'utf8'
+                }).trim();
+                if (resolved && resolved !== targetHeadSha) {
+                    core.warning(`ref=${sanitize(refInput)} 指向的提交 ${sanitize(resolved)} 与扫描根 HEAD ${sanitize(targetHeadSha)} 不一致，commitId 以扫描根为准（请确认 checkout 的 ref 与 path 是否指向目标仓）`);
+                }
+            }
+            catch (e) {
+                // ref 无法解析到提交（浅克隆未取到该 ref 等）：不重复告警，形态判定已覆盖
             }
         }
         // tag / commitId / 非法 ref：warning 告知用户「可扫描但不上报」，不阻断扫描过程
@@ -59232,7 +59246,7 @@ async function run() {
             skipUpload: Boolean(skipUploadReason),
             gitUrl: gitUrl,
             // 分支名可能来自远端 for-each-ref（外部可控）：上报前去不可见/双向字符与凭证
-            branchName: sanitize(branchName),
+            branchName: sanitize(skipUploadReason ? `${branchName}${IS_GITHUB ? ' (not uploaded)' : '（未上报）'}` : branchName),
             pipelineRunId: pipelineRunId,
             runNumber: runNumber,
             commitId: commitId,
@@ -59251,7 +59265,7 @@ async function run() {
         // tag / commitId 跳过上报时给固定提示，避免复用「上报失败」文案造成误解
         const detailLink = skipUploadReason ? '' : sanitize(result.uploadInfo?.detailLink || '');
         const detailTip = skipUploadReason
-            ? '本次未上报：ref 为 tag 或 commitId（服务端按分支登记记录），已输出扫描结果'
+            ? `本次未上报：${skipUploadReason.replace(/^ref=[^ ]+ /, '')}`
             : sanitize(result.uploadInfo?.tip || '');
         if (detailLink) {
             core.info(`${DETAIL_LINK_LABEL}: ${detailLink}`);
@@ -59281,7 +59295,7 @@ async function run() {
         // GitHub 平台摘要固定输出全英文，GitCode 保持原有中文文案
         appendStepSummary((0, summary_1.buildSummaryMarkdown)({
             gitUrl: sanitize(gitUrl),
-            branchName: sanitize(branchName),
+            branchName: sanitize(skipUploadReason ? `${branchName}（未上报）` : branchName),
             commitId,
             pipelineRunId,
             runNumber,
@@ -60692,7 +60706,7 @@ const path = __nccwpck_require__(6928);
  * 三个 action 输入（v1.0.7，命名与 checkout 插件参数一致，全部 optional）：
  * - repository：目标仓标识两种形态——完整 .git URL（GitCode 形态）或 owner/name 短写（GitHub checkout 同口径）。
  *               非空时作为上报 gitUrl（短写按扫描根 git remote 的 host 拼完整 URL）；缺省从 git remote 推断。
- * - ref       ：目标仓引用（分支 / tag / commitId 三形态，与 checkout ref 语义对齐）。
+ * - ref       ：目标仓引用（只支持分支名；tag / commitId 可检出但不支持上报，与 checkout ref 语义对齐）。
  *               非空时上报 branchName 使用该值；缺省走 分支→tag→短sha→平台分支 推断链。
  * - path      ：源码扫描根目录（相对 workspace）。缺省 './'（与 checkout path 缺省落工作区根对齐）。
  */
@@ -60923,7 +60937,7 @@ module.exports = {
  * 本模块只放纯函数（不执行 git），git 探测留在入口（src/main.ts），便于单测覆盖判定逻辑。
  */
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.buildUnsupportedRefMessage = exports.classifyRef = exports.isCommitSha = exports.isSafeRef = void 0;
+exports.planRefAttribution = exports.buildUnsupportedRefMessage = exports.classifyRef = exports.stripRemotePrefix = exports.isCommitSha = exports.isSafeRef = void 0;
 /** 单段 refname 长度上限（文件系统 NAME_MAX；git 本身不限制 refname 总长）。 */
 const MAX_REF_SEGMENT_LEN = 255;
 /**
@@ -60978,23 +60992,47 @@ function isCommitSha(ref) {
 }
 exports.isCommitSha = isCommitSha;
 /**
- * 判定 ref 形态：tag > commit > 分支 > 未知。
- * tag 优先：同名 tag/分支时 git 检出本身也有歧义（需 refs/ 全名消歧），按 tag 处理即跳过上报，宁可不报也不错挂分支。
- * 未知（本地查不到分支/标签）按不支持处理，避免把拼错的 ref 当成合法分支上报。
+ * 把 ref 归一到短名：`refs/heads/x`、`refs/remotes/<remote>/x`、`origin/x`、`upstream/x` 都归一为 `x`。
+ * 只剥一层远程名（`refs/remotes/origin/feature/a` → `feature/a`），避免误伤含 `/` 的分支名。
  */
-function classifyRef(ref, probe) {
-    if (!isSafeRef(ref))
-        return 'unknown';
-    if (probe.tagExists)
-        return 'tag';
-    if (isCommitSha(ref))
+function stripRemotePrefix(ref) {
+    const value = String(ref || '').trim();
+    if (value.startsWith('refs/heads/')) {
+        return value.slice('refs/heads/'.length);
+    }
+    if (value.startsWith('refs/remotes/')) {
+        const rest = value.slice('refs/remotes/'.length);
+        const slash = rest.indexOf('/');
+        return slash >= 0 ? rest.slice(slash + 1) : rest;
+    }
+    const remoteMatch = /^(?:origin|upstream)\/(.+)$/.exec(value);
+    return remoteMatch ? remoteMatch[1] : value;
+}
+exports.stripRemotePrefix = stripRemotePrefix;
+/**
+ * 判定 ref 形态：commit > 分支 > tag > 未知。
+ * - 完整 40 位 sha 直接判定，不依赖本地清单；
+ * - 分支优先于同名 tag：本版只支持分支名，同名时按分支处理才符合用户意图；
+ * - 清单为 null（无 .git、探测失败）时按分支 best effort，交由后续扫描与 HEAD 校验兜底；
+ * - 本地查不到的一律 unknown（拼错的 ref 不能当合法分支上报）。
+ */
+function classifyRef(ref, inventory) {
+    const value = String(ref || '').trim();
+    if (!isSafeRef(value))
+        return 'illegal';
+    if (isCommitSha(value))
         return 'commit';
-    if (probe.branchExists)
+    if (!inventory)
         return 'branch';
+    const name = stripRemotePrefix(value);
+    if (inventory.branches.indexOf(name) >= 0)
+        return 'branch';
+    if (inventory.tags.indexOf(name) >= 0)
+        return 'tag';
     return 'unknown';
 }
 exports.classifyRef = classifyRef;
-/** 上报前给用户的统一提示（tag / commitId 不支持上报，仅扫描）。 */
+/** 上报前给用户的统一提示（tag / commitId / 未知 ref 不支持上报，仅扫描）。 */
 function buildUnsupportedRefMessage(ref, kind) {
     const safeRef = String(ref || '').replace(/[\r\n\t]/g, ' ');
     if (kind === 'tag') {
@@ -61005,10 +61043,29 @@ function buildUnsupportedRefMessage(ref, kind) {
         return (`ref=${safeRef} 是 commitId。commitId 无法上传到 openLiBing 平台（服务端按分支登记扫描记录），` +
             '本次仅执行扫描并输出结果，跳过上报；如需上报请改用分支名');
     }
-    return (`ref=${safeRef} 既不是本地可识别的分支，也不是 tag/commitId。` +
+    if (kind === 'illegal') {
+        return `ref=${safeRef} 不是合法的 git 分支名（含非法字符），本次仅执行扫描并输出结果，跳过上报`;
+    }
+    return (`ref=${safeRef} 在本地未找到对应分支（也不是 tag/commitId）。` +
         '为避免把数据挂到错误分支，本次仅执行扫描并输出结果，跳过上报；请确认 ref 为分支名');
 }
 exports.buildUnsupportedRefMessage = buildUnsupportedRefMessage;
+/**
+ * 依据显式 ref 生成归因计划。
+ * 分支：上报剥远程前缀后的短名；tag/commit/未知/非法：保留用户原值展示，并给出跳过上报原因。
+ */
+function planRefAttribution(refInput, inventory, ciBranch) {
+    const value = String(refInput || '').trim();
+    if (!value) {
+        return { branchName: ciBranch || '', skipUploadReason: '' };
+    }
+    const kind = classifyRef(value, inventory);
+    if (kind === 'branch') {
+        return { branchName: stripRemotePrefix(value), skipUploadReason: '' };
+    }
+    return { branchName: value, skipUploadReason: buildUnsupportedRefMessage(value, kind) };
+}
+exports.planRefAttribution = planRefAttribution;
 
 
 /***/ }),
@@ -61222,7 +61279,7 @@ const SUMMARY_TEXT = {
         scanTableHeader: '| 扫描信息 | 扫描值 |',
         labels: {
             repo: '仓库',
-            branch: '分支',
+            branch: '目标引用',
             commit: '提交',
             pipeline: '流水线',
             finishedAt: '扫描完成时间'
@@ -61245,7 +61302,7 @@ const SUMMARY_TEXT = {
         scanTableHeader: '| Scan Info | Value |',
         labels: {
             repo: 'Repository',
-            branch: 'Branch',
+            branch: 'Ref',
             commit: 'Commit',
             pipeline: 'Pipeline',
             finishedAt: 'Scan Completed At'

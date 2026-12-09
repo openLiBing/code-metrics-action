@@ -70,29 +70,53 @@ function isCommitSha(ref: string): boolean {
   return FULL_COMMIT_SHA_RE.test(String(ref || '').trim());
 }
 
-export type RefKind = 'branch' | 'tag' | 'commit' | 'unknown';
+/** 本地 ref 清单（入口一次性用 for-each-ref 读出，零网络）。 */
+export interface RefInventory {
+  /** 本地分支与远程跟踪分支短名（已剥 `refs/heads/`、`refs/remotes/<remote>/`） */
+  branches: string[];
+  /** tag 短名（已剥 `refs/tags/`） */
+  tags: string[];
+}
 
-export interface RefProbe {
-  /** `refs/tags/<ref>` 是否存在 */
-  tagExists: boolean;
-  /** 本地分支或远程跟踪分支是否存在（refs/heads/<ref> 或 refs/remotes/<remote>/<ref>） */
-  branchExists: boolean;
+export type RefKind = 'branch' | 'tag' | 'commit' | 'unknown' | 'illegal';
+
+/**
+ * 把 ref 归一到短名：`refs/heads/x`、`refs/remotes/<remote>/x`、`origin/x`、`upstream/x` 都归一为 `x`。
+ * 只剥一层远程名（`refs/remotes/origin/feature/a` → `feature/a`），避免误伤含 `/` 的分支名。
+ */
+function stripRemotePrefix(ref: string): string {
+  const value = String(ref || '').trim();
+  if (value.startsWith('refs/heads/')) {
+    return value.slice('refs/heads/'.length);
+  }
+  if (value.startsWith('refs/remotes/')) {
+    const rest = value.slice('refs/remotes/'.length);
+    const slash = rest.indexOf('/');
+    return slash >= 0 ? rest.slice(slash + 1) : rest;
+  }
+  const remoteMatch = /^(?:origin|upstream)\/(.+)$/.exec(value);
+  return remoteMatch ? remoteMatch[1] : value;
 }
 
 /**
- * 判定 ref 形态：tag > commit > 分支 > 未知。
- * tag 优先：同名 tag/分支时 git 检出本身也有歧义（需 refs/ 全名消歧），按 tag 处理即跳过上报，宁可不报也不错挂分支。
- * 未知（本地查不到分支/标签）按不支持处理，避免把拼错的 ref 当成合法分支上报。
+ * 判定 ref 形态：commit > 分支 > tag > 未知。
+ * - 完整 40 位 sha 直接判定，不依赖本地清单；
+ * - 分支优先于同名 tag：本版只支持分支名，同名时按分支处理才符合用户意图；
+ * - 清单为 null（无 .git、探测失败）时按分支 best effort，交由后续扫描与 HEAD 校验兜底；
+ * - 本地查不到的一律 unknown（拼错的 ref 不能当合法分支上报）。
  */
-function classifyRef(ref: string, probe: RefProbe): RefKind {
-  if (!isSafeRef(ref)) return 'unknown';
-  if (probe.tagExists) return 'tag';
-  if (isCommitSha(ref)) return 'commit';
-  if (probe.branchExists) return 'branch';
+function classifyRef(ref: string, inventory: RefInventory | null): RefKind {
+  const value = String(ref || '').trim();
+  if (!isSafeRef(value)) return 'illegal';
+  if (isCommitSha(value)) return 'commit';
+  if (!inventory) return 'branch';
+  const name = stripRemotePrefix(value);
+  if (inventory.branches.indexOf(name) >= 0) return 'branch';
+  if (inventory.tags.indexOf(name) >= 0) return 'tag';
   return 'unknown';
 }
 
-/** 上报前给用户的统一提示（tag / commitId 不支持上报，仅扫描）。 */
+/** 上报前给用户的统一提示（tag / commitId / 未知 ref 不支持上报，仅扫描）。 */
 function buildUnsupportedRefMessage(ref: string, kind: RefKind): string {
   const safeRef = String(ref || '').replace(/[\r\n\t]/g, ' ');
   if (kind === 'tag') {
@@ -107,11 +131,36 @@ function buildUnsupportedRefMessage(ref: string, kind: RefKind): string {
       '本次仅执行扫描并输出结果，跳过上报；如需上报请改用分支名'
     );
   }
+  if (kind === 'illegal') {
+    return `ref=${safeRef} 不是合法的 git 分支名（含非法字符），本次仅执行扫描并输出结果，跳过上报`;
+  }
   return (
-    `ref=${safeRef} 既不是本地可识别的分支，也不是 tag/commitId。` +
+    `ref=${safeRef} 在本地未找到对应分支（也不是 tag/commitId）。` +
     '为避免把数据挂到错误分支，本次仅执行扫描并输出结果，跳过上报；请确认 ref 为分支名'
   );
 }
 
-export { isSafeRef, isCommitSha, classifyRef, buildUnsupportedRefMessage };
+/** ref 归因计划：上报用的分支名 + 跳过上报的原因（空串表示正常上报）。 */
+export interface RefPlan {
+  branchName: string;
+  skipUploadReason: string;
+}
+
+/**
+ * 依据显式 ref 生成归因计划。
+ * 分支：上报剥远程前缀后的短名；tag/commit/未知/非法：保留用户原值展示，并给出跳过上报原因。
+ */
+function planRefAttribution(refInput: string, inventory: RefInventory | null, ciBranch: string): RefPlan {
+  const value = String(refInput || '').trim();
+  if (!value) {
+    return { branchName: ciBranch || '', skipUploadReason: '' };
+  }
+  const kind = classifyRef(value, inventory);
+  if (kind === 'branch') {
+    return { branchName: stripRemotePrefix(value), skipUploadReason: '' };
+  }
+  return { branchName: value, skipUploadReason: buildUnsupportedRefMessage(value, kind) };
+}
+
+export { isSafeRef, isCommitSha, stripRemotePrefix, classifyRef, buildUnsupportedRefMessage, planRefAttribution };
 export {};

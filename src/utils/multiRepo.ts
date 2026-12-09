@@ -6,7 +6,7 @@ const path = require('path');
  * 三个 action 输入（v1.0.7，命名与 checkout 插件参数一致，全部 optional）：
  * - repository：目标仓标识两种形态——完整 .git URL（GitCode 形态）或 owner/name 短写（GitHub checkout 同口径）。
  *               非空时作为上报 gitUrl（短写按扫描根 git remote 的 host 拼完整 URL）；缺省从 git remote 推断。
- * - ref       ：目标仓引用（分支 / tag / commitId 三形态，与 checkout ref 语义对齐）。
+ * - ref       ：目标仓引用（只支持分支名；tag / commitId 可检出但不支持上报，与 checkout ref 语义对齐）。
  *               非空时上报 branchName 使用该值；缺省走 分支→tag→短sha→平台分支 推断链。
  * - path      ：源码扫描根目录（相对 workspace）。缺省 './'（与 checkout path 缺省落工作区根对齐）。
  */
