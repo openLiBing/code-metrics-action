@@ -186,4 +186,30 @@ test('upload AK/SK 模式走 OBS 中转并单次 report 元数据', async () => 
   }
 });
 
+test('上报文件序列化失败时返回明确错误（不再抛 RangeError: Invalid string length）', async () => {
+  const uploader = new CoderepoUploader({
+    coderepoUrl: 'https://apig.example.com',
+    useOidc: false,
+    apigAppKey: 'test-ak',
+    apigAppSecret: 'test-sk',
+    obsAk: 'obs-ak',
+    obsSk: 'obs-sk'
+  });
+  const result = await uploader.upload(
+    { fileDetails: [{ filePath: 'a.js', big: BigInt(1) }], totalLines: 1 },
+    {
+      gitUrl: 'https://gitcode.com/owner/repo.git',
+      branchName: 'master',
+      pipelineRunId: 'run-2',
+      commitId: 'abc123',
+      startTime: '2026-11-20 10:00:00',
+      endTime: '2026-11-20 10:00:05'
+    }
+  );
+  expect(result.success).toBe(false);
+  expect(result.error).toMatch(/写上报文件失败/);
+  // 序列化失败时不应继续走 OBS 上传
+  expect(ObsClient).not.toHaveBeenCalled();
+});
+
 export {};
