@@ -97,6 +97,70 @@ test('scan 异常时仍上报错误报告（uploader 启用）', async () => {
   }
 });
 
+test('错误上报文件序列化失败时记录日志（不静默丢失）', async () => {
+  const os = require('os');
+  const fs = require('fs');
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scan-fail-log-'));
+  try {
+    const scanner = new MetricsScanner({
+      sourceDir: tempDir,
+      detectors: { sloc: { enabled: false }, lizard: { enabled: false }, duplication: { enabled: false } },
+      uploader: { enabled: true }
+    });
+    // upload 对写盘失败走返回值（不 throw），错误上报路径必须消费它并记日志
+    // 返回值路径同样必须脱敏：多行 error 不得把伪造日志行注进日志
+    scanner.uploader = {
+      upload: jestRef.fn(async () => ({
+        success: false,
+        error: '写上报文件失败: disk full\n2026-01-01 INFO 伪造日志行'
+      }))
+    };
+    const errorSpy = jestRef.spyOn(scanner.logger, 'error').mockImplementation(() => {});
+    try {
+      await expect(scanner.scan({ output: tempDir, upload: true })).rejects.toThrow();
+      const messages = errorSpy.mock.calls.map((call: any[]) => String(call[0]));
+      const line = messages.find((m: string) => m.startsWith('Failed to upload error report:'));
+      expect(line).toContain('写上报文件失败: disk full 2026-01-01 INFO 伪造日志行');
+      expect(line).not.toContain('\n');
+    } finally {
+      errorSpy.mockRestore();
+    }
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('错误上报抛异常时记录脱敏日志（不静默、不把多行注入日志）', async () => {
+  const os = require('os');
+  const fs = require('fs');
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scan-fail-throw-'));
+  try {
+    const scanner = new MetricsScanner({
+      sourceDir: tempDir,
+      detectors: { sloc: { enabled: false }, lizard: { enabled: false }, duplication: { enabled: false } },
+      uploader: { enabled: true }
+    });
+    // 上传器直接 throw（如网络异常）：错误上报分支必须消费异常并落一条单行日志
+    scanner.uploader = {
+      upload: jestRef.fn(async () => {
+        throw new Error('network down\nsecond line');
+      })
+    };
+    const errorSpy = jestRef.spyOn(scanner.logger, 'error').mockImplementation(() => {});
+    try {
+      await expect(scanner.scan({ output: tempDir, upload: true })).rejects.toThrow();
+      const messages = errorSpy.mock.calls.map((call: any[]) => String(call[0]));
+      const line = messages.find((m: string) => m.startsWith('Failed to upload error report:'));
+      expect(line).toContain('network down second line');
+      expect(line).not.toContain('\n');
+    } finally {
+      errorSpy.mockRestore();
+    }
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
 test('skipUpload=true 时 scan 异常也不上报（仅抛错）', async () => {
   const os = require('os');
   const fs = require('fs');

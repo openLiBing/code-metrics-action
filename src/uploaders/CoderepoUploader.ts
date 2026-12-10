@@ -8,6 +8,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { sanitize } = require('../utils/sanitize');
+const { writeJsonStream } = require('../utils/jsonWriter');
 
 // 上报接口路径前缀：新旧网关接口与认证方式一一对应
 // - OIDC 联邦认证（新）：workflow 声明 permissions: id-token: write 时启用
@@ -398,7 +399,16 @@ class CoderepoUploader {
     // 随机文件名（crypto.randomUUID，不可预测）+ 0600 权限（同机其他账户/进程不可读）
     // （Ref #50 #42：原毫秒时间戳文件名可预测、默认权限 644 可读）
     const tmpFile = path.join(os.tmpdir(), `code-metrics-${crypto.randomUUID()}.json`);
-    fs.writeFileSync(tmpFile, JSON.stringify(fullPayload), { encoding: 'utf8', mode: 0o600 });
+    try {
+      // 流式写盘：上报文件可达数百 MB，整包 JSON.stringify 会撞 V8 单字符串上限，
+      // 抛 RangeError: Invalid string length 导致 scan 失败（Issue #91 现场）
+      const payloadBytes = await writeJsonStream(tmpFile, fullPayload);
+      console.log(`[upload] payload file written: ${payloadBytes} bytes`);
+    } catch (e: any) {
+      // 半截文件由 writeJsonStream 自行清理（它只在确实创建了该文件时才删）；
+      // 这里不再重复 unlink，避免把既有同名文件误删，也不再产生误导性的 ENOENT 告警
+      return { success: false, error: `写上报文件失败: ${e.message}` };
+    }
 
     const objectKey = this.buildObjectKey(options);
     try {

@@ -246,7 +246,9 @@ class MetricsScanner {
       return result;
 
     } catch (error: any) {
-      this.logger.error(`Scan failed: ${error.message}`);
+      // error.message 可能来自被扫描仓（lizard 等子进程 stderr），必须脱敏后再落日志；
+      // 下面的 Stack head 刻意保留多行，不套 sanitize（否则换行会被折叠成单行）
+      this.logger.error(`Scan failed: ${sanitize(error.message)}`);
       if (error && error.stack) {
         // 输出堆栈头部，辅助定位是哪个 JSON.stringify / 哪个阶段抛错
         this.logger.error(`Stack head: ${error.stack.split('\n').slice(0, 12).join('\n')}`);
@@ -256,7 +258,7 @@ class MetricsScanner {
       if (!options.skipUpload && (options.upload || this.config.uploader?.enabled)) {
         const endTimeFormatted = formatDateTime(new Date());
         try {
-          await this.uploader.upload({}, {
+          const errorReport = await this.uploader.upload({}, {
             gitUrl: options.gitUrl,
             branchName: options.branchName,
             pipelineRunId: options.pipelineRunId,
@@ -268,8 +270,13 @@ class MetricsScanner {
             status: 1,
             errorMessage: error.message
           });
+          // upload 对「序列化/写盘失败」走返回值而非 throw，这里必须消费返回值，
+          // 否则错误上报失败会静默丢失（可观测性回归）
+          if (errorReport && errorReport.success === false && errorReport.error) {
+            this.logger.error(`Failed to upload error report: ${sanitize(errorReport.error)}`);
+          }
         } catch (uploadError: any) {
-          this.logger.error(`Failed to upload error report: ${uploadError.message}`);
+          this.logger.error(`Failed to upload error report: ${sanitize(uploadError.message)}`);
         }
       }
 
