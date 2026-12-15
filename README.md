@@ -73,7 +73,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: code-metrics-scan
-        uses: openlibing/code-metrics-action@v1.0.7
+        uses: openlibing/code-metrics-action@v1.1.0
         with:
           # 可选：排除指定目录/文件，不传 exclude-dirs 时除内置排除目录外默认全量扫描
           # exclude-dirs: "node_modules,target,dist,.git,.github,.mvn"
@@ -112,7 +112,7 @@ jobs:
         uses: checkout
 
       - name: code-metrics-scan
-        uses: openlibing/code-metrics-action@v1.0.7
+        uses: openlibing/code-metrics-action@v1.1.0
         with:
           # 可选：排除指定目录/文件，不传 exclude-dirs 时除内置排除目录外默认全量扫描
           # exclude-dirs: "node_modules,target,dist,.git,.gitcode,.mvn,.trae,vendor"
@@ -122,9 +122,9 @@ jobs:
           # allowed-extensions: ".c,.cpp,.h"
 ```
 
-## 统一 CI 仓多仓批量模式（v1.0.7+）
+## 统一 CI 仓多仓批量模式（v1.1.0+）
 
-除单仓模式（在目标仓自身配置 workflow）外，v1.0.7 起支持**统一 CI 仓**：在一个 CI 仓配置一条流水线，通过 `strategy.matrix` 并发扫描多个目标仓并准确上报——每个 job 的上报数据归因到该 job 扫描的**目标仓**，而非 CI 仓。
+除单仓模式（在目标仓自身配置 workflow）外，v1.1.0 起支持**统一 CI 仓**：在一个 CI 仓配置一条流水线，通过 `strategy.matrix` 并发扫描多个目标仓并准确上报——每个 job 的上报数据归因到该 job 扫描的**目标仓**，而非 CI 仓。
 
 三个新增输入全部可选，缺省时单仓自扫行为不变；多仓场景优先从扫描根 git 元数据推断归因：
 
@@ -164,7 +164,7 @@ jobs:
             repository: ${{ matrix.repository }}
             ref: ${{ matrix.ref }}
         - name: code-metrics-scan
-          uses: openlibing/code-metrics-action@v1.0.7
+          uses: openlibing/code-metrics-action@v1.1.0
           # 插件输入全缺省：gitUrl / branchName / commitId 从扫描根 git 元数据推断即目标仓
   ```
 
@@ -198,7 +198,7 @@ jobs:
             repository: ${{ matrix.repository }}
             ref: ${{ matrix.ref }}
         - name: code-metrics-scan
-          uses: openlibing/code-metrics-action@v1.0.7
+          uses: openlibing/code-metrics-action@v1.1.0
           # 插件输入全缺省：gitUrl / branchName / commitId 从扫描根 git 元数据推断即目标仓
   ```
 
@@ -244,7 +244,7 @@ jobs:
             ref: ${{ matrix.ref }}
             # path 不写 → 落工作区根 ./
         - name: code-metrics-scan
-          uses: openlibing/code-metrics-action@v1.0.7
+          uses: openlibing/code-metrics-action@v1.1.0
           # 插件输入全缺省：gitUrl / branchName / commitId 从扫描根 git 元数据推断即目标仓（与 GitCode 版一致）
   ```
 
