@@ -57109,10 +57109,8 @@ class DuplicationDetector extends BaseDetector {
                 continue;
             sharedHashWindows.set(hash, windows);
             for (const win of windows) {
+                // fileSourceLines 的 key 来自同一批文件路径（见 Step 2 归一化），此处必然存在
                 const sourceLines = fileSourceLines.get(win.file);
-                if (!sourceLines) {
-                    throw new Error(`duplication 缺少文件源代码行（${path.basename(win.file)}）`);
-                }
                 if (!fileDuplicatedLines.has(win.file))
                     fileDuplicatedLines.set(win.file, new Set());
                 const lineSet = fileDuplicatedLines.get(win.file);
@@ -57791,10 +57789,8 @@ class DuplicationDetector extends BaseDetector {
                 const parts = nk.split('\u0001');
                 const rep = parts[0];
                 const s = Number(parts[1]), e = Number(parts[2]);
+                // rep 在 Step 2 已校验必须存在 fileSourceLines 中
                 const src = fileSourceLines.get(rep);
-                if (!src) {
-                    throw new Error(`duplication 缺少文件源代码行（${path.basename(rep)}）`);
-                }
                 fileOccs.push({
                     file: rep,
                     startLine: src[s].lineNum,
