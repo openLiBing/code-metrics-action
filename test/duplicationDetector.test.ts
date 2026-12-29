@@ -202,6 +202,12 @@ test('detect 全流程：跨文件 10+ 行相同代码计为重复并产出块�
     };
 
     const detector = new DuplicationDetector({});
+    // 测试环境不执行 scc 二进制：按 scc 口径注入每文件重复有效行数（a/b 各 12 行）
+    detector.countDuplicatedLinesWithScc = () =>
+      new Map([
+        ['a.js', 12],
+        ['b.js', 12]
+      ]);
     const result = await detector.detect(tempDir, slocResult);
 
     // a/b 各 12 行全部重复：duplicatedLines=24，总重复率 24/27
@@ -249,6 +255,31 @@ test('detect 在无重复内容时返回全零结果', async () => {
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
+});
+
+test('detectWithLineLevel 缺少文件源代码行映射时抛错（不再静默跳过该文件）', () => {
+  const detector = new DuplicationDetector({});
+  expect(() => detector.detectWithLineLevel(['/tmp/a.js'], new Map())).toThrow(
+    'duplication 缺少文件源代码行映射（a.js）'
+  );
+});
+
+test('calculateFileDetailsFromLines 缺少文件源代码行映射时抛错', () => {
+  const detector = new DuplicationDetector({});
+  expect(() => detector.calculateFileDetailsFromLines(
+    new Map([['/tmp/a.js', new Set([1])]]),
+    new Map(),
+    ['/tmp'],
+    new Map(),
+    new Map()
+  )).toThrow('duplication 缺少文件源代码行映射（a.js）');
+});
+
+test('extractBlockContent 缺少重复块原文内容时抛错（不再静默返回空串）', () => {
+  const detector = new DuplicationDetector({});
+  expect(() => detector.extractBlockContent('/tmp/a.js', 1, 2, new Map())).toThrow(
+    'duplication 缺少重复块原文内容（a.js）'
+  );
 });
 
 export {};

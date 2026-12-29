@@ -5,11 +5,11 @@ const DuplicationDetector = require('./detectors/DuplicationDetector');
 import { MetricsCalculator } from './calculators/MetricsCalculator';
 // 纯类型导入：仅编译期使用，tsc / ncc 产物中都会被完全擦除
 import type { ReportMetrics } from './calculators/MetricsCalculator';
+import { summarizeError, redactAbsolutePaths } from './utils/errorSummary';
 const CoderepoUploader = require('./uploaders/CoderepoUploader');
 const ConfigLoader = require('./config/loader');
 const Logger = require('./utils/logger');
 const FileUtils = require('./utils/fileUtils');
-import { FileCollector } from './utils/fileCollector';
 const path = require('path');
 const { sanitize } = require('./utils/sanitize');
 
@@ -113,17 +113,14 @@ class MetricsScanner {
       path.isAbsolute(src) ? src : path.resolve(this.workingDir, src)
     );
 
-    const previewFiles = FileCollector.collectFiles(
-      resolvedSources,
-      this.config.excludeDirs || [],
-      this.config.allowedExtensions || []
-    );
     let slocResult = {};
     let lizardResult = {};
     let duplicationResult = {};
     const status = 0;
 
     try {
+      // 数据扫描视为一个整体：任一指标探测器失败（抛错）都直接终止整个插件执行，
+      // 不再继续扫描后上报部分结果，也不吞掉失败原因
       if (this.config.detectors?.sloc?.enabled !== false) {
         this.logger.info('Running scc detector (code size)...');
         slocResult = await this.slocDetector.detect(resolvedSources);
@@ -190,7 +187,8 @@ class MetricsScanner {
         const compactResult = {
           ...result,
           fileDetails: (result.fileDetails || []).map((fd) => {
-            const { snapshotData, ...rest } = fd;
+            const rest: any = { ...fd };
+            delete rest.snapshotData;
             return rest;
           }),
           // 重复块出现位置：超长明文 content 裁剪为「头部 + 省略标记 + 尾部」，
@@ -238,8 +236,9 @@ class MetricsScanner {
             tip: uploadResult.tip || ''
           };
         } else {
-          this.logger.error(`Failed to upload metrics: ${sanitize(uploadResult.error)}`);
-          result.uploadInfo = { success: false, error: uploadResult.error };
+          // 上报失败视为整个插件执行失败：不允许"扫描完成但结果未入库"静默通过；
+          // 服务端/底层错误文本统一经 summarizeError 脱敏与路径脱敏后再抛出
+          throw new Error(`指标上报失败: ${summarizeError(uploadResult.error || '未知原因')}`);
         }
       }
 
@@ -247,29 +246,35 @@ class MetricsScanner {
 
     } catch (error: any) {
       // error.message 可能来自被扫描仓（lizard 等子进程 stderr），必须脱敏后再落日志；
-      // 下面的 Stack head 刻意保留多行，不套 sanitize（否则换行会被折叠成单行）
-      this.logger.error(`Scan failed: ${sanitize(error.message)}`);
+      // 绝对路径统一替换为基名，避免 runner 工作区路径进入日志与上报
+      this.logger.error(`Scan failed: ${redactAbsolutePaths(sanitize(error.message))}`);
       if (error && error.stack) {
         // 输出堆栈头部，辅助定位是哪个 JSON.stringify / 哪个阶段抛错
-        this.logger.error(`Stack head: ${error.stack.split('\n').slice(0, 12).join('\n')}`);
+        this.logger.error(
+          `Stack head: ${redactAbsolutePaths(sanitize(String(error.stack).split('\n').slice(0, 12).join('\n')))}`
+        );
       }
 
       // 失败时也上传报告，附带错误信息；skipUpload 时同样跳过
       if (!options.skipUpload && (options.upload || this.config.uploader?.enabled)) {
         const endTimeFormatted = formatDateTime(new Date());
         try {
-          const errorReport = await this.uploader.upload({}, {
-            gitUrl: options.gitUrl,
-            branchName: options.branchName,
-            pipelineRunId: options.pipelineRunId,
-            commitId: options.commitId,
-            runNumber: options.runNumber,
-            pipelineName: options.pipelineName,
-            startTime: startTimeFormatted,
-            endTime: endTimeFormatted,
-            status: 1,
-            errorMessage: error.message
-          });
+          // 扫描整体失败（任一指标探测器失败）时上报失败记录（仅含错误原因），便于平台区分失败扫描
+          const errorReport = await this.uploader.upload(
+            {},
+            {
+              gitUrl: options.gitUrl,
+              branchName: options.branchName,
+              pipelineRunId: options.pipelineRunId,
+              commitId: options.commitId,
+              runNumber: options.runNumber,
+              pipelineName: options.pipelineName,
+              startTime: startTimeFormatted,
+              endTime: endTimeFormatted,
+              status: 1,
+              errorMessage: summarizeError(error)
+            }
+          );
           // upload 对「序列化/写盘失败」走返回值而非 throw，这里必须消费返回值，
           // 否则错误上报失败会静默丢失（可观测性回归）
           if (errorReport && errorReport.success === false && errorReport.error) {

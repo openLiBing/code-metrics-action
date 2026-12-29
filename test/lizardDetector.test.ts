@@ -1,7 +1,7 @@
 /**
  * lizard 检测器纯逻辑单测（不执行 python3 -m lizard）。
  */
-const { test, expect } = require('@jest/globals');
+const { test, expect, jest: jestRef } = require('@jest/globals');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -92,6 +92,57 @@ test('parseTextOutput 解析 lizard 文本输出', () => {
   }
 });
 
+test('parseTextOutput 遇到 lizard 告警段后停止解析，不重复累计函数', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lizard-warn-'));
+  try {
+    const file = path.join(dir, 'a.py');
+    fs.writeFileSync(file, ['def f():', '    a = 1', ''].join('\n'));
+    const detector = new LizardDetector();
+    const line = `   2      5     10      0      20 f@1-2@${file}`;
+    const output = [
+      'NLOC CCN token PARAM length name@start-end@file',
+      line,
+      '!!!! Warnings (cyclomatic_complexity > 15) or length > 1000 or parameter_count > 100 !!!!',
+      'NLOC CCN token PARAM length name@start-end@file',
+      line
+    ].join('\n');
+
+    const result = detector.parseTextOutput(output);
+
+    expect(result.totalFunctions).toBe(1);
+    expect(result.totalCC).toBe(5);
+    expect(result.totalNloc).toBe(1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('parseTextOutput 不把含 Warnings/!!!! 的函数名或路径误判为告警段', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lizard-'));
+  try {
+    const warningDir = path.join(dir, 'Warnings!!!!');
+    fs.mkdirSync(warningDir);
+    const file = path.join(warningDir, 'a.py');
+    fs.writeFileSync(file, ['def showWarnings():', '    a = 1', '', 'def g():', '    b = 2', ''].join('\n'));
+    const detector = new LizardDetector();
+    const output = [
+      'NLOC CCN token PARAM length name@start-end@file',
+      `   2      3      8      0      12 showWarnings@1-2@${file}`,
+      `   2      4      8      0      12 g@4-5@${file}`,
+      '!!!! Warnings (cyclomatic_complexity > 15) or length > 1000 or parameter_count > 100 !!!!',
+      `   2      5      8      0      12 duplicate@1-2@${file}`
+    ].join('\n');
+
+    const result = detector.parseTextOutput(output);
+
+    expect(result.totalFunctions).toBe(2);
+    expect(result.totalCC).toBe(7);
+    expect(result.functions.map((f: any) => f.name)).toEqual(['showWarnings', 'g']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('getEmptyResult 函数总数为 0 时两个均值指标为 null', () => {
   const result = new LizardDetector().getEmptyResult();
   expect(result.totalFunctions).toBe(0);
@@ -133,7 +184,7 @@ test('detect 汇总 runLizard 结果为函数级明细与均值', async () => {
   }
 });
 
-test('detect 在函数总数为 0 时返回无数据空结果', async () => {
+test('detect 在函数总数为 0 时返回无数据空结果（均值 null）', async () => {
   const os = require('os');
   const path = require('path');
   const fs = require('fs');
@@ -141,7 +192,7 @@ test('detect 在函数总数为 0 时返回无数据空结果', async () => {
   try {
     fs.writeFileSync(path.join(tempDir, 'config.txt'), 'hello\n', 'utf8');
     const detector = new LizardDetector({});
-    // runLizard 找不到 python3/lizard 时的真实降级形态：函数总数 0
+    // lizard 正常运行但没有找到函数：函数总数 0（属于正常结果，不是失败）
     detector.runLizard = () => ({ totalFunctions: 0, totalNloc: 0, totalCC: 0, functions: [] });
     const result = await detector.detect(tempDir);
     // 均值指标无数据返回 null，而不是误报为 0
@@ -151,6 +202,110 @@ test('detect 在函数总数为 0 时返回无数据空结果', async () => {
     expect(result.fileDetails).toEqual([]);
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('detect 在 runLizard 抛错时直接抛出带原因摘要的错误（不再返回全 0 或 failed 状态）', async () => {
+  const os = require('os');
+  const path = require('path');
+  const fs = require('fs');
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lizard-failed-'));
+  try {
+    fs.writeFileSync(path.join(tempDir, 'a.js'), 'function f1() {}\n', 'utf8');
+    const detector = new LizardDetector({});
+    // 模拟 /usr/bin/python3: No module named lizard：命令回显是噪音行，摘要只保留关键行
+    detector.runLizard = () => {
+      throw new Error(
+        'Command failed: python3 -m lizard -f /tmp/lizard_input.txt --csv\n/usr/bin/python3: No module named lizard'
+      );
+    };
+    await expect(detector.detect(tempDir)).rejects.toThrow(
+      'lizard 扫描失败: /usr/bin/python3: No module named lizard'
+    );
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('getEmptyResult 的指标形态：均值 null、复杂度总量为 0', () => {
+  const detector = new LizardDetector({});
+  const empty = detector.getEmptyResult();
+  expect(empty.totalFunctions).toBe(0);
+  expect(empty.averageFunctionLoc).toBeNull();
+  expect(empty.averageCyclomaticComplexity).toBeNull();
+  expect(empty.totalCyclomaticComplexity).toBe(0);
+  expect(empty.cyclomaticComplexityPerFile).toBe(0);
+});
+
+test('calculateMetricsFromLizard 在输出缺少 functions 字段时抛错', () => {
+  const detector = new LizardDetector();
+  expect(() => detector.calculateMetricsFromLizard({})).toThrow('lizard 输出缺少 functions 字段');
+});
+
+test('calculateMetricsFromLizard 在函数缺少位置信息时抛错（不再退回 nloc-1 估算）', () => {
+  const detector = new LizardDetector();
+  expect(() => detector.calculateMetricsFromLizard({
+    functions: [{ name: 'f', cyclomatic_complexity: 1, nloc: 4 }]
+  })).toThrow('lizard 输出缺少函数位置信息（f）');
+});
+
+test('aggregateFileDetails 在函数缺少所属文件时抛错（不再静默跳过）', () => {
+  const detector = new LizardDetector();
+  expect(() => detector.aggregateFileDetails(
+    [{ name: 'f', nloc: 4, cc: 2, startLine: 1, endLine: 4, filename: '' }],
+    ['/repo']
+  )).toThrow('lizard 输出缺少函数所属文件（f）');
+});
+
+test('parseTextOutput 在源文件读取失败时抛错并提示基名', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lizard-read-fail-'));
+  try {
+    const file = path.join(dir, 'a.py');
+    fs.writeFileSync(file, 'def f():\n    return 1\n', 'utf8');
+    const originalReadFileSync = fs.readFileSync;
+    const spy = jestRef.spyOn(fs, 'readFileSync').mockImplementation(((target: any, ...rest: any[]) => {
+      if (String(target) === file) {
+        throw new Error(`ENOENT: no such file or directory, open '${file}'`);
+      }
+      return (originalReadFileSync as any)(target, ...rest);
+    }) as any);
+    try {
+      const detector = new LizardDetector();
+      const line = `   2      5     10      0      20 f@1-2@${file}`;
+      expect(() => detector.parseTextOutput(`NLOC CCN token PARAM length name@start-end@file\n${line}`))
+        .toThrow(/lizard 读取源文件失败（a\.py）: ENOENT/);
+    } finally {
+      spy.mockRestore();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('calculateMetricsFromLizard 在源文件读取失败时抛错并提示基名', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lizard-json-read-fail-'));
+  try {
+    const file = path.join(dir, 'a.py');
+    fs.writeFileSync(file, 'def f():\n    return 1\n', 'utf8');
+    const originalReadFileSync = fs.readFileSync;
+    const spy = jestRef.spyOn(fs, 'readFileSync').mockImplementation(((target: any, ...rest: any[]) => {
+      if (String(target) === file) {
+        throw new Error(`ENOENT: no such file or directory, open '${file}'`);
+      }
+      return (originalReadFileSync as any)(target, ...rest);
+    }) as any);
+    try {
+      const detector = new LizardDetector();
+      expect(() => detector.calculateMetricsFromLizard({
+        functions: [
+          { name: 'f', cyclomatic_complexity: 1, nloc: 4, start_line: 1, end_line: 2, filename: file }
+        ]
+      })).toThrow(/lizard 读取源文件失败（a\.py）: ENOENT/);
+    } finally {
+      spy.mockRestore();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

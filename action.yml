@@ -140,9 +140,9 @@ outputs:
   code-scale:
     description: "代码规模（有效代码行数）（仅 GitHub Actions 生效）"
   avg-function-loc:
-    description: "平均函数代码行数（仅 GitHub Actions 生效）"
+    description: "平均函数代码行数（仅 GitHub Actions 生效；仓内无函数时为空字符串）"
   avg-cyclomatic-complexity:
-    description: "平均圈复杂度（仅 GitHub Actions 生效）"
+    description: "平均圈复杂度（仅 GitHub Actions 生效；仓内无函数时为空字符串）"
   total-code-duplication-rate:
     description: "总代码重复率（%）（仅 GitHub Actions 生效）"
   total-file-duplication-rate:

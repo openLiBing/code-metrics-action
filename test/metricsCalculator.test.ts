@@ -166,4 +166,52 @@ test('formatForReport 缺失字段回退为 0/空数组，均值指标回退为 
   expect(formatted.fileDetails).toEqual([]);
 });
 
+test('mergeResults 不把探测器的运行状态字段混入指标', () => {
+  const result = MetricsCalculator.mergeResults(
+    { codeScale: 10, fileDetails: [], status: 'ok' } as any,
+    { averageFunctionLoc: null, fileDetails: [], status: 'failed', error: 'No module named lizard' } as any,
+    { totalCodeDuplicationRate: 0, fileDetails: [], status: 'ok' } as any
+  );
+  expect(result.codeScale).toBe(10);
+  expect(result.averageFunctionLoc).toBeNull();
+  // 运行状态字段不能混入指标对象
+  expect('status' in result).toBe(false);
+  expect('error' in result).toBe(false);
+  expect('detectorStatuses' in result).toBe(false);
+});
+
+test('formatForReport 对无函数仓保持均值 null、复杂度总量为 0', () => {
+  const notApplicable = MetricsCalculator.formatForReport({
+    codeScale: 100,
+    totalCyclomaticComplexity: 0,
+    cyclomaticComplexityPerFile: 0,
+    averageFunctionLoc: null,
+    averageCyclomaticComplexity: null,
+    totalCodeDuplicationRate: 0,
+    totalFileDuplicationRate: 0
+  });
+  expect(notApplicable.avgFunctionLoc).toBeNull();
+  expect(notApplicable.avgCyclomaticComplexity).toBeNull();
+  expect(notApplicable.complexityCount).toBe(0);
+  expect(notApplicable.cyclomaticComplexityPerFile).toBe(0);
+});
+
+test('validate 校验必填指标与均值键存在性', () => {
+  const metrics = {
+    codeScale: 1,
+    averageFunctionLoc: null,
+    averageCyclomaticComplexity: null,
+    totalCodeDuplicationRate: 0,
+    totalFileDuplicationRate: 0
+  };
+  expect(MetricsCalculator.validate(metrics)).toBe(true);
+  expect(MetricsCalculator.validate({ ...metrics, averageFunctionLoc: 1.5 })).toBe(true);
+  expect(() =>
+    MetricsCalculator.validate({ ...metrics, codeScale: null as any })
+  ).toThrow('Missing required metric: codeScale');
+  expect(() =>
+    MetricsCalculator.validate({ ...metrics, averageFunctionLoc: undefined as any })
+  ).toThrow('Missing required metric: averageFunctionLoc');
+});
+
 export {};

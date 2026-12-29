@@ -1,18 +1,17 @@
-const { execSync } = require('child_process');
+const { execFileSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const BaseDetector = require('./BaseDetector');
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 import { FileCollector } from '../utils/fileCollector';
+import { summarizeError } from '../utils/errorSummary';
 
 class LizardDetector extends BaseDetector {
-  tempJsonFile: string;
   allowedExtensions: string[];
 
   constructor(config: any = {}) {
     super(config);
-    this.tempJsonFile = './lizard_output.json';
     this.allowedExtensions = config.allowedExtensions || [];
   }
 
@@ -36,9 +35,12 @@ class LizardDetector extends BaseDetector {
     }
 
     // Lizard 处理所有文件，统一获取函数数、函数代码行数和圈复杂度
-    let lizardResult: any = { totalFunctions: 0, totalNloc: 0, totalCC: 0, functions: [] };
-    if (uniqueFiles.length > 0) {
+    let lizardResult: any;
+    try {
       lizardResult = this.runLizard(uniqueFiles);
+    } catch (error: any) {
+      // lizard 运行失败（未安装、执行超时、输出不可解析等）：直接抛出并说明原因，整个插件失败
+      throw new Error(`lizard 扫描失败: ${summarizeError(error)}`);
     }
 
     const totalFunctions = lizardResult.totalFunctions;
@@ -75,69 +77,55 @@ class LizardDetector extends BaseDetector {
   }
 
   runLizard(files: any) {
-    const tempJsonPath = path.resolve(this.tempJsonFile);
-    let tempInputPath = null;
+    // 在空临时目录中执行，避免被测仓根目录的 lizard.py / lizard 遮蔽官方模块
+    // （python -m 会把当前工作目录放到 sys.path 首位）
+    const isolatedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lizard-run-'));
+    const tempJsonPath = path.join(isolatedDir, 'lizard_output.json');
+    let tempInputPath: string | null = null;
 
     try {
-      if (fs.existsSync(tempJsonPath)) {
-        fs.unlinkSync(tempJsonPath);
-      }
-
-      // 使用 -f 参数从临时文件读取文件列表，避免命令行长度限制
+      // 使用 -f 参数从临时文件读取文件列表，避免命令行长度限制。
+      // --ignore_warnings=-1：lizard 对超过复杂度/长度阈值的函数会告警并以 1 退出，
+      // 告警不代表扫描失败，显式忽略告警退出码，只有真实执行错误才失败。
       tempInputPath = this.writeInputFile(files);
-      const args = ['-f', tempInputPath, '-o', tempJsonPath];
+      const args = ['-m', 'lizard', '-f', tempInputPath, '-o', tempJsonPath, '--ignore_warnings=-1'];
 
-      execSync('python3 -m lizard ' + args.join(' '), {
+      execFileSync('python3', args, {
+        cwd: isolatedDir,
         encoding: 'utf8',
         maxBuffer: 50 * 1024 * 1024,
         timeout: 300000,
         stdio: ['pipe', 'pipe', 'pipe']
       });
 
-      if (tempInputPath) {
-        fs.unlinkSync(tempInputPath);
-        tempInputPath = null;
-      }
-
       if (!fs.existsSync(tempJsonPath)) {
-        return { totalFunctions: 0, totalNloc: 0, totalCC: 0, functions: [] };
+        throw new Error('lizard 未产出输出文件');
       }
 
       const content = fs.readFileSync(tempJsonPath, 'utf8').trim();
-      if (fs.existsSync(tempJsonPath)) fs.unlinkSync(tempJsonPath);
-
       if (!content) {
-        return { totalFunctions: 0, totalNloc: 0, totalCC: 0, functions: [] };
+        throw new Error('lizard 输出为空');
       }
 
       if (content.startsWith('{')) {
         const results = JSON.parse(content);
         return this.calculateMetricsFromLizard(results);
-      } else {
-        return this.parseTextOutput(content);
       }
-    } catch (error: any) {
+      return this.parseTextOutput(content);
+    } finally {
+      // 清理临时文件；清理异常不掩盖原始失败原因
       if (tempInputPath && fs.existsSync(tempInputPath)) {
-        fs.unlinkSync(tempInputPath);
-        tempInputPath = null;
-      }
-      if (fs.existsSync(tempJsonPath)) {
         try {
-          const content = fs.readFileSync(tempJsonPath, 'utf8').trim();
-          if (fs.existsSync(tempJsonPath)) fs.unlinkSync(tempJsonPath);
-          if (content) {
-            if (content.startsWith('{')) {
-              return this.calculateMetricsFromLizard(JSON.parse(content));
-            } else {
-              return this.parseTextOutput(content);
-            }
-          }
-        } catch (parseError: any) {
-          console.warn(`Failed to parse lizard output: ${parseError.message}`);
+          fs.unlinkSync(tempInputPath);
+        } catch (cleanupError: any) {
+          console.warn(`Failed to remove lizard input file: ${summarizeError(cleanupError)}`);
         }
       }
-      console.warn(`Lizard detection warning: ${error.message}`);
-      return { totalFunctions: 0, totalNloc: 0, totalCC: 0, functions: [] };
+      try {
+        fs.rmSync(isolatedDir, { recursive: true, force: true });
+      } catch (cleanupError: any) {
+        console.warn(`Failed to remove lizard run directory: ${summarizeError(cleanupError)}`);
+      }
     }
   }
 
@@ -148,12 +136,19 @@ class LizardDetector extends BaseDetector {
     const functions: any[] = [];
 
     const lines = content.split('\n');
+    const functionLinePattern =
+      /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+?)@(\d+)-(\d+)@(.+)$/;
     for (const line of lines) {
+      const match = line.match(functionLinePattern);
+      // lizard 会在函数表之后追加 Warnings 告警表，其数据行格式与函数行相同；
+      // 仅当该行不是函数数据行、且是告警段标题行时停止解析，避免函数名/路径含关键字的行被误截断
+      if (!match && /^\s*!{4}\s*Warnings\b/.test(line)) {
+        break;
+      }
       if (!line.trim() || line.includes('NLOC') || line.includes('===') || line.includes('----')) {
         continue;
       }
 
-      const match = line.match(/^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+?)@(\d+)-(\d+)@(.+)$/);
       if (match) {
         totalFunctions++;
         const cc = parseInt(match[2], 10);
@@ -170,8 +165,8 @@ class LizardDetector extends BaseDetector {
           const defLines = this.countDefinitionLines(fileContent, startLine);
           bodyNloc = this.calculateBodyNloc(fileContent, startLine, endLine, defLines);
         } catch (e: any) {
-          // 读取源文件失败时，回退到 nloc - 1
-          bodyNloc = Math.max(0, bodyNloc - 1);
+          const fileName = filePath ? path.basename(filePath) : '(unknown)';
+          throw new Error(`lizard 读取源文件失败（${fileName}）: ${summarizeError(e)}`);
         }
 
         totalNloc += bodyNloc;
@@ -260,35 +255,38 @@ class LizardDetector extends BaseDetector {
     let totalCC = 0;
     const functions: any[] = [];
 
-    if (results && results.functions) {
-      for (const func of results.functions) {
-        totalFunctions++;
-        totalCC += func.cyclomatic_complexity || 1;
+    if (!results || !Array.isArray(results.functions)) {
+      throw new Error('lizard 输出缺少 functions 字段，无法统计数据');
+    }
 
-        // 读取源文件，精确计算函数定义行数，从 nloc 中排除
-        let bodyNloc = func.nloc || 0;
-        if (func.start_line && func.end_line && func.filename) {
-          try {
-            const fileContent = fs.readFileSync(func.filename, 'utf8');
-            const defLines = this.countDefinitionLines(fileContent, func.start_line);
-            bodyNloc = this.calculateBodyNloc(fileContent, func.start_line, func.end_line, defLines);
-          } catch (e: any) {
-            bodyNloc = Math.max(0, (func.nloc || 0) - 1);
-          }
-        } else {
-          bodyNloc = Math.max(0, (func.nloc || 0) - 1);
-        }
+    for (const func of results.functions) {
+      totalFunctions++;
+      totalCC += func.cyclomatic_complexity || 1;
 
-        totalNloc += bodyNloc;
-        functions.push({
-          name: func.name,
-          nloc: bodyNloc,
-          cc: func.cyclomatic_complexity || 1,
-          startLine: func.start_line,
-          endLine: func.end_line,
-          filename: func.filename || ''
-        });
+      // 缺少函数位置信息时无法从源文件精确计算函数体有效代码行，
+      // 不能退回 nloc-1 估算（会静默产出错误指标），直接按扫描失败处理
+      if (!func.start_line || !func.end_line || !func.filename) {
+        throw new Error(`lizard 输出缺少函数位置信息（${func.name || '(unknown)'}）`);
       }
+
+      let bodyNloc: number;
+      try {
+        const fileContent = fs.readFileSync(func.filename, 'utf8');
+        const defLines = this.countDefinitionLines(fileContent, func.start_line);
+        bodyNloc = this.calculateBodyNloc(fileContent, func.start_line, func.end_line, defLines);
+      } catch (e: any) {
+        throw new Error(`lizard 读取源文件失败（${path.basename(func.filename)}）: ${summarizeError(e)}`);
+      }
+
+      totalNloc += bodyNloc;
+      functions.push({
+        name: func.name,
+        nloc: bodyNloc,
+        cc: func.cyclomatic_complexity || 1,
+        startLine: func.start_line,
+        endLine: func.end_line,
+        filename: func.filename
+      });
     }
 
     return { totalFunctions, totalNloc, totalCC, functions };
@@ -302,7 +300,9 @@ class LizardDetector extends BaseDetector {
     const fileMap = new Map();
     for (const func of functions) {
       const filename = func.filename || '';
-      if (!filename) continue;
+      if (!filename) {
+        throw new Error(`lizard 输出缺少函数所属文件（${func.name || '(unknown)'}），无法聚合文件级指标`);
+      }
       if (!fileMap.has(filename)) {
         fileMap.set(filename, []);
       }

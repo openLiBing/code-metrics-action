@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { summarizeError } from './errorSummary';
 
 export class FileCollector {
   // 缺省代码扩展名白名单（allowed-extensions 未配置时生效，业界惯例为白名单制，
@@ -248,8 +249,7 @@ export class FileCollector {
       const absolutePath = path.resolve(src);
 
       if (!fs.existsSync(absolutePath)) {
-        console.warn(`[WARN] 路径不存在: ${absolutePath}`);
-        continue;
+        throw new Error(`扫描路径不存在: ${path.basename(absolutePath)}`);
       }
 
       const stat = fs.statSync(absolutePath);
@@ -287,12 +287,12 @@ export class FileCollector {
     allowedExtensions: string[],
     files: string[]
   ): void {
-    // readdirSync 失败（如权限/符号链接断裂）时静默跳过该目录
+    // readdirSync 失败（如权限不足/符号链接断裂）时直接失败，不再静默跳过该目录
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch (error: any) {
-      return;
+      throw new Error(`读取目录失败（${path.basename(dir)}）: ${summarizeError(error)}`);
     }
 
     for (const entry of entries) {

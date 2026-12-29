@@ -3,7 +3,8 @@
  * 三个检测器的输出契约以 interface 固化，跨模块传递不再依赖 any：
  * - 输入契约（SlocResult 等）：各键允许缺失——检测器可被禁用（整体为 {}），
  *   合并层对缺失字段有防御性兜底，缺哪些由 validate 运行时把关；
- * - 输出契约（MergedFileDetail / ReportMetrics）：字段完整，缺省值在本层归一化。
+ * - 输出契约（MergedFileDetail / ReportMetrics）：字段完整，缺省值在本层归一化；
+ * - 任一探测器失败时整个扫描直接失败（探测器抛错），本层不会收到失败探测器的部分结果。
  */
 
 /** sloc 检测器的文件级明细（scc --by-file 口径） */
@@ -75,10 +76,10 @@ interface SlocResult {
 interface LizardResult {
   totalFunctions?: number;
   totalNloc?: number;
-  averageFunctionLoc?: number;
-  totalCyclomaticComplexity?: number;
-  averageCyclomaticComplexity?: number;
-  cyclomaticComplexityPerFile?: number;
+  averageFunctionLoc?: number | null;
+  totalCyclomaticComplexity?: number | null;
+  averageCyclomaticComplexity?: number | null;
+  cyclomaticComplexityPerFile?: number | null;
   fileDetails?: LizardFileDetail[];
 }
 
@@ -130,9 +131,9 @@ interface MergedMetrics {
   totalFunctions?: number | string;
   totalNloc?: number | string;
   averageFunctionLoc?: number | string | null;
-  totalCyclomaticComplexity?: number | string;
+  totalCyclomaticComplexity?: number | string | null;
   averageCyclomaticComplexity?: number | string | null;
-  cyclomaticComplexityPerFile?: number | string;
+  cyclomaticComplexityPerFile?: number | string | null;
   totalCodeDuplicationRate?: number | string;
   totalFileDuplicationRate?: number | string;
   duplicatedBlocks?: number | string;
@@ -145,7 +146,10 @@ interface MergedMetrics {
   duplicationOccurrences?: DuplicationOccurrence[];
 }
 
-/** 上报格式（uploader 上报契约）：数值缺省兜底 0，两个函数均值无数据保持 null。scanner 以此契约组装扫描结果 */
+/**
+ * 上报格式（uploader 上报契约）：数值缺省兜底 0，两个函数均值无函数时保持 null。
+ * scanner 以此契约组装扫描结果。
+ */
 export interface ReportMetrics {
   codeScale: number;
   codeLineTotal: number;
@@ -187,15 +191,24 @@ export class MetricsCalculator {
       duplicationFileDetails || []
     );
 
+    // 只保留指标字段：探测器结果里不应混入的运行状态字段不得进入上报指标
+    const omitRunStateFields = (source: object): Record<string, unknown> => {
+      const copy: Record<string, unknown> = { ...source };
+      for (const key of ['status', 'error']) {
+        delete copy[key];
+      }
+      return copy;
+    };
+
     return {
-      ...slocMetrics,
-      ...lizardMetrics,
-      ...duplicationMetrics,
+      ...omitRunStateFields(slocMetrics),
+      ...omitRunStateFields(lizardMetrics),
+      ...omitRunStateFields(duplicationMetrics),
       fileDetails: fileDetails,
       identicalFileDetails: identicalFileDetails || [],
       // 重复块出现位置列表（含每块的明文 content，由 uploader 做 Base64 编码后分批上报）
       duplicationOccurrences: duplicationOccurrences || []
-    };
+    } as MergedMetrics;
   }
 
   /** 合并三个检测器的 fileDetails（以 sloc 为基础，lizard/duplication 按 filePath 匹配） */
@@ -305,7 +318,6 @@ export class MetricsCalculator {
         throw new Error(`Missing required metric: ${key}`);
       }
     }
-
     return true;
   }
 
@@ -325,7 +337,12 @@ export class MetricsCalculator {
 
   static formatForReport(metrics: MergedMetrics): ReportMetrics {
     // 分离 fileDetails、identicalFileDetails、duplicationOccurrences 和总体指标
-    const { fileDetails, identicalFileDetails, duplicationOccurrences, ...overallMetrics } = metrics;
+    const {
+      fileDetails,
+      identicalFileDetails,
+      duplicationOccurrences,
+      ...overallMetrics
+    } = metrics;
 
     return {
       codeScale: Number(overallMetrics.codeScale) || 0,
