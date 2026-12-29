@@ -75,14 +75,23 @@ test('summarizeError 将绝对路径脱敏为基名，避免 runner 工作区路
 });
 
 test('summarizeError 对含空格的 Windows / POSIX 路径与正斜杠 Windows 路径同样脱敏', () => {
-  expect(redactAbsolutePaths('ERROR: open C:\\Users\\John Doe\\repo\\src\\a.ts: failed')).toBe(
-    'ERROR: open a.ts: failed'
+  expect(redactAbsolutePaths("ERROR: open 'C:\\Users\\John Doe\\repo\\src\\a.ts': failed")).toBe(
+    "ERROR: open 'a.ts': failed"
   );
-  expect(redactAbsolutePaths('ERROR: open /home/runner/work/my repo/a.ts: failed')).toBe(
-    'ERROR: open a.ts: failed'
+  expect(redactAbsolutePaths("ERROR: open '/home/runner/work/my repo/a.ts': failed")).toBe(
+    "ERROR: open 'a.ts': failed"
   );
   expect(redactAbsolutePaths("open 'C:/Users/John Doe/repo/a.ts'")).toBe("open 'a.ts'");
   expect(redactAbsolutePaths('open \\\\server\\share\\dir\\a.ts failed')).toBe('open a.ts failed');
+});
+
+test('redactAbsolutePaths 同一行多个未加引号路径均被替换且保留上下文', () => {
+  expect(redactAbsolutePaths('Failed to copy C:/Users/runner/a.txt and C:/Users/runner/b.txt')).toBe(
+    'Failed to copy a.txt and b.txt'
+  );
+  expect(redactAbsolutePaths('ERROR: open /home/runner/a.txt or /tmp/b.txt failed')).toBe(
+    'ERROR: open a.txt or b.txt failed'
+  );
 });
 
 test('summarizeError 过滤后为空时回退原始非空行；完全为空时返回占位文本', () => {

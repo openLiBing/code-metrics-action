@@ -137,6 +137,11 @@ class LizardDetector extends BaseDetector {
 
     const lines = content.split('\n');
     for (const line of lines) {
+      // lizard 会在函数表之后追加 Warnings 告警表，其数据行格式与函数行相同；
+      // 解析到告警段即停止，避免同一函数被重复累计
+      if (line.includes('Warnings') || line.includes('!!!!')) {
+        break;
+      }
       if (!line.trim() || line.includes('NLOC') || line.includes('===') || line.includes('----')) {
         continue;
       }

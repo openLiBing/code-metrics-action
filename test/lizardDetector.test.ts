@@ -92,6 +92,31 @@ test('parseTextOutput 解析 lizard 文本输出', () => {
   }
 });
 
+test('parseTextOutput 遇到 lizard 告警段后停止解析，不重复累计函数', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lizard-warn-'));
+  try {
+    const file = path.join(dir, 'a.py');
+    fs.writeFileSync(file, ['def f():', '    a = 1', ''].join('\n'));
+    const detector = new LizardDetector();
+    const line = `   2      5     10      0      20 f@1-2@${file}`;
+    const output = [
+      'NLOC CCN token PARAM length name@start-end@file',
+      line,
+      '!!!! Warnings (cyclomatic_complexity > 15) or length > 1000 or parameter_count > 100 !!!!',
+      'NLOC CCN token PARAM length name@start-end@file',
+      line
+    ].join('\n');
+
+    const result = detector.parseTextOutput(output);
+
+    expect(result.totalFunctions).toBe(1);
+    expect(result.totalCC).toBe(5);
+    expect(result.totalNloc).toBe(1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('getEmptyResult 函数总数为 0 时两个均值指标为 null', () => {
   const result = new LizardDetector().getEmptyResult();
   expect(result.totalFunctions).toBe(0);

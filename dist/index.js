@@ -58244,6 +58244,11 @@ class LizardDetector extends BaseDetector {
         const functions = [];
         const lines = content.split('\n');
         for (const line of lines) {
+            // lizard 会在函数表之后追加 Warnings 告警表，其数据行格式与函数行相同；
+            // 解析到告警段即停止，避免同一函数被重复累计
+            if (line.includes('Warnings') || line.includes('!!!!')) {
+                break;
+            }
             if (!line.trim() || line.includes('NLOC') || line.includes('===') || line.includes('----')) {
                 continue;
             }
@@ -60119,10 +60124,11 @@ exports.ERROR_MESSAGE_MAX_LENGTH = 500;
 // 绝对路径脱敏（允许路径内出现空格：按路径分隔结构匹配，遇引号/冒号/非法字符等边界结束）
 const QUOTED_WINDOWS_PATH_RE = /(["'])([A-Za-z]:[\\/][^"'\r\n]+)\1/g;
 const QUOTED_POSIX_PATH_RE = /(["'])(\/(?:home|Users|tmp|var|workspace|workspaces|runner|builds|github|__w|root)\/[^"'\r\n]+)\1/g;
-const WINDOWS_ABS_PATH_RE = /[A-Za-z]:[\\/](?:[^\\/:*?"'`<>|\r\n]+[\\/])*[^\\/:*?"'`<>|\r\n]+/g;
-const WINDOWS_UNC_PATH_RE = /\\\\[^\\/:*?"'`<>|\r\n]+(?:\\[^\\/:*?"'`<>|\r\n]+)+/g;
+// 未加引号路径以空白/引号/冒号等为边界停止，避免把后续说明或另一个绝对路径吞进同一匹配
+const WINDOWS_ABS_PATH_RE = /[A-Za-z]:[\\/](?:[^\\/:*?"'`<>|\s\r\n]+[\\/])*[^\\/:*?"'`<>|\s\r\n]+/g;
+const WINDOWS_UNC_PATH_RE = /\\\\[^\\/:*?"'`<>|\s\r\n]+(?:\\[^\\/:*?"'`<>|\s\r\n]+)+/g;
 // 只脱敏常见 runner / 工作区 / 临时目录前缀的 POSIX 绝对路径，保留 /usr/bin/python3 等系统路径用于排查
-const POSIX_ABS_PATH_RE = /(^|[\s('"=:])(\/(?:home|Users|tmp|var|workspace|workspaces|runner|builds|github|__w|root)(?:\/[^\/:*?"'`<>|\r\n]+)+)/g;
+const POSIX_ABS_PATH_RE = /(^|[\s('"=:])(\/(?:home|Users|tmp|var|workspace|workspaces|runner|builds|github|__w|root)(?:\/[^/:*?"'`<>|\s\r\n]+)+)/g;
 function basenameOfPath(value) {
     const parts = value.split(/[\\/]+/).filter((part) => part.length > 0);
     return parts.length > 0 ? parts[parts.length - 1] : value;
