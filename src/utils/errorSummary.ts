@@ -13,6 +13,23 @@ const KEY_LINE_RE = /(\bERROR\b|\w*Error\b|\w*Exception\b|No module named|timed 
 /** 上报 errorMessage 与探测器失败原因的最大长度（契约：截断到 500 字符以内） */
 export const ERROR_MESSAGE_MAX_LENGTH = 500;
 
+const WINDOWS_ABS_PATH_RE = /[A-Za-z]:\\[^\s'"`<>|]+/g;
+// 只脱敏常见 runner / 工作区 / 临时目录前缀的 POSIX 绝对路径，保留 /usr/bin/python3 等系统路径用于排查
+const POSIX_ABS_PATH_RE = /(^|[\s('"=:])(\/(?:home|Users|tmp|var|workspace|workspaces|runner|builds|github|__w|root)\/[^/\s'"`<>|]+(?:\/[^/\s'"`<>|]+)*)/g;
+
+function basenameOfPath(value: string): string {
+  const parts = value.split(/[\\/]+/).filter((part) => part.length > 0);
+  return parts.length > 0 ? parts[parts.length - 1] : value;
+}
+
+/** 把文本中的 Windows / POSIX 绝对路径替换为文件基名，避免 runner 工作区路径进入日志与上报 */
+export function redactAbsolutePaths(text: string): string {
+  const withoutWindows = String(text || '').replace(WINDOWS_ABS_PATH_RE, (match) => basenameOfPath(match));
+  return withoutWindows.replace(POSIX_ABS_PATH_RE, (_match, prefix: string, filePath: string) => (
+    prefix + basenameOfPath(filePath)
+  ));
+}
+
 /** 按长度截断文本（超长时以 ... 结尾，总长不超过 maxLength） */
 export function truncateText(text: string, maxLength: number): string {
   if (text.length <= maxLength) {
@@ -50,9 +67,14 @@ export function meaningfulErrorLines(error: unknown): string[] {
 
 /**
  * 提取关键摘要：丢弃噪音行 → 优先保留关键行（去重）→ 没有关键行时保留全部非空行 → 以 " | " 连接。
- * 输出经 sanitize 处理为单行，并截断到 maxLength 以内。
+ * 过滤后为空时回退到原始非空行（如 execSync 只有 "Command failed: ..." 的情况），保证失败原因非空。
+ * 输出经 sanitize 去敏、绝对路径脱敏为基名，并截断到 maxLength 以内。
  */
 export function summarizeError(raw: unknown, maxLength = ERROR_MESSAGE_MAX_LENGTH): string {
+  const rawLines = errorText(raw)
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
   const lines = meaningfulErrorLines(raw);
   const keyLines = lines.filter((line) => KEY_LINE_RE.test(line));
   const picked: string[] = [];
@@ -61,5 +83,10 @@ export function summarizeError(raw: unknown, maxLength = ERROR_MESSAGE_MAX_LENGT
       picked.push(line);
     }
   }
-  return truncateText(sanitize(picked.join(' | ')).trim(), maxLength);
+  if (picked.length === 0) {
+    // 全部命中噪音行（如仅剩 Command failed）时不能返回空摘要，回退保留原始行
+    picked.push(...rawLines.slice(0, 3));
+  }
+  const summary = truncateText(redactAbsolutePaths(sanitize(picked.join(' | ')).trim()), maxLength);
+  return summary || '未知错误';
 }

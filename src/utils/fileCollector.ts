@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { summarizeError } from './errorSummary';
 
 export class FileCollector {
   // 缺省代码扩展名白名单（allowed-extensions 未配置时生效，业界惯例为白名单制，
@@ -291,7 +292,7 @@ export class FileCollector {
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch (error: any) {
-      throw new Error(`读取目录失败（${path.basename(dir)}）: ${error.message}`);
+      throw new Error(`读取目录失败（${path.basename(dir)}）: ${summarizeError(error)}`);
     }
 
     for (const entry of entries) {

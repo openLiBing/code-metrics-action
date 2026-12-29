@@ -25,6 +25,7 @@ const {
   classifyInstallFailure,
   detectPipIndexUrls,
   ensurePythonDependencies,
+  parseLizardVersion,
   rankPipIndexUrls
 } = require('../src/utils/pythonDeps');
 
@@ -272,6 +273,28 @@ describe('ensurePythonDependencies 安装流程', () => {
     mockPython({ pip: { [ORIGINAL]: NETWORK_ERROR, [MIRROR]: NETWORK_ERROR }, verify: [NO_MODULE_LIZARD, '1.24.0'] });
     const result = await ensurePythonDependencies({ indexUrls: [ORIGINAL, MIRROR] });
     expect(result).toEqual({ ok: true });
+    expect(pipInstallCalls()).toHaveLength(2);
+  });
+
+  test('parseLizardVersion 提取版本号并兼容带前缀的输出', () => {
+    expect(parseLizardVersion('1.24.0')).toBe('1.24.0');
+    expect(parseLizardVersion('lizard 1.24.0')).toBe('1.24.0');
+    expect(parseLizardVersion('')).toBe('');
+  });
+
+  test('预装 lizard 版本与固定基线不一致时触发安装并在匹配后成功', async () => {
+    mockPython({ verify: ['1.23.0', '1.24.0'] });
+    const result = await ensurePythonDependencies({ indexUrls: [ORIGINAL] });
+    expect(result).toEqual({ ok: true });
+    expect(pipInstallCalls()).toHaveLength(1);
+    expect(core.warning).toHaveBeenCalledWith(expect.stringContaining('version mismatch'));
+  });
+
+  test('安装后 lizard 版本仍不匹配时按失败处理并换源', async () => {
+    mockPython({ verify: ['1.23.0', '1.24.1', '1.24.1'] });
+    const result = await ensurePythonDependencies({ indexUrls: [ORIGINAL, MIRROR] });
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('lizard 版本不匹配');
     expect(pipInstallCalls()).toHaveLength(2);
   });
 });

@@ -7,6 +7,7 @@ import {
   ERROR_MESSAGE_MAX_LENGTH,
   errorText,
   meaningfulErrorLines,
+  redactAbsolutePaths,
   summarizeError,
   truncateText
 } from '../src/utils/errorSummary';
@@ -62,6 +63,22 @@ test('summarizeError 输出单行且截断到 500 字符以内', () => {
   expect(summary.length).toBeLessThanOrEqual(ERROR_MESSAGE_MAX_LENGTH);
   expect(summary.endsWith('...')).toBe(true);
   expect(summary).not.toContain('\n');
+});
+
+test('summarizeError 将绝对路径脱敏为基名，避免 runner 工作区路径外泄', () => {
+  expect(redactAbsolutePaths("open 'C:\\runner\\work\\src\\a.ts' and /home/runner/work/repo/b.py")).toBe(
+    "open 'a.ts' and b.py"
+  );
+  expect(summarizeError("ERROR: ENOENT: open 'D:\\runner\\work\\a.ts'")).toBe(
+    "ERROR: ENOENT: open 'a.ts'"
+  );
+});
+
+test('summarizeError 过滤后为空时回退原始非空行；完全为空时返回占位文本', () => {
+  expect(summarizeError('Command failed: python3 -m pip install lizard==1.24.0\nWARNING: Retrying ...')).toBe(
+    'Command failed: python3 -m pip install lizard==1.24.0 | WARNING: Retrying ...'
+  );
+  expect(summarizeError('   \n\n')).toBe('未知错误');
 });
 
 export {};

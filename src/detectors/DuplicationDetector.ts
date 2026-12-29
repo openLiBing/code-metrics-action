@@ -73,6 +73,7 @@ class DuplicationDetector extends BaseDetector {
 
     const fileContents = new Map();
     const fileSourceLineMaps = new Map();
+    const analyzableFiles: any[] = [];
     let totalSourceLines = 0;
     let binarySkipped = 0;
     for (const file of effectiveFiles) {
@@ -88,6 +89,7 @@ class DuplicationDetector extends BaseDetector {
         fileContents.set(file, content);
         const sourceLineMap = this.buildSourceLineMap(content, file);
         fileSourceLineMaps.set(file, sourceLineMap);
+        analyzableFiles.push(file);
         totalSourceLines += sourceLineMap.sourceCount;
       } catch (error: any) {
         // 读取文件失败不再跳过：重复率统计缺少任一文件即视为本次扫描失败
@@ -98,8 +100,9 @@ class DuplicationDetector extends BaseDetector {
       console.log(`[duplication] Skipped ${binarySkipped} binary files (NUL byte sniffing)`);
     }
 
-    // 行级跨文件匹配（与 cmetrics 官方定义对齐："非空非注释行连续 10 行相同"）
-    const lineResult = this.detectWithLineLevel(effectiveFiles, fileSourceLineMaps);
+    // 行级跨文件匹配（与 cmetrics 官方定义对齐："非空非注释行连续 10 行相同"）；
+    // 仅传入已构建源代码行映射的可分析文件，二进制等被跳过文件不参与行级匹配
+    const lineResult = this.detectWithLineLevel(analyzableFiles, fileSourceLineMaps);
     // 用 scc 对每个文件的重复行重新计数（分子分母同工具同口径，保证与 loc 完全一致）
     const sccDupByRel = this.countDuplicatedLinesWithScc(
         lineResult.fileDuplicatedLines, fileContents, pathBase);
@@ -301,7 +304,11 @@ class DuplicationDetector extends BaseDetector {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dup-scc-'));
     try {
       for (const [file, lineSet] of fileDuplicatedLines) {
-        const content = fileContents.get(file);
+        // 兼容路径分隔符：fileDuplicatedLines 的 key 是归一化为 '/' 的路径，
+        // Windows 下 fileContents 的 key 为原始反斜杠路径，需双向回退查找
+        const content = fileContents.get(file)
+          || fileContents.get(file.replace(/\//g, '\\'))
+          || fileContents.get(file.replace(/\\/g, '/'));
         if (!content) {
           throw new Error(`duplication 缺少文件内容（${path.basename(file)}）`);
         }

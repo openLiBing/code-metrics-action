@@ -1,7 +1,7 @@
 /**
  * 文件收集与排除规则单测。
  */
-const { test, expect } = require('@jest/globals');
+const { test, expect, jest: jestRef } = require('@jest/globals');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -80,6 +80,32 @@ test('collectFiles：递归收集并应用默认隐藏目录/排除目录/扩展
 test('collectFiles：不存在的路径直接抛错（不再静默跳过）', () => {
   const missing = path.join(os.tmpdir(), `missing-${Date.now()}`, 'nope');
   expect(() => FileCollector.collectFiles(missing, [], [])).toThrow('扫描路径不存在: nope');
+});
+
+test('collectFiles：目录读取失败时抛错，错误信息不泄露绝对路径', () => {
+  const root = makeTempDir();
+  const inner = path.join(root, 'inner');
+  fs.mkdirSync(inner);
+  const spy = jestRef.spyOn(fs, 'readdirSync').mockImplementation(((p: any) => {
+    if (p === root) {
+      return [{ name: 'inner', isDirectory: () => true, isFile: () => false }];
+    }
+    throw new Error(`EACCES: permission denied, scandir '${inner}'`);
+  }) as never);
+  try {
+    let caught: any;
+    try {
+      FileCollector.collectFiles(root, [], []);
+    } catch (error: any) {
+      caught = error;
+    }
+    expect(caught).toBeTruthy();
+    expect(caught.message).toContain('读取目录失败（inner）');
+    expect(caught.message).not.toContain(root);
+  } finally {
+    spy.mockRestore();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('isDefaultExcludedDir 仅排除版本控制与 IDE 私有目录', () => {

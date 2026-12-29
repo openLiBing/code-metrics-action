@@ -28,6 +28,7 @@ const {
 const { IS_GITHUB, ciEnv, resolveCiBranch, resolveRepoUrlFromEnv, setCiOutput } = require('./utils/ciContext');
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 import { formatCstTime, buildSummaryMarkdown } from './utils/summary';
+import { summarizeError } from './utils/errorSummary';
 import { ensurePythonDependencies } from './utils/pythonDeps';
 
 // 兼容下划线格式的环境变量名（CI 平台 env 块通常不支持连字符变量名）
@@ -491,7 +492,7 @@ async function run() {
     core.info(`File duplication rate: ${result.totalFileDuplicationRate}%`);
 
   } catch (error: any) {
-    core.setFailed(`Action failed with error: ${error.message}`);
+    core.setFailed(`Action failed with error: ${summarizeError(error)}`);
   }
 }
 

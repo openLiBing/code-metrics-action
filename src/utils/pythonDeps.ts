@@ -163,6 +163,16 @@ function verifyLizard(cwd: string): string {
   return String(version).trim();
 }
 
+/** 从 lizard --version 输出中提取版本号（兼容 "1.24.0" 与 "lizard 1.24.0" 形态） */
+export function parseLizardVersion(output: string): string {
+  const match = String(output || '').match(/\d+\.\d+(?:\.\d+)?/);
+  return match ? match[0] : '';
+}
+
+function isExpectedLizardVersion(output: string, version: string): boolean {
+  return parseLizardVersion(output) === version;
+}
+
 /**
  * 安装 lizard：按尝试顺序逐个索引源执行 pip install，网络类失败或装完后 lizard 不可用时换下一个源；
  * 非网络类失败立即停止。两个源都失败时返回最后一次错误的关键摘要。
@@ -176,11 +186,16 @@ export async function ensurePythonDependencies(
   const pipCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'pip-install-'));
   let lastError: unknown;
   try {
-    // 预检：runner 镜像可能已预装 lizard，此时无需 pip install（避免 pypi 不通时误报失败）
+    // 预检：runner 镜像可能已预装 lizard，且版本必须与固定基线一致时才无需 pip install
     try {
       const existingVersion = verifyLizard(pipCwd);
-      core.info(`Python dependencies already available (lizard ${existingVersion}), skip installation`);
-      return { ok: true };
+      if (isExpectedLizardVersion(existingVersion, version)) {
+        core.info(`Python dependencies already available (lizard ${existingVersion}), skip installation`);
+        return { ok: true };
+      }
+      core.warning(
+        `Python dependency version mismatch: found lizard ${existingVersion}, expected ${version}; installing pinned version`
+      );
     } catch {
       // lizard 尚未安装，继续安装流程
     }
@@ -200,17 +215,23 @@ export async function ensurePythonDependencies(
       }
       try {
         const lizardVersion = verifyLizard(pipCwd);
+        if (!isExpectedLizardVersion(lizardVersion, version)) {
+          throw new Error(`lizard 版本不匹配: 期望 ${version}，实际 ${lizardVersion || '未知'}`);
+        }
         core.info(`Python dependencies installed successfully (lizard ${lizardVersion})`);
         return { ok: true };
       } catch (e) {
-        // pip 退出码为 0 但 lizard 不可用：视为该源安装失败，换下一个源重试
+        // pip 退出码为 0 但 lizard 不可用或版本不符合固定基线：视为该源安装失败，换下一个源重试
         lastError = e;
         core.warning(`lizard is not usable after installing via ${indexUrl}: ${summarizeError(e)}`);
       }
     }
-    // 安装流程全部失败时兜底再验证一次：环境里确实已有可用 lizard（例如并发/预装）时仍可恢复
+    // 安装流程全部失败时兜底再验证一次：环境里确实已有符合固定版本的 lizard（例如并发/预装）时仍可恢复
     try {
       const lizardVersion = verifyLizard(pipCwd);
+      if (!isExpectedLizardVersion(lizardVersion, version)) {
+        throw new Error(`lizard 版本不匹配: 期望 ${version}，实际 ${lizardVersion || '未知'}`);
+      }
       core.info(`Python dependencies are available after install failure (lizard ${lizardVersion})`);
       return { ok: true };
     } catch {

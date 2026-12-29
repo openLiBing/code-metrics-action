@@ -56983,6 +56983,7 @@ class DuplicationDetector extends BaseDetector {
         }
         const fileContents = new Map();
         const fileSourceLineMaps = new Map();
+        const analyzableFiles = [];
         let totalSourceLines = 0;
         let binarySkipped = 0;
         for (const file of effectiveFiles) {
@@ -56998,6 +56999,7 @@ class DuplicationDetector extends BaseDetector {
                 fileContents.set(file, content);
                 const sourceLineMap = this.buildSourceLineMap(content, file);
                 fileSourceLineMaps.set(file, sourceLineMap);
+                analyzableFiles.push(file);
                 totalSourceLines += sourceLineMap.sourceCount;
             }
             catch (error) {
@@ -57008,8 +57010,9 @@ class DuplicationDetector extends BaseDetector {
         if (binarySkipped > 0) {
             console.log(`[duplication] Skipped ${binarySkipped} binary files (NUL byte sniffing)`);
         }
-        // 行级跨文件匹配（与 cmetrics 官方定义对齐："非空非注释行连续 10 行相同"）
-        const lineResult = this.detectWithLineLevel(effectiveFiles, fileSourceLineMaps);
+        // 行级跨文件匹配（与 cmetrics 官方定义对齐："非空非注释行连续 10 行相同"）；
+        // 仅传入已构建源代码行映射的可分析文件，二进制等被跳过文件不参与行级匹配
+        const lineResult = this.detectWithLineLevel(analyzableFiles, fileSourceLineMaps);
         // 用 scc 对每个文件的重复行重新计数（分子分母同工具同口径，保证与 loc 完全一致）
         const sccDupByRel = this.countDuplicatedLinesWithScc(lineResult.fileDuplicatedLines, fileContents, pathBase);
         // 使用 let 声明：buildContextSegments 会返回带 snapshotData 的新 fileDetails
@@ -57190,7 +57193,11 @@ class DuplicationDetector extends BaseDetector {
         const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dup-scc-'));
         try {
             for (const [file, lineSet] of fileDuplicatedLines) {
-                const content = fileContents.get(file);
+                // 兼容路径分隔符：fileDuplicatedLines 的 key 是归一化为 '/' 的路径，
+                // Windows 下 fileContents 的 key 为原始反斜杠路径，需双向回退查找
+                const content = fileContents.get(file)
+                    || fileContents.get(file.replace(/\//g, '\\'))
+                    || fileContents.get(file.replace(/\\/g, '/'));
                 if (!content) {
                     throw new Error(`duplication 缺少文件内容（${path.basename(file)}）`);
                 }
@@ -58657,6 +58664,7 @@ const { planRefAttribution, parseRefInventory, needsInventory, isSafeRef, buildU
 const { IS_GITHUB, ciEnv, resolveCiBranch, resolveRepoUrlFromEnv, setCiOutput } = __nccwpck_require__(42);
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 const summary_1 = __nccwpck_require__(8633);
+const errorSummary_1 = __nccwpck_require__(1307);
 const pythonDeps_1 = __nccwpck_require__(1597);
 // 兼容下划线格式的环境变量名（CI 平台 env 块通常不支持连字符变量名）
 // 优先读取 INPUT_<NAME> (连字符)，回退到 INPUT_<NAME> (下划线)
@@ -59083,7 +59091,7 @@ async function run() {
         core.info(`File duplication rate: ${result.totalFileDuplicationRate}%`);
     }
     catch (error) {
-        core.setFailed(`Action failed with error: ${error.message}`);
+        core.setFailed(`Action failed with error: ${(0, errorSummary_1.summarizeError)(error)}`);
     }
 }
 // 业务主流程由入口壳 src/index.ts 调用；此处导出 run 供入口与调试复用
@@ -59273,19 +59281,20 @@ class MetricsScanner {
                     };
                 }
                 else {
-                    // 上报失败视为整个插件执行失败：不允许"扫描完成但结果未入库"静默通过
-                    throw new Error(`指标上报失败: ${uploadResult.error || '未知原因'}`);
+                    // 上报失败视为整个插件执行失败：不允许"扫描完成但结果未入库"静默通过；
+                    // 服务端/底层错误文本统一经 summarizeError 脱敏与路径脱敏后再抛出
+                    throw new Error(`指标上报失败: ${(0, errorSummary_1.summarizeError)(uploadResult.error || '未知原因')}`);
                 }
             }
             return result;
         }
         catch (error) {
             // error.message 可能来自被扫描仓（lizard 等子进程 stderr），必须脱敏后再落日志；
-            // 下面的 Stack head 刻意保留多行，不套 sanitize（否则换行会被折叠成单行）
-            this.logger.error(`Scan failed: ${sanitize(error.message)}`);
+            // 绝对路径统一替换为基名，避免 runner 工作区路径进入日志与上报
+            this.logger.error(`Scan failed: ${(0, errorSummary_1.redactAbsolutePaths)(sanitize(error.message))}`);
             if (error && error.stack) {
                 // 输出堆栈头部，辅助定位是哪个 JSON.stringify / 哪个阶段抛错
-                this.logger.error(`Stack head: ${error.stack.split('\n').slice(0, 12).join('\n')}`);
+                this.logger.error(`Stack head: ${(0, errorSummary_1.redactAbsolutePaths)(String(error.stack).split('\n').slice(0, 12).join('\n'))}`);
             }
             // 失败时也上传报告，附带错误信息；skipUpload 时同样跳过
             if (!options.skipUpload && (options.upload || this.config.uploader?.enabled)) {
@@ -60087,7 +60096,7 @@ module.exports = { IS_GITHUB, ciEnv, resolveCiBranch, resolveBranchName, resolve
 "use strict";
 
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.summarizeError = exports.meaningfulErrorLines = exports.errorText = exports.truncateText = exports.ERROR_MESSAGE_MAX_LENGTH = void 0;
+exports.summarizeError = exports.meaningfulErrorLines = exports.errorText = exports.truncateText = exports.redactAbsolutePaths = exports.ERROR_MESSAGE_MAX_LENGTH = void 0;
 /**
  * 错误摘要：从子进程输出 / 异常对象中提取单行、限长的关键原因，
  * 用于上报的 errorMessage、探测器注解与本地 metrics.json，避免整段 stderr 灌入上报数据。
@@ -60099,6 +60108,19 @@ const NOISE_LINE_RE = /^(\d+\s+)?Command failed:|^(WARNING: Retrying|Traceback \
 const KEY_LINE_RE = /(\bERROR\b|\w*Error\b|\w*Exception\b|No module named|timed out|timeout|ETIMEDOUT|ENOENT|EACCES|EPERM|ENOTFOUND|ECONN[A-Z]+|EAI_AGAIN|\bdenied\b|externally-managed|No matching distribution|Could not find a version|spawnSync|\bspawn\b)/i;
 /** 上报 errorMessage 与探测器失败原因的最大长度（契约：截断到 500 字符以内） */
 exports.ERROR_MESSAGE_MAX_LENGTH = 500;
+const WINDOWS_ABS_PATH_RE = /[A-Za-z]:\\[^\s'"`<>|]+/g;
+// 只脱敏常见 runner / 工作区 / 临时目录前缀的 POSIX 绝对路径，保留 /usr/bin/python3 等系统路径用于排查
+const POSIX_ABS_PATH_RE = /(^|[\s('"=:])(\/(?:home|Users|tmp|var|workspace|workspaces|runner|builds|github|__w|root)\/[^/\s'"`<>|]+(?:\/[^/\s'"`<>|]+)*)/g;
+function basenameOfPath(value) {
+    const parts = value.split(/[\\/]+/).filter((part) => part.length > 0);
+    return parts.length > 0 ? parts[parts.length - 1] : value;
+}
+/** 把文本中的 Windows / POSIX 绝对路径替换为文件基名，避免 runner 工作区路径进入日志与上报 */
+function redactAbsolutePaths(text) {
+    const withoutWindows = String(text || '').replace(WINDOWS_ABS_PATH_RE, (match) => basenameOfPath(match));
+    return withoutWindows.replace(POSIX_ABS_PATH_RE, (_match, prefix, filePath) => (prefix + basenameOfPath(filePath)));
+}
+exports.redactAbsolutePaths = redactAbsolutePaths;
 /** 按长度截断文本（超长时以 ... 结尾，总长不超过 maxLength） */
 function truncateText(text, maxLength) {
     if (text.length <= maxLength) {
@@ -60136,9 +60158,14 @@ function meaningfulErrorLines(error) {
 exports.meaningfulErrorLines = meaningfulErrorLines;
 /**
  * 提取关键摘要：丢弃噪音行 → 优先保留关键行（去重）→ 没有关键行时保留全部非空行 → 以 " | " 连接。
- * 输出经 sanitize 处理为单行，并截断到 maxLength 以内。
+ * 过滤后为空时回退到原始非空行（如 execSync 只有 "Command failed: ..." 的情况），保证失败原因非空。
+ * 输出经 sanitize 去敏、绝对路径脱敏为基名，并截断到 maxLength 以内。
  */
 function summarizeError(raw, maxLength = exports.ERROR_MESSAGE_MAX_LENGTH) {
+    const rawLines = errorText(raw)
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
     const lines = meaningfulErrorLines(raw);
     const keyLines = lines.filter((line) => KEY_LINE_RE.test(line));
     const picked = [];
@@ -60147,7 +60174,12 @@ function summarizeError(raw, maxLength = exports.ERROR_MESSAGE_MAX_LENGTH) {
             picked.push(line);
         }
     }
-    return truncateText(sanitize(picked.join(' | ')).trim(), maxLength);
+    if (picked.length === 0) {
+        // 全部命中噪音行（如仅剩 Command failed）时不能返回空摘要，回退保留原始行
+        picked.push(...rawLines.slice(0, 3));
+    }
+    const summary = truncateText(redactAbsolutePaths(sanitize(picked.join(' | ')).trim()), maxLength);
+    return summary || '未知错误';
 }
 exports.summarizeError = summarizeError;
 
@@ -60166,6 +60198,7 @@ Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.FileCollector = void 0;
 const fs_1 = __importDefault(__nccwpck_require__(9896));
 const path_1 = __importDefault(__nccwpck_require__(6928));
+const errorSummary_1 = __nccwpck_require__(1307);
 class FileCollector {
     /**
      * 判断目录是否属于默认跳过的隐藏目录（版本控制/IDE 私有目录）
@@ -60408,7 +60441,7 @@ class FileCollector {
             entries = fs_1.default.readdirSync(dir, { withFileTypes: true });
         }
         catch (error) {
-            throw new Error(`读取目录失败（${path_1.default.basename(dir)}）: ${error.message}`);
+            throw new Error(`读取目录失败（${path_1.default.basename(dir)}）: ${(0, errorSummary_1.summarizeError)(error)}`);
         }
         for (const entry of entries) {
             const fullPath = path_1.default.join(dir, entry.name);
@@ -61041,7 +61074,7 @@ module.exports = {
 "use strict";
 
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.ensurePythonDependencies = exports.detectPipIndexUrls = exports.rankPipIndexUrls = exports.classifyInstallFailure = exports.PIP_INDEX_MIRROR_DEFAULT = exports.PIP_INDEX_ORIGINAL = void 0;
+exports.ensurePythonDependencies = exports.parseLizardVersion = exports.detectPipIndexUrls = exports.rankPipIndexUrls = exports.classifyInstallFailure = exports.PIP_INDEX_MIRROR_DEFAULT = exports.PIP_INDEX_ORIGINAL = void 0;
 /**
  * Python 依赖（lizard）安装（参考 pre-commit-action 方案）。
  *
@@ -61180,6 +61213,15 @@ function verifyLizard(cwd) {
     });
     return String(version).trim();
 }
+/** 从 lizard --version 输出中提取版本号（兼容 "1.24.0" 与 "lizard 1.24.0" 形态） */
+function parseLizardVersion(output) {
+    const match = String(output || '').match(/\d+\.\d+(?:\.\d+)?/);
+    return match ? match[0] : '';
+}
+exports.parseLizardVersion = parseLizardVersion;
+function isExpectedLizardVersion(output, version) {
+    return parseLizardVersion(output) === version;
+}
 /**
  * 安装 lizard：按尝试顺序逐个索引源执行 pip install，网络类失败或装完后 lizard 不可用时换下一个源；
  * 非网络类失败立即停止。两个源都失败时返回最后一次错误的关键摘要。
@@ -61190,11 +61232,14 @@ async function ensurePythonDependencies(options = {}) {
     const pipCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'pip-install-'));
     let lastError;
     try {
-        // 预检：runner 镜像可能已预装 lizard，此时无需 pip install（避免 pypi 不通时误报失败）
+        // 预检：runner 镜像可能已预装 lizard，且版本必须与固定基线一致时才无需 pip install
         try {
             const existingVersion = verifyLizard(pipCwd);
-            core.info(`Python dependencies already available (lizard ${existingVersion}), skip installation`);
-            return { ok: true };
+            if (isExpectedLizardVersion(existingVersion, version)) {
+                core.info(`Python dependencies already available (lizard ${existingVersion}), skip installation`);
+                return { ok: true };
+            }
+            core.warning(`Python dependency version mismatch: found lizard ${existingVersion}, expected ${version}; installing pinned version`);
         }
         catch {
             // lizard 尚未安装，继续安装流程
@@ -61216,18 +61261,24 @@ async function ensurePythonDependencies(options = {}) {
             }
             try {
                 const lizardVersion = verifyLizard(pipCwd);
+                if (!isExpectedLizardVersion(lizardVersion, version)) {
+                    throw new Error(`lizard 版本不匹配: 期望 ${version}，实际 ${lizardVersion || '未知'}`);
+                }
                 core.info(`Python dependencies installed successfully (lizard ${lizardVersion})`);
                 return { ok: true };
             }
             catch (e) {
-                // pip 退出码为 0 但 lizard 不可用：视为该源安装失败，换下一个源重试
+                // pip 退出码为 0 但 lizard 不可用或版本不符合固定基线：视为该源安装失败，换下一个源重试
                 lastError = e;
                 core.warning(`lizard is not usable after installing via ${indexUrl}: ${(0, errorSummary_1.summarizeError)(e)}`);
             }
         }
-        // 安装流程全部失败时兜底再验证一次：环境里确实已有可用 lizard（例如并发/预装）时仍可恢复
+        // 安装流程全部失败时兜底再验证一次：环境里确实已有符合固定版本的 lizard（例如并发/预装）时仍可恢复
         try {
             const lizardVersion = verifyLizard(pipCwd);
+            if (!isExpectedLizardVersion(lizardVersion, version)) {
+                throw new Error(`lizard 版本不匹配: 期望 ${version}，实际 ${lizardVersion || '未知'}`);
+            }
             core.info(`Python dependencies are available after install failure (lizard ${lizardVersion})`);
             return { ok: true };
         }

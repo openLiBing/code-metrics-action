@@ -5,7 +5,7 @@ const DuplicationDetector = require('./detectors/DuplicationDetector');
 import { MetricsCalculator } from './calculators/MetricsCalculator';
 // 纯类型导入：仅编译期使用，tsc / ncc 产物中都会被完全擦除
 import type { ReportMetrics } from './calculators/MetricsCalculator';
-import { summarizeError } from './utils/errorSummary';
+import { summarizeError, redactAbsolutePaths } from './utils/errorSummary';
 const CoderepoUploader = require('./uploaders/CoderepoUploader');
 const ConfigLoader = require('./config/loader');
 const Logger = require('./utils/logger');
@@ -236,8 +236,9 @@ class MetricsScanner {
             tip: uploadResult.tip || ''
           };
         } else {
-          // 上报失败视为整个插件执行失败：不允许"扫描完成但结果未入库"静默通过
-          throw new Error(`指标上报失败: ${uploadResult.error || '未知原因'}`);
+          // 上报失败视为整个插件执行失败：不允许"扫描完成但结果未入库"静默通过；
+          // 服务端/底层错误文本统一经 summarizeError 脱敏与路径脱敏后再抛出
+          throw new Error(`指标上报失败: ${summarizeError(uploadResult.error || '未知原因')}`);
         }
       }
 
@@ -245,11 +246,13 @@ class MetricsScanner {
 
     } catch (error: any) {
       // error.message 可能来自被扫描仓（lizard 等子进程 stderr），必须脱敏后再落日志；
-      // 下面的 Stack head 刻意保留多行，不套 sanitize（否则换行会被折叠成单行）
-      this.logger.error(`Scan failed: ${sanitize(error.message)}`);
+      // 绝对路径统一替换为基名，避免 runner 工作区路径进入日志与上报
+      this.logger.error(`Scan failed: ${redactAbsolutePaths(sanitize(error.message))}`);
       if (error && error.stack) {
         // 输出堆栈头部，辅助定位是哪个 JSON.stringify / 哪个阶段抛错
-        this.logger.error(`Stack head: ${error.stack.split('\n').slice(0, 12).join('\n')}`);
+        this.logger.error(
+          `Stack head: ${redactAbsolutePaths(String(error.stack).split('\n').slice(0, 12).join('\n'))}`
+        );
       }
 
       // 失败时也上传报告，附带错误信息；skipUpload 时同样跳过
