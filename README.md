@@ -73,7 +73,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: code-metrics-scan
-        uses: openlibing/code-metrics-action@v1.1.0
+        uses: openlibing/code-metrics-action@v1.1.1
         with:
           # 可选：排除指定目录/文件，不传 exclude-dirs 时除内置排除目录外默认全量扫描
           # exclude-dirs: "node_modules,target,dist,.git,.github,.mvn"
@@ -112,7 +112,7 @@ jobs:
         uses: checkout
 
       - name: code-metrics-scan
-        uses: openlibing/code-metrics-action@v1.1.0
+        uses: openlibing/code-metrics-action@v1.1.1
         with:
           # 可选：排除指定目录/文件，不传 exclude-dirs 时除内置排除目录外默认全量扫描
           # exclude-dirs: "node_modules,target,dist,.git,.gitcode,.mvn,.trae,vendor"
@@ -164,7 +164,7 @@ jobs:
             repository: ${{ matrix.repository }}
             ref: ${{ matrix.ref }}
         - name: code-metrics-scan
-          uses: openlibing/code-metrics-action@v1.1.0
+          uses: openlibing/code-metrics-action@v1.1.1
           # 插件输入全缺省：gitUrl / branchName / commitId 从扫描根 git 元数据推断即目标仓
   ```
 
@@ -198,7 +198,7 @@ jobs:
             repository: ${{ matrix.repository }}
             ref: ${{ matrix.ref }}
         - name: code-metrics-scan
-          uses: openlibing/code-metrics-action@v1.1.0
+          uses: openlibing/code-metrics-action@v1.1.1
           # 插件输入全缺省：gitUrl / branchName / commitId 从扫描根 git 元数据推断即目标仓
   ```
 
@@ -244,7 +244,7 @@ jobs:
             ref: ${{ matrix.ref }}
             # path 不写 → 落工作区根 ./
         - name: code-metrics-scan
-          uses: openlibing/code-metrics-action@v1.1.0
+          uses: openlibing/code-metrics-action@v1.1.1
           # 插件输入全缺省：gitUrl / branchName / commitId 从扫描根 git 元数据推断即目标仓（与 GitCode 版一致）
   ```
 
