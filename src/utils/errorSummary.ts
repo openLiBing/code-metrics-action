@@ -15,19 +15,21 @@ export const ERROR_MESSAGE_MAX_LENGTH = 500;
 
 // 绝对路径脱敏（允许路径内出现空格：按路径分隔结构匹配，遇引号/冒号/非法字符等边界结束）
 const QUOTED_WINDOWS_PATH_RE = /(["'])([A-Za-z]:[\\/][^"'\r\n]+)\1/g;
-const QUOTED_POSIX_PATH_RE = /(["'])(\/(?:home|Users|tmp|var|workspace|workspaces|runner|builds|github|__w|root)\/[^"'\r\n]+)\1/g;
+const QUOTED_POSIX_PATH_RE = /(["'])(\/(?!\/)[^"'\r\n]+)\1/g;
 // 未加引号路径以空白/引号/冒号等为边界停止，避免把后续说明或另一个绝对路径吞进同一匹配
 const WINDOWS_ABS_PATH_RE = /[A-Za-z]:[\\/](?:[^\\/:*?"'`<>|\s\r\n]+[\\/])*[^\\/:*?"'`<>|\s\r\n]+/g;
 const WINDOWS_UNC_PATH_RE = /\\\\[^\\/:*?"'`<>|\s\r\n]+(?:\\[^\\/:*?"'`<>|\s\r\n]+)+/g;
-// 只脱敏常见 runner / 工作区 / 临时目录前缀的 POSIX 绝对路径，保留 /usr/bin/python3 等系统路径用于排查
-const POSIX_ABS_PATH_RE = /(^|[\s('"=:])(\/(?:home|Users|tmp|var|workspace|workspaces|runner|builds|github|__w|root)(?:\/[^/:*?"'`<>|\s\r\n]+)+)/g;
+// 任意 POSIX 绝对路径都脱敏（不再按 /home、/workspace 等常见前缀白名单，避免 /mnt、/opt、
+// 自定义 CI 工作目录泄漏）；路径需包含至少两段，并以空白/引号/括号/等号等为起点边界，
+// 排除 // 开头与紧邻 : / 的位置，避免误伤 https://...、file://... 等 URL
+const POSIX_ABS_PATH_RE = /(^|[\s('"=[{,;])(\/(?!\/)[^/:*?"'`<>|\s\r\n()[\]{},;]+(?:\/[^/:*?"'`<>|\s\r\n()[\]{},;]+)+)/gm;
 
 function basenameOfPath(value: string): string {
   const parts = value.split(/[\\/]+/).filter((part) => part.length > 0);
   return parts.length > 0 ? parts[parts.length - 1] : value;
 }
 
-/** 把文本中的 Windows / POSIX 绝对路径替换为文件基名，避免 runner 工作区路径进入日志与上报 */
+/** 把文本中的 Windows / 任意 POSIX 绝对路径替换为文件基名，避免 runner 工作区路径进入日志与上报 */
 export function redactAbsolutePaths(text: string): string {
   const replaceQuoted = (value: string): string => basenameOfPath(value.trim());
   const withoutQuoted = String(text || '')

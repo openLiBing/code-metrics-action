@@ -135,7 +135,7 @@ test('错误上报文件序列化失败时记录日志（不静默丢失）', as
     scanner.uploader = {
       upload: jestRef.fn(async () => ({
         success: false,
-        error: '写上报文件失败: disk full\n2026-01-01 INFO 伪造日志行'
+        error: '写上报文件失败: /mnt/c/Users/dev/work/report.json disk full\n2026-01-01 INFO 伪造日志行'
       }))
     };
     const errorSpy = jestRef.spyOn(scanner.logger, 'error').mockImplementation(() => {});
@@ -143,7 +143,7 @@ test('错误上报文件序列化失败时记录日志（不静默丢失）', as
       await expect(scanner.scan({ output: tempDir, upload: true })).rejects.toThrow();
       const messages = errorSpy.mock.calls.map((call: any[]) => String(call[0]));
       const line = messages.find((m: string) => m.startsWith('Failed to upload error report:'));
-      expect(line).toContain('写上报文件失败: disk full 2026-01-01 INFO 伪造日志行');
+      expect(line).toContain('写上报文件失败: report.json disk full 2026-01-01 INFO 伪造日志行');
       expect(line).not.toContain('\n');
     } finally {
       errorSpy.mockRestore();

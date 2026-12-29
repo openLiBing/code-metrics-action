@@ -324,6 +324,8 @@ permissions:
 
 **目录剪枝**：上述规则只针对文件；目录层面默认自动排除版本控制与 IDE 私有目录（`.git`、`.svn`、`.hg`、`.idea`、`.vscode`），其下文件不参与任何指标计算；其余隐藏目录（如平台流水线的 `.gitcode`、`.github`）正常参与扫描。需要排除更多目录请使用 `exclude-dirs`。
 
+**`.gitignore` 不生效**：扫描范围只由上面的文件规则、目录剪枝与 `exclude-dirs` 决定，不读取仓库的 `.gitignore`（scc 统计使用 `--no-gitignore`）。被 `.gitignore` 命中的代码文件仍会参与代码规模、重复率及函数级指标统计；如需排除，请显式配置 `exclude-dirs`。
+
 ### 排除规则（exclude-dirs）
 
 `exclude-dirs` 用逗号分隔，支持通配符，大小写敏感，匹配目标为条目相对扫描根的路径：

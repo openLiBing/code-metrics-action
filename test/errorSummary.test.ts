@@ -94,6 +94,24 @@ test('redactAbsolutePaths 同一行多个未加引号路径均被替换且保留
   );
 });
 
+test('redactAbsolutePaths 脱敏任意 POSIX 绝对路径（包括 /mnt、/opt、/usr 与堆栈帧）', () => {
+  expect(redactAbsolutePaths('ERROR: open /mnt/c/Users/dev/work/repo/src/a.ts failed')).toBe(
+    'ERROR: open a.ts failed'
+  );
+  expect(redactAbsolutePaths("open '/opt/build/my repo/a.ts' and /data/custom/x.py")).toBe("open 'a.ts' and x.py");
+  expect(redactAbsolutePaths('at MetricsScanner.scan (/mnt/c/Users/dev/dist/index.js:59299:27)')).toBe(
+    'at MetricsScanner.scan (index.js:59299:27)'
+  );
+  expect(redactAbsolutePaths('/usr/bin/python3: No module named lizard')).toBe('python3: No module named lizard');
+});
+
+test('redactAbsolutePaths 不误伤 URL 与行号', () => {
+  expect(
+    redactAbsolutePaths('see https://gitcode.com/openlibing/code-metrics-action and /opt/ci/src/a.js:12:3')
+  ).toBe('see https://gitcode.com/openlibing/code-metrics-action and a.js:12:3');
+  expect(redactAbsolutePaths('download file:///mnt/data/a.tar.gz')).toBe('download file:///mnt/data/a.tar.gz');
+});
+
 test('summarizeError 过滤后为空时回退原始非空行；完全为空时返回占位文本', () => {
   expect(summarizeError('Command failed: python3 -m pip install lizard==1.24.0\nWARNING: Retrying ...')).toBe(
     'Command failed: python3 -m pip install lizard==1.24.0 | WARNING: Retrying ...'

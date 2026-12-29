@@ -59329,11 +59329,11 @@ class MetricsScanner {
                     // upload 对「序列化/写盘失败」走返回值而非 throw，这里必须消费返回值，
                     // 否则错误上报失败会静默丢失（可观测性回归）
                     if (errorReport && errorReport.success === false && errorReport.error) {
-                        this.logger.error(`Failed to upload error report: ${sanitize(errorReport.error)}`);
+                        this.logger.error(`Failed to upload error report: ${(0, errorSummary_1.redactAbsolutePaths)(sanitize(errorReport.error))}`);
                     }
                 }
                 catch (uploadError) {
-                    this.logger.error(`Failed to upload error report: ${sanitize(uploadError.message)}`);
+                    this.logger.error(`Failed to upload error report: ${(0, errorSummary_1.redactAbsolutePaths)(sanitize(uploadError.message))}`);
                 }
             }
             throw error;
@@ -60123,17 +60123,19 @@ const KEY_LINE_RE = /(\bERROR\b|\w*Error\b|\w*Exception\b|No module named|timed 
 exports.ERROR_MESSAGE_MAX_LENGTH = 500;
 // 绝对路径脱敏（允许路径内出现空格：按路径分隔结构匹配，遇引号/冒号/非法字符等边界结束）
 const QUOTED_WINDOWS_PATH_RE = /(["'])([A-Za-z]:[\\/][^"'\r\n]+)\1/g;
-const QUOTED_POSIX_PATH_RE = /(["'])(\/(?:home|Users|tmp|var|workspace|workspaces|runner|builds|github|__w|root)\/[^"'\r\n]+)\1/g;
+const QUOTED_POSIX_PATH_RE = /(["'])(\/(?!\/)[^"'\r\n]+)\1/g;
 // 未加引号路径以空白/引号/冒号等为边界停止，避免把后续说明或另一个绝对路径吞进同一匹配
 const WINDOWS_ABS_PATH_RE = /[A-Za-z]:[\\/](?:[^\\/:*?"'`<>|\s\r\n]+[\\/])*[^\\/:*?"'`<>|\s\r\n]+/g;
 const WINDOWS_UNC_PATH_RE = /\\\\[^\\/:*?"'`<>|\s\r\n]+(?:\\[^\\/:*?"'`<>|\s\r\n]+)+/g;
-// 只脱敏常见 runner / 工作区 / 临时目录前缀的 POSIX 绝对路径，保留 /usr/bin/python3 等系统路径用于排查
-const POSIX_ABS_PATH_RE = /(^|[\s('"=:])(\/(?:home|Users|tmp|var|workspace|workspaces|runner|builds|github|__w|root)(?:\/[^/:*?"'`<>|\s\r\n]+)+)/g;
+// 任意 POSIX 绝对路径都脱敏（不再按 /home、/workspace 等常见前缀白名单，避免 /mnt、/opt、
+// 自定义 CI 工作目录泄漏）；路径需包含至少两段，并以空白/引号/括号/等号等为起点边界，
+// 排除 // 开头与紧邻 : / 的位置，避免误伤 https://...、file://... 等 URL
+const POSIX_ABS_PATH_RE = /(^|[\s('"=[{,;])(\/(?!\/)[^/:*?"'`<>|\s\r\n()[\]{},;]+(?:\/[^/:*?"'`<>|\s\r\n()[\]{},;]+)+)/gm;
 function basenameOfPath(value) {
     const parts = value.split(/[\\/]+/).filter((part) => part.length > 0);
     return parts.length > 0 ? parts[parts.length - 1] : value;
 }
-/** 把文本中的 Windows / POSIX 绝对路径替换为文件基名，避免 runner 工作区路径进入日志与上报 */
+/** 把文本中的 Windows / 任意 POSIX 绝对路径替换为文件基名，避免 runner 工作区路径进入日志与上报 */
 function redactAbsolutePaths(text) {
     const replaceQuoted = (value) => basenameOfPath(value.trim());
     const withoutQuoted = String(text || '')
@@ -60527,6 +60529,8 @@ FileCollector.SPECIAL_FILE_NAMES = [
 // 不再按「. 开头」一刀切——否则 .gitcode 这类承载流水线配置的正式源码目录会被连带剪枝，
 // 使本地收集范围（重复率分子）小于 scc 全量扫描范围（分母），重复率被系统性低估。
 FileCollector.DEFAULT_EXCLUDED_DIRS = ['.git', '.svn', '.hg', '.idea', '.vscode'];
+// 扫描范围只由路径 / 扩展名 / exclude-dirs / 内置排除目录决定，不读取仓库 .gitignore：
+// 被 .gitignore 命中的代码文件仍参与所有指标统计（scc 侧通过 --no-gitignore 对齐）。
 // glob 规则防护上限：超长或 globstar 层数过多的模式存在正则回溯爆炸风险，直接拒绝
 FileCollector.MAX_GLOB_PATTERN_LENGTH = 256;
 FileCollector.MAX_GLOBSTAR_COUNT = 16;

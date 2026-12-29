@@ -278,10 +278,10 @@ class MetricsScanner {
           // upload 对「序列化/写盘失败」走返回值而非 throw，这里必须消费返回值，
           // 否则错误上报失败会静默丢失（可观测性回归）
           if (errorReport && errorReport.success === false && errorReport.error) {
-            this.logger.error(`Failed to upload error report: ${sanitize(errorReport.error)}`);
+            this.logger.error(`Failed to upload error report: ${redactAbsolutePaths(sanitize(errorReport.error))}`);
           }
         } catch (uploadError: any) {
-          this.logger.error(`Failed to upload error report: ${sanitize(uploadError.message)}`);
+          this.logger.error(`Failed to upload error report: ${redactAbsolutePaths(sanitize(uploadError.message))}`);
         }
       }
 
