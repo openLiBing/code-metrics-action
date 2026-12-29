@@ -138,17 +138,21 @@ describe('ensurePythonDependencies 安装流程', () => {
   type Scenario = {
     /** 每个源一次 pip install 的结果；缺省为成功 */
     pip?: Record<string, Error | undefined>;
-    /** pip 成功后 lizard --version 的结果；缺省为成功 */
-    verify?: Error | undefined;
+    /** lizard --version 依次返回的结果（字符串或 Error）；用尽后重复最后一个；缺省为一直失败 */
+    verify?: Array<string | Error>;
   };
+
+  const NO_MODULE_LIZARD = new Error("Command failed: python3 -m lizard --version\n/usr/bin/python3: No module named lizard");
 
   /**
    * 按 python3 子命令分发 mock：
    * - `pip install --help`：成功（支持 --break-system-packages）
    * - `pip install lizard==x`：按 PIP_INDEX_URL 查 scenario.pip
-   * - `lizard --version`：按 scenario.verify
+   * - `lizard --version`：按 scenario.verify 序列（第 1 次是安装前预检）
    */
   function mockPython(scenario: Scenario) {
+    const verifyResults: Array<string | Error> = scenario.verify ?? [NO_MODULE_LIZARD];
+    let verifyCallIndex = 0;
     jestRef.mocked(childProcess.execFileSync).mockImplementation(((...args: unknown[]) => {
       const command = String(args[0]);
       const argv = args[1] as string[];
@@ -168,10 +172,12 @@ describe('ensurePythonDependencies 安装流程', () => {
         return '';
       }
       if (argv.includes('--version')) {
-        if (scenario.verify) {
-          throw scenario.verify;
+        const result = verifyResults[Math.min(verifyCallIndex, verifyResults.length - 1)];
+        verifyCallIndex += 1;
+        if (result instanceof Error) {
+          throw result;
         }
-        return '1.24.0';
+        return result;
       }
       throw new Error(`unexpected argv: ${argv.join(' ')}`);
     }) as never);
@@ -196,7 +202,7 @@ describe('ensurePythonDependencies 安装流程', () => {
   );
 
   test('pip 命令带 --timeout 60 与 300 秒整体超时，并用 PIP_INDEX_URL 指定源', async () => {
-    mockPython({});
+    mockPython({ verify: [NO_MODULE_LIZARD, '1.24.0'] });
     const result = await ensurePythonDependencies({ indexUrls: [ORIGINAL, MIRROR] });
     expect(result).toEqual({ ok: true });
     const [call] = pipInstallCalls();
@@ -206,7 +212,7 @@ describe('ensurePythonDependencies 安装流程', () => {
   });
 
   test('第一个源出现网络类失败时改用另一个源重试并成功', async () => {
-    mockPython({ pip: { [ORIGINAL]: NETWORK_ERROR } });
+    mockPython({ pip: { [ORIGINAL]: NETWORK_ERROR }, verify: [NO_MODULE_LIZARD, '1.24.0'] });
     const result = await ensurePythonDependencies({ indexUrls: [ORIGINAL, MIRROR] });
     expect(result).toEqual({ ok: true });
     expect(pipInstallCalls().map((call: { env: Record<string, string> }) => call.env.PIP_INDEX_URL)).toEqual([ORIGINAL, MIRROR]);
@@ -234,10 +240,8 @@ describe('ensurePythonDependencies 安装流程', () => {
   });
 
   test('pip 成功但 lizard --version 失败时视为失败并换源重试', async () => {
-    const verifyError = new Error(
-      "Command failed: python3 -m lizard --version\n/usr/bin/python3: No module named lizard"
-    );
-    mockPython({ verify: verifyError });
+    const verifyError = NO_MODULE_LIZARD;
+    mockPython({ verify: [NO_MODULE_LIZARD, verifyError] });
     const result = await ensurePythonDependencies({ indexUrls: [ORIGINAL, MIRROR] });
     expect(result.ok).toBe(false);
     expect(result.error).toContain('No module named lizard');
@@ -254,6 +258,21 @@ describe('ensurePythonDependencies 安装流程', () => {
     expect(result.ok).toBe(false);
     expect(result.error).toContain('ENOENT');
     expect(pipInstallCalls()).toHaveLength(1);
+  });
+
+  test('已预装 lizard 时跳过 pip install 直接成功', async () => {
+    mockPython({ verify: ['1.24.0'] });
+    const result = await ensurePythonDependencies({ indexUrls: [ORIGINAL, MIRROR] });
+    expect(result).toEqual({ ok: true });
+    expect(pipInstallCalls()).toHaveLength(0);
+    expect(core.info).toHaveBeenCalledWith(expect.stringContaining('already available'));
+  });
+
+  test('安装全部失败但环境里已有可用 lizard 时兜底验证成功', async () => {
+    mockPython({ pip: { [ORIGINAL]: NETWORK_ERROR, [MIRROR]: NETWORK_ERROR }, verify: [NO_MODULE_LIZARD, '1.24.0'] });
+    const result = await ensurePythonDependencies({ indexUrls: [ORIGINAL, MIRROR] });
+    expect(result).toEqual({ ok: true });
+    expect(pipInstallCalls()).toHaveLength(2);
   });
 });
 

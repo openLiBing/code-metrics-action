@@ -61487,6 +61487,15 @@ async function ensurePythonDependencies(options = {}) {
     const pipCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'pip-install-'));
     let lastError;
     try {
+        // 预检：runner 镜像可能已预装 lizard，此时无需 pip install（避免 pypi 不通时误报失败）
+        try {
+            const existingVersion = verifyLizard(pipCwd);
+            core.info(`Python dependencies already available (lizard ${existingVersion}), skip installation`);
+            return { ok: true };
+        }
+        catch {
+            // lizard 尚未安装，继续安装流程
+        }
         for (const indexUrl of indexUrls) {
             try {
                 core.info(`Installing Python dependencies (lizard==${version}) via ${indexUrl}...`);
@@ -61512,6 +61521,15 @@ async function ensurePythonDependencies(options = {}) {
                 lastError = e;
                 core.warning(`lizard is not usable after installing via ${indexUrl}: ${(0, errorSummary_1.summarizeError)(e)}`);
             }
+        }
+        // 安装流程全部失败时兜底再验证一次：环境里确实已有可用 lizard（例如并发/预装）时仍可恢复
+        try {
+            const lizardVersion = verifyLizard(pipCwd);
+            core.info(`Python dependencies are available after install failure (lizard ${lizardVersion})`);
+            return { ok: true };
+        }
+        catch {
+            // 保留安装阶段记录的 lastError
         }
     }
     finally {
