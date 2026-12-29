@@ -5,6 +5,13 @@ const DuplicationDetector = require('./detectors/DuplicationDetector');
 import { MetricsCalculator } from './calculators/MetricsCalculator';
 // 纯类型导入：仅编译期使用，tsc / ncc 产物中都会被完全擦除
 import type { ReportMetrics } from './calculators/MetricsCalculator';
+import {
+  DetectorName,
+  DetectorRunState,
+  DetectorStatuses,
+  normalizeDetectorStatuses
+} from './detectors/detectorStatus';
+import { ERROR_MESSAGE_MAX_LENGTH, truncateText } from './utils/errorSummary';
 const CoderepoUploader = require('./uploaders/CoderepoUploader');
 const ConfigLoader = require('./config/loader');
 const Logger = require('./utils/logger');
@@ -26,6 +33,9 @@ interface ScanUploadInfo {
   error?: string;
 }
 
+/** 失败探测器的错误原因摘要（探测器名 → 原因），供入口层写注解；没有失败探测器时为空对象 */
+type DetectorErrors = Partial<Record<DetectorName, string>>;
+
 /** 扫描结果：上报格式化后的指标（复用 ReportMetrics 契约）+ 检测信息 + 可选上传结果 */
 interface ScanResult extends ReportMetrics {
   detectionInfo: {
@@ -39,7 +49,14 @@ interface ScanResult extends ReportMetrics {
       duplication: boolean;
     };
   };
+  detectorErrors: DetectorErrors;
   uploadInfo?: ScanUploadInfo;
+}
+
+// 部分失败的失败原因汇总为上报 errorMessage："lizard: <原因>"（多个探测器以 "; " 分隔），截断到 500 字符以内
+function buildDetectorErrorMessage(detectorErrors: DetectorErrors): string {
+  const entries = Object.keys(detectorErrors).map((name) => `${name}: ${detectorErrors[name as DetectorName]}`);
+  return truncateText(entries.join('; '), ERROR_MESSAGE_MAX_LENGTH);
 }
 
 // 将日期格式化为 yyyy-MM-dd HH:mm:ss
@@ -122,27 +139,63 @@ class MetricsScanner {
     let lizardResult = {};
     let duplicationResult = {};
     const status = 0;
+    // 本次执行中三个探测器的运行状态（未启用的保持 not_applicable）与失败原因
+    const detectorStatuses = normalizeDetectorStatuses({});
+    const detectorErrors: DetectorErrors = {};
+    // 记录探测器结果上的运行状态：没有 status 字段的探测器结果视为 ok；failed 时保留原因摘要
+    const recordDetectorResult = (name: DetectorName, result: DetectorRunState | null | undefined) => {
+      detectorStatuses[name] = result?.status || 'ok';
+      if (detectorStatuses[name] === 'failed') {
+        detectorErrors[name] = result?.error || 'detector failed without error message';
+      }
+    };
+    // 运行一个探测器：抛错时标记为 failed 后原样抛出（sloc / duplication 失败整次扫描失败，保持现状）
+    const runDetector = async (name: DetectorName, detect: () => Promise<any>) => {
+      try {
+        const result = await detect();
+        recordDetectorResult(name, result);
+        return result;
+      } catch (error) {
+        detectorStatuses[name] = 'failed';
+        throw error;
+      }
+    };
 
     try {
       if (this.config.detectors?.sloc?.enabled !== false) {
         this.logger.info('Running scc detector (code size)...');
-        slocResult = await this.slocDetector.detect(resolvedSources);
+        slocResult = await runDetector('sloc', () => this.slocDetector.detect(resolvedSources));
       }
 
       if (this.config.detectors?.lizard?.enabled !== false) {
-        this.logger.info('Running lizard detector (function complexity)...');
-        lizardResult = await this.lizardDetector.detect(resolvedSources);
+        const installError = typeof options.lizardInstallError === 'string' ? options.lizardInstallError.trim() : '';
+        if (installError) {
+          // lizard 安装失败：不再运行 lizard（必然报 No module named lizard），直接按 failed 记录，
+          // 原因取安装阶段给出的失败摘要；函数级指标随之为 null 而不是 0
+          this.logger.error(`Skipping lizard detector: ${sanitize(installError)}`);
+          lizardResult = this.lizardDetector.getFailedResult(installError);
+          recordDetectorResult('lizard', lizardResult);
+        } else {
+          this.logger.info('Running lizard detector (function complexity)...');
+          lizardResult = await runDetector('lizard', () => this.lizardDetector.detect(resolvedSources));
+        }
       }
 
       if (this.config.detectors?.duplication?.enabled !== false) {
         this.logger.info('Running duplication detector (code duplication)...');
         // 传入 slocResult：既提供 codeScale（总重复率分母），也提供每个文件的 scc loc（文件重复率分母）
-        duplicationResult = await this.duplicationDetector.detect(resolvedSources, slocResult);
+        duplicationResult = await runDetector('duplication', () =>
+          this.duplicationDetector.detect(resolvedSources, slocResult)
+        );
       }
 
       const mergedMetrics = MetricsCalculator.mergeResults(slocResult, lizardResult, duplicationResult);
+      mergedMetrics.detectorStatuses = { ...detectorStatuses } as DetectorStatuses;
       MetricsCalculator.validate(mergedMetrics);
       const formattedMetrics = MetricsCalculator.formatForReport(mergedMetrics);
+
+      // 部分失败的失败原因（当前只有 lizard 失败不阻断扫描），随上报记录写入 errorMessage
+      const partialErrorMessage = buildDetectorErrorMessage(detectorErrors);
 
       // 从格式化结果中分离 fileDetails 和总体指标
       const { fileDetails, ...overallMetrics } = formattedMetrics;
@@ -164,7 +217,8 @@ class MetricsScanner {
             lizard: this.config.detectors?.lizard?.enabled !== false,
             duplication: this.config.detectors?.duplication?.enabled !== false
           }
-        }
+        },
+        detectorErrors: detectorErrors
       };
 
       this.logger.info(`Scan completed in ${durationMs}ms`);
@@ -223,7 +277,9 @@ class MetricsScanner {
           pipelineName: options.pipelineName,
           startTime: startTimeFormatted,
           endTime: endTimeFormatted,
-          status: status
+          status: status,
+          // 部分失败（lizard failed）时 status 仍为 0，失败原因写入 errorMessage
+          errorMessage: partialErrorMessage || undefined
         });
 
         if (uploadResult.success) {
@@ -258,18 +314,22 @@ class MetricsScanner {
       if (!options.skipUpload && (options.upload || this.config.uploader?.enabled)) {
         const endTimeFormatted = formatDateTime(new Date());
         try {
-          const errorReport = await this.uploader.upload({}, {
-            gitUrl: options.gitUrl,
-            branchName: options.branchName,
-            pipelineRunId: options.pipelineRunId,
-            commitId: options.commitId,
-            runNumber: options.runNumber,
-            pipelineName: options.pipelineName,
-            startTime: startTimeFormatted,
-            endTime: endTimeFormatted,
-            status: 1,
-            errorMessage: error.message
-          });
+          // 失败记录带上各探测器的最终状态（失败的探测器为 failed），便于平台区分是哪一步失败
+          const errorReport = await this.uploader.upload(
+            { detectorStatuses: { ...detectorStatuses } },
+            {
+              gitUrl: options.gitUrl,
+              branchName: options.branchName,
+              pipelineRunId: options.pipelineRunId,
+              commitId: options.commitId,
+              runNumber: options.runNumber,
+              pipelineName: options.pipelineName,
+              startTime: startTimeFormatted,
+              endTime: endTimeFormatted,
+              status: 1,
+              errorMessage: error.message
+            }
+          );
           // upload 对「序列化/写盘失败」走返回值而非 throw，这里必须消费返回值，
           // 否则错误上报失败会静默丢失（可观测性回归）
           if (errorReport && errorReport.success === false && errorReport.error) {

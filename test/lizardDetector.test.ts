@@ -125,6 +125,9 @@ test('detect 汇总 runLizard 结果为函数级明细与均值', async () => {
     expect(result.totalNloc).toBe(30);
     expect(result.averageFunctionLoc).toBe(15);
     expect(result.averageCyclomaticComplexity).toBe(1.5);
+    // 有函数的仓：探测器运行状态为 ok（不带 error）
+    expect(result.status).toBe('ok');
+    expect(result.error).toBeUndefined();
     // 同一文件的函数聚合为一条文件级明细
     expect(result.fileDetails.length).toBe(1);
     expect(result.fileDetails[0].functionCount).toBe(2);
@@ -133,7 +136,7 @@ test('detect 汇总 runLizard 结果为函数级明细与均值', async () => {
   }
 });
 
-test('detect 在函数总数为 0 时返回无数据空结果', async () => {
+test('detect 在函数总数为 0 时返回无数据空结果（not_applicable）', async () => {
   const os = require('os');
   const path = require('path');
   const fs = require('fs');
@@ -141,17 +144,66 @@ test('detect 在函数总数为 0 时返回无数据空结果', async () => {
   try {
     fs.writeFileSync(path.join(tempDir, 'config.txt'), 'hello\n', 'utf8');
     const detector = new LizardDetector({});
-    // runLizard 找不到 python3/lizard 时的真实降级形态：函数总数 0
+    // lizard 正常运行但没有找到函数：函数总数 0（与运行失败不同，后者见下一个用例）
     detector.runLizard = () => ({ totalFunctions: 0, totalNloc: 0, totalCC: 0, functions: [] });
     const result = await detector.detect(tempDir);
-    // 均值指标无数据返回 null，而不是误报为 0
+    // 均值指标无数据返回 null，而不是误报为 0；状态为 not_applicable
     expect(result.totalFunctions).toBe(0);
     expect(result.averageFunctionLoc).toBeNull();
     expect(result.averageCyclomaticComplexity).toBeNull();
     expect(result.fileDetails).toEqual([]);
+    expect(result.status).toBe('not_applicable');
+    expect(result.error).toBeUndefined();
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
+});
+
+test('detect 在 runLizard 抛错时返回 failed 状态与原因摘要（不再返回全 0）', async () => {
+  const os = require('os');
+  const path = require('path');
+  const fs = require('fs');
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lizard-failed-'));
+  try {
+    fs.writeFileSync(path.join(tempDir, 'a.js'), 'function f1() {}\n', 'utf8');
+    const detector = new LizardDetector({});
+    // 模拟 /usr/bin/python3: No module named lizard：命令回显是噪音行，摘要只保留关键行
+    detector.runLizard = () => {
+      throw new Error(
+        'Command failed: python3 -m lizard -f /tmp/lizard_input.txt --csv\n/usr/bin/python3: No module named lizard'
+      );
+    };
+    const result = await detector.detect(tempDir);
+    expect(result.status).toBe('failed');
+    expect(result.error).toBe('/usr/bin/python3: No module named lizard');
+    // 函数级指标全部为 null（不能是 0），也没有文件级明细
+    expect(result.averageFunctionLoc).toBeNull();
+    expect(result.averageCyclomaticComplexity).toBeNull();
+    expect(result.totalCyclomaticComplexity).toBeNull();
+    expect(result.cyclomaticComplexityPerFile).toBeNull();
+    expect(result.fileDetails).toEqual([]);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('getFailedResult 与 getEmptyResult 的运行状态与指标形态', () => {
+  const detector = new LizardDetector({});
+  const failed = detector.getFailedResult('pip failed');
+  expect(failed.status).toBe('failed');
+  expect(failed.error).toBe('pip failed');
+  expect(failed.totalFunctions).toBe(0);
+  expect(failed.averageFunctionLoc).toBeNull();
+  expect(failed.averageCyclomaticComplexity).toBeNull();
+  expect(failed.totalCyclomaticComplexity).toBeNull();
+  expect(failed.cyclomaticComplexityPerFile).toBeNull();
+
+  const empty = detector.getEmptyResult();
+  expect(empty.status).toBe('not_applicable');
+  expect(empty.error).toBeUndefined();
+  // 无函数仓沿用现状：均值 null，复杂度总量为 0
+  expect(empty.averageFunctionLoc).toBeNull();
+  expect(empty.totalCyclomaticComplexity).toBe(0);
 });
 
 export {};

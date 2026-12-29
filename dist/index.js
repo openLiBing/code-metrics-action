@@ -56652,26 +56652,36 @@ exports.z = function (fn) {
 /***/ }),
 
 /***/ 4264:
-/***/ ((__unused_webpack_module, exports) => {
+/***/ ((__unused_webpack_module, exports, __nccwpck_require__) => {
 
 "use strict";
 
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.MetricsCalculator = void 0;
 /**
  * 指标合并与上报格式化（纯逻辑层，无 IO 副作用）。
  * 三个检测器的输出契约以 interface 固化，跨模块传递不再依赖 any：
  * - 输入契约（SlocResult 等）：各键允许缺失——检测器可被禁用（整体为 {}），
  *   合并层对缺失字段有防御性兜底，缺哪些由 validate 运行时把关；
  * - 输出契约（MergedFileDetail / ReportMetrics）：字段完整，缺省值在本层归一化。
+ * - 探测器运行状态（status / error）由 detectorStatuses 承载：合并层只透传状态、不把 error 混入指标；
+ *   lizard 为 failed 时函数级四项指标固定为 null（后端据此写入 scan_failed 标记，不能是 0）。
  */
-Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.MetricsCalculator = void 0;
+const detectorStatus_1 = __nccwpck_require__(1403);
+// 探测器结果去掉运行状态字段（status / error）：状态由 scanner 汇总为 detectorStatuses，不混入指标
+function omitRunState(result) {
+    const metrics = { ...result };
+    delete metrics.status;
+    delete metrics.error;
+    return metrics;
+}
 class MetricsCalculator {
     static mergeResults(slocResult, lizardResult, duplicationResult) {
         // 合并总体指标（排除 fileDetails / identicalFileDetails / duplicationOccurrences，单独处理）
-        const { fileDetails: slocFileDetails, ...slocMetrics } = slocResult;
-        const { fileDetails: lizardFileDetails, ...lizardMetrics } = lizardResult;
+        const { fileDetails: slocFileDetails, ...slocMetrics } = omitRunState(slocResult);
+        const { fileDetails: lizardFileDetails, ...lizardMetrics } = omitRunState(lizardResult);
         // 显式提取 duplicationOccurrences，避免被 ...duplicationMetrics 散开混入总体指标
-        const { fileDetails: duplicationFileDetails, identicalFileDetails, duplicationOccurrences, ...duplicationMetrics } = duplicationResult;
+        const { fileDetails: duplicationFileDetails, identicalFileDetails, duplicationOccurrences, ...duplicationMetrics } = omitRunState(duplicationResult);
         // 合并文件级指标：以 sloc 的 fileDetails 为基础
         const fileDetails = MetricsCalculator.mergeFileDetails(slocFileDetails || [], lizardFileDetails || [], duplicationFileDetails || []);
         return {
@@ -56784,6 +56794,15 @@ class MetricsCalculator {
                 throw new Error(`Missing required metric: ${key}`);
             }
         }
+        // 探测器运行状态存在时，三个键必须固定存在且取值合法（上报契约）
+        if (metrics.detectorStatuses !== undefined && metrics.detectorStatuses !== null) {
+            for (const name of detectorStatus_1.DETECTOR_NAMES) {
+                const value = metrics.detectorStatuses[name];
+                if (!detectorStatus_1.DETECTOR_STATUS_VALUES.includes(value)) {
+                    throw new Error(`Invalid detector status: ${name}=${String(value)}`);
+                }
+            }
+        }
         return true;
     }
     /**
@@ -56800,8 +56819,14 @@ class MetricsCalculator {
         return Number.isNaN(num) ? null : num;
     }
     static formatForReport(metrics) {
-        // 分离 fileDetails、identicalFileDetails、duplicationOccurrences 和总体指标
-        const { fileDetails, identicalFileDetails, duplicationOccurrences, ...overallMetrics } = metrics;
+        // 分离 fileDetails、identicalFileDetails、duplicationOccurrences、detectorStatuses 和总体指标
+        const { fileDetails, identicalFileDetails, duplicationOccurrences, detectorStatuses, ...overallMetrics } = metrics;
+        // 未提供探测器状态的历史调用方（指标齐全，说明已启用的探测器都正常运行）按 ok 上报
+        const statuses = detectorStatuses
+            ? (0, detectorStatus_1.normalizeDetectorStatuses)(detectorStatuses)
+            : { sloc: 'ok', lizard: 'ok', duplication: 'ok' };
+        // lizard 探测失败：函数级四项指标固定为 null（不能是 0），后端据此写入 scan_failed 标记
+        const lizardFailed = statuses.lizard === 'failed';
         return {
             codeScale: Number(overallMetrics.codeScale) || 0,
             // 扫描代码总行数：代码 + 注释 + 空行的物理总行数（scc Lines 汇总，即 rawLines），
@@ -56811,10 +56836,12 @@ class MetricsCalculator {
             // 每文件 commentLines 明细仍随 fileDetails 落 file_detail，供文件级下钻
             commentLines: Number(overallMetrics.commentLines) || 0,
             // 总圈复杂度：lizard 函数圈复杂度总和（方法维度总量，与 avgCyclomaticComplexity 同源）
-            complexityCount: Number(overallMetrics.totalCyclomaticComplexity) || 0,
+            complexityCount: lizardFailed ? null : Number(overallMetrics.totalCyclomaticComplexity) || 0,
             // 文件维度圈复杂度：Σ函数圈复杂度 ÷ 含函数的文件数（lizard 口径，
             // 区别于方法维度的 avgCyclomaticComplexity）
-            cyclomaticComplexityPerFile: Number(overallMetrics.cyclomaticComplexityPerFile) || 0,
+            cyclomaticComplexityPerFile: lizardFailed
+                ? null
+                : Number(overallMetrics.cyclomaticComplexityPerFile) || 0,
             // 重复代码块数量：重复块出现位置总数（与 duplication_block 表行数一致）
             duplicatedBlocks: Number(overallMetrics.duplicatedBlocks) || 0,
             // 重复代码行数量：Σ 每文件重复行数（totalCodeDuplicationRate 的分子）
@@ -56828,7 +56855,8 @@ class MetricsCalculator {
             fileDetails: fileDetails || [],
             identicalFileDetails: identicalFileDetails || [],
             // 重复块出现位置列表（含明文 content），uploader 会 Base64 编码后分批上报
-            duplicationOccurrences: duplicationOccurrences || []
+            duplicationOccurrences: duplicationOccurrences || [],
+            detectorStatuses: statuses
         };
     }
 }
@@ -58100,6 +58128,7 @@ const os = __nccwpck_require__(857);
 const BaseDetector = __nccwpck_require__(1504);
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 const fileCollector_1 = __nccwpck_require__(8124);
+const errorSummary_1 = __nccwpck_require__(1307);
 class LizardDetector extends BaseDetector {
     constructor(config = {}) {
         super(config);
@@ -58122,9 +58151,14 @@ class LizardDetector extends BaseDetector {
             return this.getEmptyResult();
         }
         // Lizard 处理所有文件，统一获取函数数、函数代码行数和圈复杂度
-        let lizardResult = { totalFunctions: 0, totalNloc: 0, totalCC: 0, functions: [] };
-        if (uniqueFiles.length > 0) {
+        let lizardResult;
+        try {
             lizardResult = this.runLizard(uniqueFiles);
+        }
+        catch (error) {
+            // lizard 运行失败（未安装、执行超时、输出不可解析等）：按 failed 返回并附带原因，
+            // 不能再退化成全 0 结果（0 会被后端当成真实指标入库）
+            return this.getFailedResult((0, errorSummary_1.summarizeError)(error));
         }
         const totalFunctions = lizardResult.totalFunctions;
         const totalNloc = lizardResult.totalNloc;
@@ -58136,6 +58170,7 @@ class LizardDetector extends BaseDetector {
         const fileDetails = this.aggregateFileDetails(lizardResult.functions, sources);
         // 到达此处 totalFunctions 必然大于 0（为 0 时已提前返回 getEmptyResult）
         return {
+            status: 'ok',
             totalFunctions,
             totalNloc,
             averageFunctionLoc: parseFloat((totalNloc / totalFunctions).toFixed(2)),
@@ -58214,8 +58249,9 @@ class LizardDetector extends BaseDetector {
                     console.warn(`Failed to parse lizard output: ${parseError.message}`);
                 }
             }
-            console.warn(`Lizard detection warning: ${error.message}`);
-            return { totalFunctions: 0, totalNloc: 0, totalCC: 0, functions: [] };
+            // 没有可解析的部分输出：向上抛出，由 detect() 标记为 failed（而不是返回全 0）
+            console.warn(`Lizard detection failed: ${error.message}`);
+            throw error;
         }
     }
     parseTextOutput(content) {
@@ -58266,12 +58302,27 @@ class LizardDetector extends BaseDetector {
         // 函数总数为 0（lizard 不支持的语言、纯配置/文本仓等）时两个均值指标不适用，
         // 返回 null 表示无数据，避免 0 被当成真实指标展示与排序
         return {
+            status: 'not_applicable',
             totalFunctions: 0,
             totalNloc: 0,
             averageFunctionLoc: null,
             totalCyclomaticComplexity: 0,
             averageCyclomaticComplexity: null,
             cyclomaticComplexityPerFile: 0,
+            fileDetails: []
+        };
+    }
+    // lizard 运行失败（未安装 / 执行报错 / 输出不可解析）：函数级指标全部为 null，附带失败原因摘要
+    getFailedResult(error) {
+        return {
+            status: 'failed',
+            error: error,
+            totalFunctions: 0,
+            totalNloc: 0,
+            averageFunctionLoc: null,
+            totalCyclomaticComplexity: null,
+            averageCyclomaticComplexity: null,
+            cyclomaticComplexityPerFile: null,
             fileDetails: []
         };
     }
@@ -58782,6 +58833,53 @@ module.exports = SlocDetector;
 
 /***/ }),
 
+/***/ 1403:
+/***/ ((__unused_webpack_module, exports) => {
+
+"use strict";
+
+/**
+ * 探测器运行状态模型（sloc / lizard / duplication 共用）。
+ *
+ * - ok：探测器正常运行，指标可用
+ * - not_applicable：探测器未启用，或仓内没有可分析对象（如没有函数），均值类指标为 null
+ * - failed：探测器运行失败（依赖安装失败、执行报错、输出不可解析），对应指标为 null 而不是 0
+ *
+ * 状态随上报数据顶层字段 detectorStatuses 一并上报，供后端区分"无函数"与"探测失败"。
+ */
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.failedDetectorNames = exports.normalizeDetectorStatuses = exports.isDetectorStatus = exports.DETECTOR_STATUS_VALUES = exports.DETECTOR_NAMES = void 0;
+exports.DETECTOR_NAMES = ['sloc', 'lizard', 'duplication'];
+exports.DETECTOR_STATUS_VALUES = ['ok', 'not_applicable', 'failed'];
+function isDetectorStatus(value) {
+    return typeof value === 'string' && exports.DETECTOR_STATUS_VALUES.includes(value);
+}
+exports.isDetectorStatus = isDetectorStatus;
+/** 归一化为三键齐全的状态：缺省或非法的键按 not_applicable 处理（探测器未执行） */
+function normalizeDetectorStatuses(value) {
+    const statuses = {
+        sloc: 'not_applicable',
+        lizard: 'not_applicable',
+        duplication: 'not_applicable'
+    };
+    for (const name of exports.DETECTOR_NAMES) {
+        const raw = value ? value[name] : undefined;
+        if (isDetectorStatus(raw)) {
+            statuses[name] = raw;
+        }
+    }
+    return statuses;
+}
+exports.normalizeDetectorStatuses = normalizeDetectorStatuses;
+/** 失败探测器名称列表（按 sloc / lizard / duplication 固定顺序） */
+function failedDetectorNames(statuses) {
+    return exports.DETECTOR_NAMES.filter((name) => statuses?.[name] === 'failed');
+}
+exports.failedDetectorNames = failedDetectorNames;
+
+
+/***/ }),
+
 /***/ 1730:
 /***/ ((module, exports, __nccwpck_require__) => {
 
@@ -58792,14 +58890,15 @@ const core = __nccwpck_require__(7484);
 const { MetricsScanner, ConfigLoader } = __nccwpck_require__(4105);
 const path = __nccwpck_require__(6928);
 const fs = __nccwpck_require__(9896);
-const os = __nccwpck_require__(857);
-const { execSync, execFile, execFileSync } = __nccwpck_require__(5317);
+const { execSync, execFileSync } = __nccwpck_require__(5317);
 const { sanitize } = __nccwpck_require__(3262);
 const { normalizePathInput, resolveSourceDir, extractCleanGitUrl, isFullGitUrl, isValidRepoShortName, isWithinWorkspace, resolveGitUrl, resolveRefFromGit, shouldAllowDetachedInference, deriveCommitId } = __nccwpck_require__(3316);
 const { planRefAttribution, parseRefInventory, needsInventory, isSafeRef, buildUnsupportedRefMessage, classifyRef, selfCheckCandidates } = __nccwpck_require__(8626);
 const { IS_GITHUB, ciEnv, resolveCiBranch, resolveRepoUrlFromEnv, setCiOutput } = __nccwpck_require__(42);
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 const summary_1 = __nccwpck_require__(8633);
+const pythonDeps_1 = __nccwpck_require__(1597);
+const detectorStatus_1 = __nccwpck_require__(1403);
 // 兼容下划线格式的环境变量名（CI 平台 env 块通常不支持连字符变量名）
 // 优先读取 INPUT_<NAME> (连字符)，回退到 INPUT_<NAME> (下划线)
 function getInput(name) {
@@ -58835,55 +58934,6 @@ function appendAtomgitOutput(lines, logLabel) {
     catch (e) {
         core.warning(`写入${logLabel}失败: ${e.message}`);
     }
-}
-// ===== pip 依赖安装的索引源选择（参考 pre-commit-action 方案）=====
-// 不硬编码单一镜像：先测速 PyPI 源站与华为镜像，选可用且更快的一个作为本次安装的 PIP_INDEX_URL，
-// 避免执行机到某个源出网被重置（Connection reset by peer）时安装必然失败
-// 镜像地址改为环境变量注入（PIP_MIRROR_DEFAULT），源码不再硬编码第三方镜像公网地址；
-// 未配置时回退默认值（与原硬编码值一致，等价变换）（Ref #22，与 pre-commit-action #12 同款）
-const PIP_MIRROR_DEFAULT = process.env.PIP_MIRROR_DEFAULT || 'https://mirrors.huaweicloud.com/repository/pypi/simple';
-const PIP_ORIGINAL = 'https://pypi.org/simple'; // gitleaks:allow 官方 PyPI 源，功能必需
-const PIP_SPEED_TEST_TIMEOUT = 5;
-// 探测索引源首字节耗时（毫秒），超时或不可达返回 -1。
-// 只请求该索引下 lizard 单包页面的首个字节（-r 0-0 + time_starttransfer）：
-// 整个 simple 索引页面体积很大，5 秒内拉不完会被误判为不可达，导致测速失去区分度
-function testUrlSpeed(indexUrl) {
-    const probeUrl = `${indexUrl.replace(/\/$/, '')}/lizard/`;
-    return new Promise((resolve) => {
-        execFile('curl', [
-            '-s', '-o', '/dev/null', '-w', '%{time_starttransfer}',
-            '--max-time', String(PIP_SPEED_TEST_TIMEOUT),
-            '-r', '0-0', probeUrl
-        ], { encoding: 'utf8', timeout: (PIP_SPEED_TEST_TIMEOUT + 2) * 1000 }, (err, stdout) => {
-            // 镜像忽略 Range 返回全量时会被 --max-time 截断（err 非空），
-            // 但首字节耗时已由 -w 写出，仍可据此比较，故 err 非空也尝试解析
-            const seconds = parseFloat((stdout || '').trim());
-            resolve(isNaN(seconds) || seconds <= 0 ? -1 : Math.round(seconds * 1000));
-        });
-    });
-}
-// 并行测速 PyPI 源站与华为镜像（串行探测在双超时场景下要白等两倍时间），
-// 返回可用且更快的索引地址
-async function detectPipIndexUrl() {
-    core.info('Probing pip index reachability...');
-    const [originalMs, mirrorMs] = await Promise.all([
-        testUrlSpeed(PIP_ORIGINAL),
-        testUrlSpeed(PIP_MIRROR_DEFAULT)
-    ]);
-    core.info(`pypi.org: ${originalMs >= 0 ? originalMs + 'ms' : 'unreachable'}`);
-    core.info(`huaweicloud mirror: ${mirrorMs >= 0 ? mirrorMs + 'ms' : 'unreachable'}`);
-    // 两侧都不可达时回退源站（与 pre-commit-action 行为一致）
-    if (originalMs < 0 && mirrorMs < 0) {
-        core.warning('Both pypi.org and huaweicloud mirror are unreachable, fallback to pypi.org');
-        return PIP_ORIGINAL;
-    }
-    if (originalMs < 0) {
-        return PIP_MIRROR_DEFAULT;
-    }
-    if (mirrorMs < 0) {
-        return PIP_ORIGINAL;
-    }
-    return originalMs <= mirrorMs ? PIP_ORIGINAL : PIP_MIRROR_DEFAULT;
 }
 async function run() {
     try {
@@ -59170,6 +59220,8 @@ async function run() {
         }
         config.detectors.duplication.minLines = minLines;
         config.output = outputFile;
+        // fail-on-partial-failure（默认 false）：任一探测器 failed 时，在上报完成后把步骤标为失败
+        const failOnPartialFailure = ['true', '1', 'yes'].includes(getInput('fail-on-partial-failure').trim().toLowerCase());
         // 上传配置：插件默认上传到 openLiBing（已移除 upload 开关）
         if (coderepoUrl) {
             config.uploader = {
@@ -59184,63 +59236,10 @@ async function run() {
             };
         }
         core.info(`Upload auth mode: ${useOidc ? 'oidc (new endpoint /action-api)' : 'aksk (legacy endpoint /openlibing-coderepo)'}`);
-        // 自动安装 Python 依赖（用户无需在 workflow 中手动配置 install_dependency 步骤）
-        // 固定 lizard 版本，避免不同执行机装到不同版本导致指标基线不可比
-        const LIZARD_VERSION = '1.24.0';
-        // 先测速选定 pip 索引源；仅在本次安装子进程中通过 PIP_INDEX_URL 注入，
-        // 不改写执行机的 pip 配置文件（self-hosted 常驻机上写全局配置会跨任务持久生效）
-        const pipIndexUrl = await detectPipIndexUrl();
-        // pip 探测与安装统一在临时空目录执行（Ref #71，与 sec-comp #39 同款）：
-        // python -m 会把 cwd 置于 sys.path 首位，被测仓根目录的 pip.py / pip/ 可遮蔽官方 pip
-        // 实现任意代码执行；空目录 cwd 使工作区不再位于 sys.path，遮蔽面消除。
-        // 同时改用 execFileSync 参数数组直传，不经 shell 解析（Ref #26 同类面）
-        const pipCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'pip-install-'));
-        try {
-            // --break-system-packages 是 pip 23.0.1 起才提供的 PEP 668 放行开关，旧版 pip 传入会直接报
-            // "no such option" 导致 lizard 安装失败，故先探测 pip 是否支持该参数，再决定是否携带
-            let supportsBreakSystemPackages = false;
-            try {
-                const pipInstallHelp = execFileSync('python3', ['-m', 'pip', 'install', '--help'], {
-                    encoding: 'utf8',
-                    timeout: 30000,
-                    stdio: ['pipe', 'pipe', 'pipe'],
-                    cwd: pipCwd
-                });
-                supportsBreakSystemPackages = pipInstallHelp.includes('--break-system-packages');
-            }
-            catch (e) {
-                // 探测失败按不支持处理（旧版 pip 无该选项），走不带该参数的命令
-                core.debug(`pip install --help probe failed: ${e.message}`);
-            }
-            const pipInstallArgs = [
-                '-m', 'pip', 'install',
-                ...(supportsBreakSystemPackages ? ['--break-system-packages'] : []),
-                `lizard==${LIZARD_VERSION}`
-            ];
-            try {
-                core.info(`Installing Python dependencies (lizard==${LIZARD_VERSION}) via ${pipIndexUrl}...`);
-                execFileSync('python3', pipInstallArgs, {
-                    stdio: 'inherit',
-                    timeout: 120000,
-                    env: { ...process.env, PIP_INDEX_URL: pipIndexUrl },
-                    cwd: pipCwd
-                });
-                core.info('Python dependencies installed successfully');
-            }
-            catch (e) {
-                // lizard 装不上时函数级指标会静默上报为 0，故按 error 记录便于及时发现
-                core.error(`Python dependency installation failed: ${e.message}. Function-level metrics may be 0.`);
-            }
-        }
-        finally {
-            // 清理临时目录，不在 runner 上残留
-            try {
-                fs.rmSync(pipCwd, { recursive: true, force: true });
-            }
-            catch (e) {
-                // 忽略清理失败
-            }
-        }
+        // 自动安装 Python 依赖（用户无需在 workflow 中手动配置 install_dependency 步骤）：
+        // 固定 lizard 版本，安装失败按失败分类换源重试，成功以 `python3 -m lizard --version` 为准；
+        // 两个源都失败时不阻断扫描，lizard 探测器按 failed 上报（函数级指标为 null 而不是 0）
+        const lizardInstall = await (0, pythonDeps_1.ensurePythonDependencies)();
         core.info('Starting code metrics scan...');
         // 只输出目录基名，不落 runner 绝对路径（Ref #60，与 sec-comp #36 同款）
         core.info(`Source directory: ${path.basename(config.sourceDir)}`);
@@ -59256,6 +59255,8 @@ async function run() {
             sourceDir: config.sourceDir,
             output: config.output,
             upload: true,
+            // lizard 安装失败：扫描阶段跳过 lizard 并标记为 failed（函数级指标上报 null）
+            lizardInstallError: lizardInstall.error,
             // tag / commitId / 非法 ref：跳过上报（仍完成扫描并输出结果）
             skipUpload: Boolean(skipUploadReason),
             gitUrl: gitUrl,
@@ -59322,6 +59323,17 @@ async function run() {
         core.info(`Avg cyclomatic complexity: ${displayValue(result.avgCyclomaticComplexity)}`);
         core.info(`Code duplication rate: ${result.totalCodeDuplicationRate}%`);
         core.info(`File duplication rate: ${result.totalFileDuplicationRate}%`);
+        // 探测器运行状态与失败注解：失败的探测器用 error 注解展示原因（不改变步骤成功/失败）
+        const statuses = result.detectorStatuses;
+        core.info(`Detector statuses: sloc=${statuses.sloc}, lizard=${statuses.lizard}, duplication=${statuses.duplication}`);
+        for (const [detectorName, detectorError] of Object.entries(result.detectorErrors || {})) {
+            core.error(`Detector ${detectorName} failed: ${detectorError}`);
+        }
+        // fail-on-partial-failure：任一探测器 failed 时把步骤标为失败（此时上报已完成，记录已带 detectorStatuses）
+        const failedDetectors = (0, detectorStatus_1.failedDetectorNames)(statuses);
+        if (failOnPartialFailure && failedDetectors.length > 0) {
+            core.setFailed(`Code metrics scan completed with failed detector(s): ${failedDetectors.join(', ')}`);
+        }
     }
     catch (error) {
         core.setFailed(`Action failed with error: ${error.message}`);
@@ -59344,6 +59356,8 @@ const LizardDetector = __nccwpck_require__(5005);
 const DuplicationDetector = __nccwpck_require__(8137);
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 const MetricsCalculator_1 = __nccwpck_require__(4264);
+const detectorStatus_1 = __nccwpck_require__(1403);
+const errorSummary_1 = __nccwpck_require__(1307);
 const CoderepoUploader = __nccwpck_require__(8024);
 const ConfigLoader = __nccwpck_require__(1839);
 const Logger = __nccwpck_require__(7893);
@@ -59351,6 +59365,11 @@ const FileUtils = __nccwpck_require__(5213);
 const fileCollector_1 = __nccwpck_require__(8124);
 const path = __nccwpck_require__(6928);
 const { sanitize } = __nccwpck_require__(3262);
+// 部分失败的失败原因汇总为上报 errorMessage："lizard: <原因>"（多个探测器以 "; " 分隔），截断到 500 字符以内
+function buildDetectorErrorMessage(detectorErrors) {
+    const entries = Object.keys(detectorErrors).map((name) => `${name}: ${detectorErrors[name]}`);
+    return (0, errorSummary_1.truncateText)(entries.join('; '), errorSummary_1.ERROR_MESSAGE_MAX_LENGTH);
+}
 // 将日期格式化为 yyyy-MM-dd HH:mm:ss
 function formatDateTime(date) {
     // 固定按东八区输出：CI runner 容器时区多为 UTC，用本地组件取值会使检测时间比实际早 8 小时
@@ -59408,23 +59427,58 @@ class MetricsScanner {
         let lizardResult = {};
         let duplicationResult = {};
         const status = 0;
+        // 本次执行中三个探测器的运行状态（未启用的保持 not_applicable）与失败原因
+        const detectorStatuses = (0, detectorStatus_1.normalizeDetectorStatuses)({});
+        const detectorErrors = {};
+        // 记录探测器结果上的运行状态：没有 status 字段的探测器结果视为 ok；failed 时保留原因摘要
+        const recordDetectorResult = (name, result) => {
+            detectorStatuses[name] = result?.status || 'ok';
+            if (detectorStatuses[name] === 'failed') {
+                detectorErrors[name] = result?.error || 'detector failed without error message';
+            }
+        };
+        // 运行一个探测器：抛错时标记为 failed 后原样抛出（sloc / duplication 失败整次扫描失败，保持现状）
+        const runDetector = async (name, detect) => {
+            try {
+                const result = await detect();
+                recordDetectorResult(name, result);
+                return result;
+            }
+            catch (error) {
+                detectorStatuses[name] = 'failed';
+                throw error;
+            }
+        };
         try {
             if (this.config.detectors?.sloc?.enabled !== false) {
                 this.logger.info('Running scc detector (code size)...');
-                slocResult = await this.slocDetector.detect(resolvedSources);
+                slocResult = await runDetector('sloc', () => this.slocDetector.detect(resolvedSources));
             }
             if (this.config.detectors?.lizard?.enabled !== false) {
-                this.logger.info('Running lizard detector (function complexity)...');
-                lizardResult = await this.lizardDetector.detect(resolvedSources);
+                const installError = typeof options.lizardInstallError === 'string' ? options.lizardInstallError.trim() : '';
+                if (installError) {
+                    // lizard 安装失败：不再运行 lizard（必然报 No module named lizard），直接按 failed 记录，
+                    // 原因取安装阶段给出的失败摘要；函数级指标随之为 null 而不是 0
+                    this.logger.error(`Skipping lizard detector: ${sanitize(installError)}`);
+                    lizardResult = this.lizardDetector.getFailedResult(installError);
+                    recordDetectorResult('lizard', lizardResult);
+                }
+                else {
+                    this.logger.info('Running lizard detector (function complexity)...');
+                    lizardResult = await runDetector('lizard', () => this.lizardDetector.detect(resolvedSources));
+                }
             }
             if (this.config.detectors?.duplication?.enabled !== false) {
                 this.logger.info('Running duplication detector (code duplication)...');
                 // 传入 slocResult：既提供 codeScale（总重复率分母），也提供每个文件的 scc loc（文件重复率分母）
-                duplicationResult = await this.duplicationDetector.detect(resolvedSources, slocResult);
+                duplicationResult = await runDetector('duplication', () => this.duplicationDetector.detect(resolvedSources, slocResult));
             }
             const mergedMetrics = MetricsCalculator_1.MetricsCalculator.mergeResults(slocResult, lizardResult, duplicationResult);
+            mergedMetrics.detectorStatuses = { ...detectorStatuses };
             MetricsCalculator_1.MetricsCalculator.validate(mergedMetrics);
             const formattedMetrics = MetricsCalculator_1.MetricsCalculator.formatForReport(mergedMetrics);
+            // 部分失败的失败原因（当前只有 lizard 失败不阻断扫描），随上报记录写入 errorMessage
+            const partialErrorMessage = buildDetectorErrorMessage(detectorErrors);
             // 从格式化结果中分离 fileDetails 和总体指标
             const { fileDetails, ...overallMetrics } = formattedMetrics;
             const endTime = new Date();
@@ -59443,7 +59497,8 @@ class MetricsScanner {
                         lizard: this.config.detectors?.lizard?.enabled !== false,
                         duplication: this.config.detectors?.duplication?.enabled !== false
                     }
-                }
+                },
+                detectorErrors: detectorErrors
             };
             this.logger.info(`Scan completed in ${durationMs}ms`);
             // 诊断日志：输出扫描结果规模，用于定位大数据量下的序列化超限问题
@@ -59497,7 +59552,9 @@ class MetricsScanner {
                     pipelineName: options.pipelineName,
                     startTime: startTimeFormatted,
                     endTime: endTimeFormatted,
-                    status: status
+                    status: status,
+                    // 部分失败（lizard failed）时 status 仍为 0，失败原因写入 errorMessage
+                    errorMessage: partialErrorMessage || undefined
                 });
                 if (uploadResult.success) {
                     // report 接口已不返回 recordId，改为输出 OBS 全量文件地址便于追溯；
@@ -59530,7 +59587,8 @@ class MetricsScanner {
             if (!options.skipUpload && (options.upload || this.config.uploader?.enabled)) {
                 const endTimeFormatted = formatDateTime(new Date());
                 try {
-                    const errorReport = await this.uploader.upload({}, {
+                    // 失败记录带上各探测器的最终状态（失败的探测器为 failed），便于平台区分是哪一步失败
+                    const errorReport = await this.uploader.upload({ detectorStatuses: { ...detectorStatuses } }, {
                         gitUrl: options.gitUrl,
                         branchName: options.branchName,
                         pipelineRunId: options.pipelineRunId,
@@ -60315,6 +60373,79 @@ function setCiOutput(name, value) {
     core.setOutput(name, value === null || value === undefined ? '' : value);
 }
 module.exports = { IS_GITHUB, ciEnv, resolveCiBranch, resolveBranchName, resolveRepoUrlFromEnv, setCiOutput };
+
+
+/***/ }),
+
+/***/ 1307:
+/***/ ((__unused_webpack_module, exports, __nccwpck_require__) => {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.summarizeError = exports.meaningfulErrorLines = exports.errorText = exports.truncateText = exports.ERROR_MESSAGE_MAX_LENGTH = void 0;
+/**
+ * 错误摘要：从子进程输出 / 异常对象中提取单行、限长的关键原因，
+ * 用于上报的 errorMessage、探测器注解与本地 metrics.json，避免整段 stderr 灌入上报数据。
+ */
+const { sanitize } = __nccwpck_require__(3262);
+/** 日志噪音行：命令回显（含完整参数）、pip 重试告警、Python traceback 栈帧、依赖已满足提示等 */
+const NOISE_LINE_RE = /^(\d+\s+)?Command failed:|^(WARNING: Retrying|Traceback \(most recent call last\):|\s*File "|Requirement already satisfied)/;
+/** 关键行：错误、异常、模块缺失、超时、退出码/信号类错误、权限与 PEP 668 受管环境等 */
+const KEY_LINE_RE = /(\bERROR\b|\w*Error\b|\w*Exception\b|No module named|timed out|timeout|ETIMEDOUT|ENOENT|EACCES|EPERM|ENOTFOUND|ECONN[A-Z]+|EAI_AGAIN|\bdenied\b|externally-managed|No matching distribution|Could not find a version|spawnSync|\bspawn\b)/i;
+/** 上报 errorMessage 与探测器失败原因的最大长度（契约：截断到 500 字符以内） */
+exports.ERROR_MESSAGE_MAX_LENGTH = 500;
+/** 按长度截断文本（超长时以 ... 结尾，总长不超过 maxLength） */
+function truncateText(text, maxLength) {
+    if (text.length <= maxLength) {
+        return text;
+    }
+    if (maxLength <= 3) {
+        return text.slice(0, maxLength);
+    }
+    return `${text.slice(0, maxLength - 3)}...`;
+}
+exports.truncateText = truncateText;
+/** 把任意异常对象转成可读文本：退出码 / 错误码 + message（execSync 的 message 已含 stderr） */
+function errorText(error) {
+    if (typeof error === 'string') {
+        return error;
+    }
+    if (error instanceof Error) {
+        // Node 子进程错误对象带 code（退出码或 ENOENT / ETIMEDOUT 等错误码），标准 Error 类型上没有该字段
+        return [String(error.code ?? ''), error.message].filter(Boolean).join(' ');
+    }
+    if (error && typeof error === 'object') {
+        const { code, message } = error;
+        return [code, message].filter((part) => part !== undefined && part !== null && part !== '').join(' ');
+    }
+    return error === undefined || error === null ? '' : String(error);
+}
+exports.errorText = errorText;
+/** 异常文本去掉噪音行后的非空行（保留原始顺序），供失败分类与摘要共用 */
+function meaningfulErrorLines(error) {
+    return errorText(error)
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0 && !NOISE_LINE_RE.test(line));
+}
+exports.meaningfulErrorLines = meaningfulErrorLines;
+/**
+ * 提取关键摘要：丢弃噪音行 → 优先保留关键行（去重）→ 没有关键行时保留全部非空行 → 以 " | " 连接。
+ * 输出经 sanitize 处理为单行，并截断到 maxLength 以内。
+ */
+function summarizeError(raw, maxLength = exports.ERROR_MESSAGE_MAX_LENGTH) {
+    const lines = meaningfulErrorLines(raw);
+    const keyLines = lines.filter((line) => KEY_LINE_RE.test(line));
+    const picked = [];
+    for (const line of keyLines.length > 0 ? keyLines : lines) {
+        if (!picked.includes(line)) {
+            picked.push(line);
+        }
+    }
+    return truncateText(sanitize(picked.join(' | ')).trim(), maxLength);
+}
+exports.summarizeError = summarizeError;
 
 
 /***/ }),
@@ -61197,6 +61328,206 @@ module.exports = {
     shouldAllowDetachedInference,
     deriveCommitId
 };
+
+
+/***/ }),
+
+/***/ 1597:
+/***/ ((__unused_webpack_module, exports, __nccwpck_require__) => {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.ensurePythonDependencies = exports.detectPipIndexUrls = exports.rankPipIndexUrls = exports.classifyInstallFailure = exports.PIP_INDEX_MIRROR_DEFAULT = exports.PIP_INDEX_ORIGINAL = void 0;
+/**
+ * Python 依赖（lizard）安装（参考 pre-commit-action 方案）。
+ *
+ * - 索引源：先测速 pypi.org 源站与华为云镜像，测速结果只用于判断可达性与决定先试哪一个；
+ *   所选源在下载阶段变慢或失败时，按失败分类改用另一个源重试一次；
+ * - 失败分类：网络类失败（读超时、连接失败、域名解析失败、SSL 错误、下载中断、镜像中找不到该版本）
+ *   自动换源重试；非网络类失败（python3 缺失、pip 不可用、PEP 668 受管环境、权限不足）不重试；
+ * - 成功判据：`python3 -m lizard --version` 退出码为 0，而不只看 pip 的退出码；
+ * - 安装失败不阻断扫描：返回失败原因摘要，由 lizard 探测器按 failed 上报（函数级指标为 null 而不是 0）。
+ *
+ * 镜像地址由环境变量 PIP_MIRROR_DEFAULT 注入，未配置时回退默认值；
+ * 索引地址只在本次安装子进程中通过 PIP_INDEX_URL 注入，不改写执行机的 pip 配置文件。
+ */
+const errorSummary_1 = __nccwpck_require__(1307);
+const core = __nccwpck_require__(7484);
+const childProcess = __nccwpck_require__(5317);
+const fs = __nccwpck_require__(9896);
+const os = __nccwpck_require__(857);
+const path = __nccwpck_require__(6928);
+exports.PIP_INDEX_ORIGINAL = 'https://pypi.org/simple'; // gitleaks:allow 官方 PyPI 源，功能必需
+exports.PIP_INDEX_MIRROR_DEFAULT = 'https://mirrors.huaweicloud.com/repository/pypi/simple';
+const SPEED_TEST_TIMEOUT_SECONDS = 5;
+// 固定 lizard 版本，避免不同执行机装到不同版本导致指标基线不可比
+const LIZARD_VERSION = '1.24.0';
+// pip 读超时（默认 15 秒在镜像下载大包时容易超时）
+const PIP_READ_TIMEOUT_SECONDS = 60;
+// 单次安装（含下载）的整体超时
+const INSTALL_TIMEOUT_MS = 300 * 1000;
+const PROBE_TIMEOUT_MS = 30 * 1000;
+const MAX_STDERR_BYTES = 10 * 1024 * 1024;
+/** 网络类失败特征：读超时 / 连接失败 / 域名解析失败 / SSL 错误 / 下载中断 / 镜像中找不到该版本 */
+const NETWORK_ERROR_PATTERNS = [
+    /timed? ?out|timeout|ETIMEDOUT/i,
+    /ECONNREFUSED|ECONNRESET|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|EPIPE/,
+    /connection (reset|refused|aborted|broken|failed)|ConnectionError/i,
+    /ENOTFOUND|EAI_AGAIN|getaddrinfo|name resolution|name or service not known|nodename nor servname/i,
+    /\bssl\b|sslv|tlsv|certificate/i,
+    /IncompleteRead|ProtocolError|ChunkedEncoding|ServerDisconnected|RemoteDisconnected/i,
+    /No matching distribution|Could not find a version/i
+];
+/** 失败分类：只看去掉命令回显后的错误行（命令行参数里的 --timeout 不能触发网络类判定） */
+function classifyInstallFailure(error) {
+    const text = (0, errorSummary_1.meaningfulErrorLines)(error).join('\n');
+    return NETWORK_ERROR_PATTERNS.some((pattern) => pattern.test(text)) ? 'network' : 'other';
+}
+exports.classifyInstallFailure = classifyInstallFailure;
+// 探测索引源首字节耗时（毫秒），超时或不可达返回 -1。
+// 只请求该索引下 lizard 单包页面的首个字节（-r 0-0 + time_starttransfer）：
+// 整个 simple 索引页面体积很大，5 秒内拉不完会被误判为不可达，导致测速失去区分度
+function testUrlSpeed(indexUrl) {
+    const probeUrl = `${indexUrl.replace(/\/$/, '')}/lizard/`;
+    return new Promise((resolve) => {
+        childProcess.execFile('curl', [
+            '-s', '-o', '/dev/null', '-w', '%{time_starttransfer}',
+            '--max-time', String(SPEED_TEST_TIMEOUT_SECONDS),
+            '-r', '0-0', probeUrl
+        ], { encoding: 'utf8', timeout: (SPEED_TEST_TIMEOUT_SECONDS + 2) * 1000 }, (err, stdout) => {
+            // 镜像忽略 Range 返回全量时会被 --max-time 截断（err 非空），
+            // 但首字节耗时已由 -w 写出，仍可据此比较，故 err 非空也尝试解析
+            const seconds = parseFloat((stdout || '').trim());
+            resolve(isNaN(seconds) || seconds <= 0 ? -1 : Math.round(seconds * 1000));
+        });
+    });
+}
+/** 决定尝试顺序：可达且更快的源先试，不可达的源排后（仍作为换源重试的候选）；都不可达时源站优先 */
+function rankPipIndexUrls(originalMs, mirrorMs, originalUrl, mirrorUrl) {
+    if (originalMs < 0 && mirrorMs >= 0) {
+        return [mirrorUrl, originalUrl];
+    }
+    if (mirrorMs < 0 && originalMs >= 0) {
+        return [originalUrl, mirrorUrl];
+    }
+    return originalMs <= mirrorMs ? [originalUrl, mirrorUrl] : [mirrorUrl, originalUrl];
+}
+exports.rankPipIndexUrls = rankPipIndexUrls;
+// 并行测速 PyPI 源站与华为云镜像（串行探测在双超时场景下要白等两倍时间），返回尝试顺序
+async function detectPipIndexUrls(mirrorUrl = process.env.PIP_MIRROR_DEFAULT || exports.PIP_INDEX_MIRROR_DEFAULT) {
+    core.info('Probing pip index reachability...');
+    const [originalMs, mirrorMs] = await Promise.all([
+        testUrlSpeed(exports.PIP_INDEX_ORIGINAL),
+        testUrlSpeed(mirrorUrl)
+    ]);
+    core.info(`pypi.org: ${originalMs >= 0 ? originalMs + 'ms' : 'unreachable'}`);
+    core.info(`huaweicloud mirror: ${mirrorMs >= 0 ? mirrorMs + 'ms' : 'unreachable'}`);
+    if (originalMs < 0 && mirrorMs < 0) {
+        // 两侧都不可达时按源站优先的顺序逐个尝试，由换源重试兜底
+        core.warning('Both pypi.org and huaweicloud mirror are unreachable from the speed probe, will try each index in turn');
+    }
+    return rankPipIndexUrls(originalMs, mirrorMs, exports.PIP_INDEX_ORIGINAL, mirrorUrl);
+}
+exports.detectPipIndexUrls = detectPipIndexUrls;
+// --break-system-packages 是 pip 23.0.1 起才提供的 PEP 668 放行开关，旧版 pip 传入会直接报
+// "no such option" 导致 lizard 安装失败，故先探测 pip 是否支持该参数，再决定是否携带
+function supportsBreakSystemPackages(cwd) {
+    try {
+        const pipInstallHelp = childProcess.execFileSync('python3', ['-m', 'pip', 'install', '--help'], {
+            encoding: 'utf8',
+            timeout: PROBE_TIMEOUT_MS,
+            stdio: ['pipe', 'pipe', 'pipe'],
+            cwd: cwd
+        });
+        return String(pipInstallHelp).includes('--break-system-packages');
+    }
+    catch (e) {
+        // 探测失败按不支持处理（旧版 pip 无该选项），走不带该参数的命令
+        core.debug(`pip install --help probe failed: ${(0, errorSummary_1.errorText)(e)}`);
+        return false;
+    }
+}
+// pip 探测与安装统一在临时空目录执行（Ref #71，与 sec-comp #39 同款）：
+// python -m 会把 cwd 置于 sys.path 首位，被测仓根目录的 pip.py / pip/ 可遮蔽官方 pip
+// 实现任意代码执行；空目录 cwd 使工作区不再位于 sys.path，遮蔽面消除。
+// 参数以数组直传不经 shell 解析（Ref #26 同类面）；stderr 捕获用于失败分类，stdout 透传到日志
+function runPipInstall(cwd, indexUrl, version) {
+    const pipInstallArgs = [
+        '-m', 'pip', 'install',
+        ...(supportsBreakSystemPackages(cwd) ? ['--break-system-packages'] : []),
+        `lizard==${version}`,
+        '--timeout', String(PIP_READ_TIMEOUT_SECONDS)
+    ];
+    childProcess.execFileSync('python3', pipInstallArgs, {
+        cwd: cwd,
+        timeout: INSTALL_TIMEOUT_MS,
+        env: { ...process.env, PIP_INDEX_URL: indexUrl },
+        stdio: ['ignore', 'inherit', 'pipe'],
+        maxBuffer: MAX_STDERR_BYTES
+    });
+}
+// 成功判据：lizard 已可执行且能输出版本（退出码 0）；同样在空目录执行，避免被测仓的 lizard.py 遮蔽
+function verifyLizard(cwd) {
+    const version = childProcess.execFileSync('python3', ['-m', 'lizard', '--version'], {
+        cwd: cwd,
+        encoding: 'utf8',
+        timeout: PROBE_TIMEOUT_MS,
+        stdio: ['ignore', 'pipe', 'pipe']
+    });
+    return String(version).trim();
+}
+/**
+ * 安装 lizard：按尝试顺序逐个索引源执行 pip install，网络类失败或装完后 lizard 不可用时换下一个源；
+ * 非网络类失败立即停止。两个源都失败时返回最后一次错误的关键摘要。
+ */
+async function ensurePythonDependencies(options = {}) {
+    const version = options.version || LIZARD_VERSION;
+    const indexUrls = options.indexUrls && options.indexUrls.length > 0 ? options.indexUrls : await detectPipIndexUrls();
+    const pipCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'pip-install-'));
+    let lastError;
+    try {
+        for (const indexUrl of indexUrls) {
+            try {
+                core.info(`Installing Python dependencies (lizard==${version}) via ${indexUrl}...`);
+                runPipInstall(pipCwd, indexUrl, version);
+            }
+            catch (e) {
+                lastError = e;
+                const kind = classifyInstallFailure(e);
+                core.warning(`lizard install via ${indexUrl} failed (${kind}): ${(0, errorSummary_1.summarizeError)(e)}`);
+                // 非网络类失败（python3 缺失、pip 不可用、受管环境、权限不足）换源也无济于事
+                if (kind === 'other') {
+                    break;
+                }
+                continue;
+            }
+            try {
+                const lizardVersion = verifyLizard(pipCwd);
+                core.info(`Python dependencies installed successfully (lizard ${lizardVersion})`);
+                return { ok: true };
+            }
+            catch (e) {
+                // pip 退出码为 0 但 lizard 不可用：视为该源安装失败，换下一个源重试
+                lastError = e;
+                core.warning(`lizard is not usable after installing via ${indexUrl}: ${(0, errorSummary_1.summarizeError)(e)}`);
+            }
+        }
+    }
+    finally {
+        // 清理临时目录，不在 runner 上残留
+        try {
+            fs.rmSync(pipCwd, { recursive: true, force: true });
+        }
+        catch {
+            // 忽略清理失败
+        }
+    }
+    const error = (0, errorSummary_1.summarizeError)(lastError);
+    core.error(`Python dependency installation failed: ${error}. Function-level metrics will be reported as unavailable (null).`);
+    return { ok: false, error: error };
+}
+exports.ensurePythonDependencies = ensurePythonDependencies;
 
 
 /***/ }),

@@ -51,6 +51,18 @@ inputs:
         disabled_conditions: []
       validation:
         required_message: ""
+  fail-on-partial-failure:
+    description: "部分探测器失败时是否将步骤标为失败（默认 false：仅写 error 注解，步骤保持成功，函数级指标上报为空而不是 0）。取值 true / false"
+    required: false
+    default: "false"
+    layout:
+      type: "input"
+      label: "探测器失败时步骤失败"
+      extend_prop:
+        visible_conditions: []
+        disabled_conditions: []
+      validation:
+        required_message: ""
   repository:
     description: "扫描目标仓标识（与 checkout 参数同名，两种形态）：完整 .git URL（如 https://gitcode.com/owner/repo.git，GitCode 形态）或 owner/name 短写（GitHub checkout 同口径）。非空时作为上报 gitUrl：完整 URL 剥内嵌凭证与尾部斜杠；短写按扫描根 git remote 的 host 拼完整 URL（推断不出按平台上下文兜底）。非上述两种形态即报错。缺省时从扫描根 git remote 推断（单仓既有行为）"
     required: false
@@ -140,9 +152,9 @@ outputs:
   code-scale:
     description: "代码规模（有效代码行数）（仅 GitHub Actions 生效）"
   avg-function-loc:
-    description: "平均函数代码行数（仅 GitHub Actions 生效）"
+    description: "平均函数代码行数（仅 GitHub Actions 生效；lizard 探测失败或仓内无函数时为空字符串）"
   avg-cyclomatic-complexity:
-    description: "平均圈复杂度（仅 GitHub Actions 生效）"
+    description: "平均圈复杂度（仅 GitHub Actions 生效；lizard 探测失败或仓内无函数时为空字符串）"
   total-code-duplication-rate:
     description: "总代码重复率（%）（仅 GitHub Actions 生效）"
   total-file-duplication-rate:

@@ -88,7 +88,10 @@ test('scan 异常时仍上报错误报告（uploader 启用）', async () => {
     await expect(scanner.scan({ output: tempDir, upload: true })).rejects.toThrow();
     expect(scanner.uploader.upload).toHaveBeenCalledTimes(1);
     const payload = scanner.uploader.upload.mock.calls[0][0];
-    expect(payload).toEqual({});
+    // 失败记录带上三个探测器的最终状态（本用例三个探测器都未启用）
+    expect(payload).toEqual({
+      detectorStatuses: { sloc: 'not_applicable', lizard: 'not_applicable', duplication: 'not_applicable' }
+    });
     const meta = scanner.uploader.upload.mock.calls[0][1];
     expect(meta.status).toBe(1);
     expect(String(meta.errorMessage)).toBeTruthy();
@@ -238,6 +241,147 @@ test('scan 成功但 skipUpload=true 时不上报（tag / commitId 场景）', a
 
     expect(result.codeScale).toBeGreaterThan(0);
     expect(scanner.uploader.upload).not.toHaveBeenCalled();
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+/** 创建带 a.js 的临时仓与三个探测器全开、上报器已 mock 的扫描器 */
+function createScannerWithUpload(tag: string) {
+  const os = require('os');
+  const fs = require('fs');
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `scan-${tag}-`));
+  fs.writeFileSync(path.join(tempDir, 'a.js'), 'function add(a, b) {\n  return a + b;\n}\n', 'utf8');
+  const scanner = new MetricsScanner({
+    sourceDir: tempDir,
+    detectors: { sloc: { enabled: true }, lizard: { enabled: true }, duplication: { enabled: true } },
+    uploader: { enabled: true }
+  });
+  scanner.uploader = { upload: jestRef.fn(async () => ({ success: true, obsUrl: '', detailLink: '', tip: '' })) };
+  return { tempDir, fs, scanner };
+}
+
+const LIZARD_FAILED_STATUSES = { sloc: 'ok', lizard: 'failed', duplication: 'ok' };
+
+test('lizard 安装失败时 scan 以 status=0 上报，函数级指标为 null、detectorStatuses.lizard 为 failed', async () => {
+  const { tempDir, fs, scanner } = createScannerWithUpload('lizard-install-failed');
+  try {
+    // 安装阶段已失败：不再运行 lizard 探测器
+    const detectSpy = jestRef.spyOn(scanner.lizardDetector, 'detect');
+    const installError = 'ERROR: No matching distribution found for lizard==1.24.0';
+    const result = await scanner.scan({
+      output: path.join(tempDir, 'out.json'),
+      upload: true,
+      branchName: 'master',
+      lizardInstallError: installError
+    });
+
+    expect(detectSpy).not.toHaveBeenCalled();
+    expect(result.detectorStatuses).toEqual(LIZARD_FAILED_STATUSES);
+    expect(result.detectorErrors).toEqual({ lizard: installError });
+    expect(result.avgFunctionLoc).toBeNull();
+    expect(result.avgCyclomaticComplexity).toBeNull();
+    expect(result.complexityCount).toBeNull();
+    expect(result.cyclomaticComplexityPerFile).toBeNull();
+
+    // 上报：status 仍为 0，errorMessage 为 "lizard: <原因>"
+    expect(scanner.uploader.upload).toHaveBeenCalledTimes(1);
+    const [payload, meta] = scanner.uploader.upload.mock.calls[0];
+    expect(meta.status).toBe(0);
+    expect(meta.errorMessage).toBe(`lizard: ${installError}`);
+    expect(payload.detectorStatuses).toEqual(LIZARD_FAILED_STATUSES);
+    expect(payload.avgFunctionLoc).toBeNull();
+    expect(payload.avgCyclomaticComplexity).toBeNull();
+    expect(payload.complexityCount).toBeNull();
+    expect(payload.cyclomaticComplexityPerFile).toBeNull();
+    // 其他指标正常上报
+    expect(payload.codeScale).toBeGreaterThan(0);
+
+    // 本地 metrics.json 同样带 detectorStatuses
+    const local = JSON.parse(fs.readFileSync(path.join(tempDir, 'out.json'), 'utf8'));
+    expect(local.detectorStatuses).toEqual(LIZARD_FAILED_STATUSES);
+    expect(local.avgFunctionLoc).toBeNull();
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('lizard 运行失败时 scan 正常结束并按 failed 上报（不再上报 0）', async () => {
+  const { tempDir, fs, scanner } = createScannerWithUpload('lizard-run-failed');
+  try {
+    scanner.lizardDetector.detect = async () => scanner.lizardDetector.getFailedResult('/usr/bin/python3: No module named lizard');
+    const result = await scanner.scan({ upload: true, branchName: 'master' });
+    expect(result.detectorStatuses).toEqual(LIZARD_FAILED_STATUSES);
+    const [payload, meta] = scanner.uploader.upload.mock.calls[0];
+    expect(meta.status).toBe(0);
+    expect(meta.errorMessage).toBe('lizard: /usr/bin/python3: No module named lizard');
+    expect(payload.detectorStatuses).toEqual(LIZARD_FAILED_STATUSES);
+    expect(payload.avgFunctionLoc).toBeNull();
+    expect(payload.complexityCount).toBeNull();
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('无函数仓：lizard 为 not_applicable，上报数据与正常流程一致只是多了 detectorStatuses', async () => {
+  const { tempDir, fs, scanner } = createScannerWithUpload('lizard-na');
+  try {
+    scanner.lizardDetector.detect = async () => scanner.lizardDetector.getEmptyResult();
+    const result = await scanner.scan({ upload: true, branchName: 'master' });
+    expect(result.detectorStatuses).toEqual({ sloc: 'ok', lizard: 'not_applicable', duplication: 'ok' });
+    expect(result.detectorErrors).toEqual({});
+    const [payload, meta] = scanner.uploader.upload.mock.calls[0];
+    expect(meta.status).toBe(0);
+    expect(meta.errorMessage).toBeUndefined();
+    expect(payload.detectorStatuses).toEqual({ sloc: 'ok', lizard: 'not_applicable', duplication: 'ok' });
+    // 沿用现状：均值 null，复杂度总量为 0
+    expect(payload.avgFunctionLoc).toBeNull();
+    expect(payload.avgCyclomaticComplexity).toBeNull();
+    expect(payload.complexityCount).toBe(0);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('正常仓：lizard 为 ok，函数级指标按实际值上报', async () => {
+  const { tempDir, fs, scanner } = createScannerWithUpload('lizard-ok');
+  try {
+    scanner.lizardDetector.detect = async () => ({
+      status: 'ok',
+      totalFunctions: 2,
+      totalNloc: 10,
+      totalCyclomaticComplexity: 3,
+      averageFunctionLoc: 5,
+      averageCyclomaticComplexity: 1.5,
+      cyclomaticComplexityPerFile: 3,
+      fileDetails: [{ filePath: path.join(tempDir, 'a.js'), functionCount: 2, avgFunctionLoc: 5, avgCyclomaticComplexity: 1.5, functionDetails: [] }]
+    });
+    const result = await scanner.scan({ upload: true, branchName: 'master' });
+    expect(result.detectorStatuses).toEqual({ sloc: 'ok', lizard: 'ok', duplication: 'ok' });
+    const [payload, meta] = scanner.uploader.upload.mock.calls[0];
+    expect(meta.status).toBe(0);
+    expect(meta.errorMessage).toBeUndefined();
+    expect(payload.detectorStatuses).toEqual({ sloc: 'ok', lizard: 'ok', duplication: 'ok' });
+    expect(payload.avgFunctionLoc).toBe(5);
+    expect(payload.avgCyclomaticComplexity).toBe(1.5);
+    expect(payload.complexityCount).toBe(3);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('sloc 失败时整次扫描失败：上报 status=1 且 detectorStatuses.sloc 为 failed 的记录后抛错', async () => {
+  const { tempDir, fs, scanner } = createScannerWithUpload('sloc-failed');
+  try {
+    scanner.slocDetector.detect = async () => {
+      throw new Error('scc exploded');
+    };
+    await expect(scanner.scan({ upload: true, branchName: 'master' })).rejects.toThrow('scc exploded');
+    expect(scanner.uploader.upload).toHaveBeenCalledTimes(1);
+    const [payload, meta] = scanner.uploader.upload.mock.calls[0];
+    expect(meta.status).toBe(1);
+    expect(String(meta.errorMessage)).toContain('scc exploded');
+    expect(payload).toEqual({ detectorStatuses: { sloc: 'failed', lizard: 'not_applicable', duplication: 'not_applicable' } });
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }

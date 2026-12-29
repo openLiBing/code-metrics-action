@@ -5,6 +5,7 @@ const os = require('os');
 const BaseDetector = require('./BaseDetector');
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 import { FileCollector } from '../utils/fileCollector';
+import { summarizeError } from '../utils/errorSummary';
 
 class LizardDetector extends BaseDetector {
   tempJsonFile: string;
@@ -36,9 +37,13 @@ class LizardDetector extends BaseDetector {
     }
 
     // Lizard 处理所有文件，统一获取函数数、函数代码行数和圈复杂度
-    let lizardResult: any = { totalFunctions: 0, totalNloc: 0, totalCC: 0, functions: [] };
-    if (uniqueFiles.length > 0) {
+    let lizardResult: any;
+    try {
       lizardResult = this.runLizard(uniqueFiles);
+    } catch (error: any) {
+      // lizard 运行失败（未安装、执行超时、输出不可解析等）：按 failed 返回并附带原因，
+      // 不能再退化成全 0 结果（0 会被后端当成真实指标入库）
+      return this.getFailedResult(summarizeError(error));
     }
 
     const totalFunctions = lizardResult.totalFunctions;
@@ -54,6 +59,7 @@ class LizardDetector extends BaseDetector {
 
     // 到达此处 totalFunctions 必然大于 0（为 0 时已提前返回 getEmptyResult）
     return {
+      status: 'ok',
       totalFunctions,
       totalNloc,
       averageFunctionLoc: parseFloat((totalNloc / totalFunctions).toFixed(2)),
@@ -136,8 +142,9 @@ class LizardDetector extends BaseDetector {
           console.warn(`Failed to parse lizard output: ${parseError.message}`);
         }
       }
-      console.warn(`Lizard detection warning: ${error.message}`);
-      return { totalFunctions: 0, totalNloc: 0, totalCC: 0, functions: [] };
+      // 没有可解析的部分输出：向上抛出，由 detect() 标记为 failed（而不是返回全 0）
+      console.warn(`Lizard detection failed: ${error.message}`);
+      throw error;
     }
   }
 
@@ -195,12 +202,28 @@ class LizardDetector extends BaseDetector {
     // 函数总数为 0（lizard 不支持的语言、纯配置/文本仓等）时两个均值指标不适用，
     // 返回 null 表示无数据，避免 0 被当成真实指标展示与排序
     return {
+      status: 'not_applicable',
       totalFunctions: 0,
       totalNloc: 0,
       averageFunctionLoc: null,
       totalCyclomaticComplexity: 0,
       averageCyclomaticComplexity: null,
       cyclomaticComplexityPerFile: 0,
+      fileDetails: []
+    };
+  }
+
+  // lizard 运行失败（未安装 / 执行报错 / 输出不可解析）：函数级指标全部为 null，附带失败原因摘要
+  getFailedResult(error: string) {
+    return {
+      status: 'failed',
+      error: error,
+      totalFunctions: 0,
+      totalNloc: 0,
+      averageFunctionLoc: null,
+      totalCyclomaticComplexity: null,
+      averageCyclomaticComplexity: null,
+      cyclomaticComplexityPerFile: null,
       fileDetails: []
     };
   }
