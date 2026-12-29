@@ -12,6 +12,7 @@
  * 索引地址只在本次安装子进程中通过 PIP_INDEX_URL 注入，不改写执行机的 pip 配置文件。
  */
 import { errorText, meaningfulErrorLines, summarizeError } from './errorSummary';
+const { sanitize } = require('./sanitize');
 
 const core = require('@actions/core');
 const childProcess = require('child_process');
@@ -200,13 +201,14 @@ export async function ensurePythonDependencies(
       // lizard 尚未安装，继续安装流程
     }
     for (const indexUrl of indexUrls) {
+      const safeIndexUrl = sanitize(indexUrl);
       try {
-        core.info(`Installing Python dependencies (lizard==${version}) via ${indexUrl}...`);
+        core.info(`Installing Python dependencies (lizard==${version}) via ${safeIndexUrl}...`);
         runPipInstall(pipCwd, indexUrl, version);
       } catch (e) {
         lastError = e;
         const kind = classifyInstallFailure(e);
-        core.warning(`lizard install via ${indexUrl} failed (${kind}): ${summarizeError(e)}`);
+        core.warning(`lizard install via ${safeIndexUrl} failed (${kind}): ${summarizeError(e)}`);
         // 非网络类失败（python3 缺失、pip 不可用、受管环境、权限不足）换源也无济于事
         if (kind === 'other') {
           break;
@@ -223,7 +225,7 @@ export async function ensurePythonDependencies(
       } catch (e) {
         // pip 退出码为 0 但 lizard 不可用或版本不符合固定基线：视为该源安装失败，换下一个源重试
         lastError = e;
-        core.warning(`lizard is not usable after installing via ${indexUrl}: ${summarizeError(e)}`);
+        core.warning(`lizard is not usable after installing via ${safeIndexUrl}: ${summarizeError(e)}`);
       }
     }
     // 安装流程全部失败时兜底再验证一次：环境里确实已有符合固定版本的 lizard（例如并发/预装）时仍可恢复

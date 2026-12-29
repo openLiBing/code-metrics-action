@@ -59302,7 +59302,7 @@ class MetricsScanner {
             this.logger.error(`Scan failed: ${(0, errorSummary_1.redactAbsolutePaths)(sanitize(error.message))}`);
             if (error && error.stack) {
                 // 输出堆栈头部，辅助定位是哪个 JSON.stringify / 哪个阶段抛错
-                this.logger.error(`Stack head: ${(0, errorSummary_1.redactAbsolutePaths)(String(error.stack).split('\n').slice(0, 12).join('\n'))}`);
+                this.logger.error(`Stack head: ${(0, errorSummary_1.redactAbsolutePaths)(sanitize(String(error.stack).split('\n').slice(0, 12).join('\n')))}`);
             }
             // 失败时也上传报告，附带错误信息；skipUpload 时同样跳过
             if (!options.skipUpload && (options.upload || this.config.uploader?.enabled)) {
@@ -61107,6 +61107,7 @@ exports.ensurePythonDependencies = exports.parseLizardVersion = exports.detectPi
  * 索引地址只在本次安装子进程中通过 PIP_INDEX_URL 注入，不改写执行机的 pip 配置文件。
  */
 const errorSummary_1 = __nccwpck_require__(1307);
+const { sanitize } = __nccwpck_require__(3262);
 const core = __nccwpck_require__(7484);
 const childProcess = __nccwpck_require__(5317);
 const fs = __nccwpck_require__(9896);
@@ -61263,14 +61264,15 @@ async function ensurePythonDependencies(options = {}) {
             // lizard 尚未安装，继续安装流程
         }
         for (const indexUrl of indexUrls) {
+            const safeIndexUrl = sanitize(indexUrl);
             try {
-                core.info(`Installing Python dependencies (lizard==${version}) via ${indexUrl}...`);
+                core.info(`Installing Python dependencies (lizard==${version}) via ${safeIndexUrl}...`);
                 runPipInstall(pipCwd, indexUrl, version);
             }
             catch (e) {
                 lastError = e;
                 const kind = classifyInstallFailure(e);
-                core.warning(`lizard install via ${indexUrl} failed (${kind}): ${(0, errorSummary_1.summarizeError)(e)}`);
+                core.warning(`lizard install via ${safeIndexUrl} failed (${kind}): ${(0, errorSummary_1.summarizeError)(e)}`);
                 // 非网络类失败（python3 缺失、pip 不可用、受管环境、权限不足）换源也无济于事
                 if (kind === 'other') {
                     break;
@@ -61288,7 +61290,7 @@ async function ensurePythonDependencies(options = {}) {
             catch (e) {
                 // pip 退出码为 0 但 lizard 不可用或版本不符合固定基线：视为该源安装失败，换下一个源重试
                 lastError = e;
-                core.warning(`lizard is not usable after installing via ${indexUrl}: ${(0, errorSummary_1.summarizeError)(e)}`);
+                core.warning(`lizard is not usable after installing via ${safeIndexUrl}: ${(0, errorSummary_1.summarizeError)(e)}`);
             }
         }
         // 安装流程全部失败时兜底再验证一次：环境里确实已有符合固定版本的 lizard（例如并发/预装）时仍可恢复

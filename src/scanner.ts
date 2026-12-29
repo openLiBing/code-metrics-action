@@ -251,7 +251,7 @@ class MetricsScanner {
       if (error && error.stack) {
         // 输出堆栈头部，辅助定位是哪个 JSON.stringify / 哪个阶段抛错
         this.logger.error(
-          `Stack head: ${redactAbsolutePaths(String(error.stack).split('\n').slice(0, 12).join('\n'))}`
+          `Stack head: ${redactAbsolutePaths(sanitize(String(error.stack).split('\n').slice(0, 12).join('\n')))}`
         );
       }
 
