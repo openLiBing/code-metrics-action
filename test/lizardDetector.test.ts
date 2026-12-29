@@ -1,7 +1,7 @@
 /**
  * lizard 检测器纯逻辑单测（不执行 python3 -m lizard）。
  */
-const { test, expect } = require('@jest/globals');
+const { test, expect, jest: jestRef } = require('@jest/globals');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -204,6 +204,58 @@ test('aggregateFileDetails 在函数缺少所属文件时抛错（不再静默�
     [{ name: 'f', nloc: 4, cc: 2, startLine: 1, endLine: 4, filename: '' }],
     ['/repo']
   )).toThrow('lizard 输出缺少函数所属文件（f）');
+});
+
+test('parseTextOutput 在源文件读取失败时抛错并提示基名', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lizard-read-fail-'));
+  try {
+    const file = path.join(dir, 'a.py');
+    fs.writeFileSync(file, 'def f():\n    return 1\n', 'utf8');
+    const originalReadFileSync = fs.readFileSync;
+    const spy = jestRef.spyOn(fs, 'readFileSync').mockImplementation(((target: any, ...rest: any[]) => {
+      if (String(target) === file) {
+        throw new Error(`ENOENT: no such file or directory, open '${file}'`);
+      }
+      return (originalReadFileSync as any)(target, ...rest);
+    }) as any);
+    try {
+      const detector = new LizardDetector();
+      const line = `   2      5     10      0      20 f@1-2@${file}`;
+      expect(() => detector.parseTextOutput(`NLOC CCN token PARAM length name@start-end@file\n${line}`))
+        .toThrow(/lizard 读取源文件失败（a\.py）: ENOENT/);
+    } finally {
+      spy.mockRestore();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('calculateMetricsFromLizard 在源文件读取失败时抛错并提示基名', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lizard-json-read-fail-'));
+  try {
+    const file = path.join(dir, 'a.py');
+    fs.writeFileSync(file, 'def f():\n    return 1\n', 'utf8');
+    const originalReadFileSync = fs.readFileSync;
+    const spy = jestRef.spyOn(fs, 'readFileSync').mockImplementation(((target: any, ...rest: any[]) => {
+      if (String(target) === file) {
+        throw new Error(`ENOENT: no such file or directory, open '${file}'`);
+      }
+      return (originalReadFileSync as any)(target, ...rest);
+    }) as any);
+    try {
+      const detector = new LizardDetector();
+      expect(() => detector.calculateMetricsFromLizard({
+        functions: [
+          { name: 'f', cyclomatic_complexity: 1, nloc: 4, start_line: 1, end_line: 2, filename: file }
+        ]
+      })).toThrow(/lizard 读取源文件失败（a\.py）: ENOENT/);
+    } finally {
+      spy.mockRestore();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 export {};

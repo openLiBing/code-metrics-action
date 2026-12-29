@@ -46,14 +46,33 @@ test('detect 在 scc 输出无法解析为 JSON 时抛错', async () => {
   }
 });
 
-test('detect 在待扫描文件非空但 scc 未产出任何文件明细时抛错', async () => {
+test('detect 在 scc 报告语言计数但缺少文件明细时抛错', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sloc-nodetail-'));
   try {
     fs.writeFileSync(path.join(dir, 'a.js'), 'const a = 1;\n', 'utf8');
+    jestRef.mocked(childProcess.execFileSync).mockReturnValueOnce(
+      JSON.stringify([{ Name: 'JavaScript', Count: 1, Files: [] }])
+    );
+    const detector = new SlocDetector({});
+    detector.sccPath = '/fake/scc';
+    await expect(detector.detect([dir])).rejects.toThrow(
+      'scc 输出缺少文件级明细（语言 JavaScript），无法统计代码规模'
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('detect 在仓内文件均不被 scc 识别返回空列表时是合法空结果', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sloc-unsupported-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'config.prelds'), 'SECTIONS\n', 'utf8');
     jestRef.mocked(childProcess.execFileSync).mockReturnValueOnce('[]');
     const detector = new SlocDetector({});
     detector.sccPath = '/fake/scc';
-    await expect(detector.detect([dir])).rejects.toThrow('scc 未产出文件级明细，无法统计代码规模');
+    const result = await detector.detect([dir]);
+    expect(result.codeScale).toBe(0);
+    expect(result.fileDetails).toEqual([]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

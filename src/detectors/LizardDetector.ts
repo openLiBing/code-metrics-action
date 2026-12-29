@@ -1,4 +1,4 @@
-const { execSync } = require('child_process');
+const { execFileSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -8,12 +8,10 @@ import { FileCollector } from '../utils/fileCollector';
 import { summarizeError } from '../utils/errorSummary';
 
 class LizardDetector extends BaseDetector {
-  tempJsonFile: string;
   allowedExtensions: string[];
 
   constructor(config: any = {}) {
     super(config);
-    this.tempJsonFile = './lizard_output.json';
     this.allowedExtensions = config.allowedExtensions || [];
   }
 
@@ -79,19 +77,21 @@ class LizardDetector extends BaseDetector {
   }
 
   runLizard(files: any) {
-    const tempJsonPath = path.resolve(this.tempJsonFile);
+    // 在空临时目录中执行，避免被测仓根目录的 lizard.py / lizard 遮蔽官方模块
+    // （python -m 会把当前工作目录放到 sys.path 首位）
+    const isolatedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lizard-run-'));
+    const tempJsonPath = path.join(isolatedDir, 'lizard_output.json');
     let tempInputPath: string | null = null;
 
     try {
-      if (fs.existsSync(tempJsonPath)) {
-        fs.unlinkSync(tempJsonPath);
-      }
-
-      // 使用 -f 参数从临时文件读取文件列表，避免命令行长度限制
+      // 使用 -f 参数从临时文件读取文件列表，避免命令行长度限制。
+      // --ignore_warnings=-1：lizard 对超过复杂度/长度阈值的函数会告警并以 1 退出，
+      // 告警不代表扫描失败，显式忽略告警退出码，只有真实执行错误才失败。
       tempInputPath = this.writeInputFile(files);
-      const args = ['-f', tempInputPath, '-o', tempJsonPath];
+      const args = ['-m', 'lizard', '-f', tempInputPath, '-o', tempJsonPath, '--ignore_warnings=-1'];
 
-      execSync('python3 -m lizard ' + args.join(' '), {
+      execFileSync('python3', args, {
+        cwd: isolatedDir,
         encoding: 'utf8',
         maxBuffer: 50 * 1024 * 1024,
         timeout: 300000,
@@ -118,15 +118,13 @@ class LizardDetector extends BaseDetector {
         try {
           fs.unlinkSync(tempInputPath);
         } catch (cleanupError: any) {
-          console.warn(`Failed to remove lizard input file: ${cleanupError.message}`);
+          console.warn(`Failed to remove lizard input file: ${summarizeError(cleanupError)}`);
         }
       }
-      if (fs.existsSync(tempJsonPath)) {
-        try {
-          fs.unlinkSync(tempJsonPath);
-        } catch (cleanupError: any) {
-          console.warn(`Failed to remove lizard output file: ${cleanupError.message}`);
-        }
+      try {
+        fs.rmSync(isolatedDir, { recursive: true, force: true });
+      } catch (cleanupError: any) {
+        console.warn(`Failed to remove lizard run directory: ${summarizeError(cleanupError)}`);
       }
     }
   }

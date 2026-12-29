@@ -131,8 +131,16 @@ class SlocDetector extends BaseDetector {
       // 注意：不再累加语言级汇总（含被 exclude-dirs 排除的文件），改为逐文件统计并
       // 过滤后累加，保证 codeScale 等与 FileCollector 收集的文件范围口径一致。
       const langFiles = lang.Files;
-      if (!langFiles || !Array.isArray(langFiles) || langFiles.length === 0) {
+      if (!langFiles || !Array.isArray(langFiles)) {
         throw new Error(`scc 输出缺少文件级明细（语言 ${lang.Name || '(unknown)'}），无法统计代码规模`);
+      }
+      if (langFiles.length === 0) {
+        // 语言计数为 0 表示没有可分析文件（例如扩展名不在 scc 语言表内），属于合法空结果；
+        // 计数大于 0 却没有任何文件明细，说明 scc 输出不完整，按扫描失败处理
+        if ((lang.Count || 0) > 0) {
+          throw new Error(`scc 输出缺少文件级明细（语言 ${lang.Name || '(unknown)'}），无法统计代码规模`);
+        }
+        continue;
       }
       for (const file of langFiles) {
           // scc 不同版本的 --by-file JSON 输出字段名可能不同：
@@ -178,17 +186,8 @@ class SlocDetector extends BaseDetector {
     console.log(`  - Complexity: ${totalComplexity}`);
     console.log(`  - File details count: ${fileDetails.length}`);
 
-    // scc --by-file 未产出任何文件明细：待扫描文件非空时视为扫描失败（不再回退本地逐文件统计），
-    // 待扫描文件为空时是合法空结果
-    if (fileDetails.length === 0) {
-      const collectedFiles: any[] = [];
-      for (const src of sources) {
-        collectedFiles.push(...FileCollector.collectFiles(src, excludeDirs, this.allowedExtensions));
-      }
-      if (new Set(collectedFiles).size > 0) {
-        throw new Error('scc 未产出文件级明细，无法统计代码规模');
-      }
-    }
+    // scc --by-file 未产出任何文件明细时：若仓内文件均不在 scc 支持的语言表内，
+    // 属于「没有可分析文件」的合法空结果；scc 报告语言计数但缺少 Files 明细的情况已在上面抛错。
 
     return {
       codeScale: totalCode,

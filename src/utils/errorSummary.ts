@@ -13,9 +13,13 @@ const KEY_LINE_RE = /(\bERROR\b|\w*Error\b|\w*Exception\b|No module named|timed 
 /** 上报 errorMessage 与探测器失败原因的最大长度（契约：截断到 500 字符以内） */
 export const ERROR_MESSAGE_MAX_LENGTH = 500;
 
-const WINDOWS_ABS_PATH_RE = /[A-Za-z]:\\[^\s'"`<>|]+/g;
+// 绝对路径脱敏（允许路径内出现空格：按路径分隔结构匹配，遇引号/冒号/非法字符等边界结束）
+const QUOTED_WINDOWS_PATH_RE = /(["'])([A-Za-z]:[\\/][^"'\r\n]+)\1/g;
+const QUOTED_POSIX_PATH_RE = /(["'])(\/(?:home|Users|tmp|var|workspace|workspaces|runner|builds|github|__w|root)\/[^"'\r\n]+)\1/g;
+const WINDOWS_ABS_PATH_RE = /[A-Za-z]:[\\/](?:[^\\/:*?"'`<>|\r\n]+[\\/])*[^\\/:*?"'`<>|\r\n]+/g;
+const WINDOWS_UNC_PATH_RE = /\\\\[^\\/:*?"'`<>|\r\n]+(?:\\[^\\/:*?"'`<>|\r\n]+)+/g;
 // 只脱敏常见 runner / 工作区 / 临时目录前缀的 POSIX 绝对路径，保留 /usr/bin/python3 等系统路径用于排查
-const POSIX_ABS_PATH_RE = /(^|[\s('"=:])(\/(?:home|Users|tmp|var|workspace|workspaces|runner|builds|github|__w|root)\/[^/\s'"`<>|]+(?:\/[^/\s'"`<>|]+)*)/g;
+const POSIX_ABS_PATH_RE = /(^|[\s('"=:])(\/(?:home|Users|tmp|var|workspace|workspaces|runner|builds|github|__w|root)(?:\/[^\/:*?"'`<>|\r\n]+)+)/g;
 
 function basenameOfPath(value: string): string {
   const parts = value.split(/[\\/]+/).filter((part) => part.length > 0);
@@ -24,7 +28,13 @@ function basenameOfPath(value: string): string {
 
 /** 把文本中的 Windows / POSIX 绝对路径替换为文件基名，避免 runner 工作区路径进入日志与上报 */
 export function redactAbsolutePaths(text: string): string {
-  const withoutWindows = String(text || '').replace(WINDOWS_ABS_PATH_RE, (match) => basenameOfPath(match));
+  const replaceQuoted = (value: string): string => basenameOfPath(value.trim());
+  const withoutQuoted = String(text || '')
+    .replace(QUOTED_WINDOWS_PATH_RE, (_m, quote: string, filePath: string) => quote + replaceQuoted(filePath) + quote)
+    .replace(QUOTED_POSIX_PATH_RE, (_m, quote: string, filePath: string) => quote + replaceQuoted(filePath) + quote);
+  const withoutWindows = withoutQuoted
+    .replace(WINDOWS_UNC_PATH_RE, (match) => basenameOfPath(match))
+    .replace(WINDOWS_ABS_PATH_RE, (match) => basenameOfPath(match));
   return withoutWindows.replace(POSIX_ABS_PATH_RE, (_match, prefix: string, filePath: string) => (
     prefix + basenameOfPath(filePath)
   ));

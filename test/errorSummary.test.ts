@@ -74,6 +74,17 @@ test('summarizeError 将绝对路径脱敏为基名，避免 runner 工作区路
   );
 });
 
+test('summarizeError 对含空格的 Windows / POSIX 路径与正斜杠 Windows 路径同样脱敏', () => {
+  expect(redactAbsolutePaths('ERROR: open C:\\Users\\John Doe\\repo\\src\\a.ts: failed')).toBe(
+    'ERROR: open a.ts: failed'
+  );
+  expect(redactAbsolutePaths('ERROR: open /home/runner/work/my repo/a.ts: failed')).toBe(
+    'ERROR: open a.ts: failed'
+  );
+  expect(redactAbsolutePaths("open 'C:/Users/John Doe/repo/a.ts'")).toBe("open 'a.ts'");
+  expect(redactAbsolutePaths('open \\\\server\\share\\dir\\a.ts failed')).toBe('open a.ts failed');
+});
+
 test('summarizeError 过滤后为空时回退原始非空行；完全为空时返回占位文本', () => {
   expect(summarizeError('Command failed: python3 -m pip install lizard==1.24.0\nWARNING: Retrying ...')).toBe(
     'Command failed: python3 -m pip install lizard==1.24.0 | WARNING: Retrying ...'
