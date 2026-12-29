@@ -43,7 +43,7 @@ test('lizard 子进程失败时扫描直接抛错并带出失败原因', async (
   const detector = new LizardDetector({});
 
   await expect(detector.detect([tmpDir])).rejects.toThrow(
-    'lizard 扫描失败: /usr/bin/python3: No module named lizard'
+    'lizard 扫描失败: python3: No module named lizard'
   );
 });
 

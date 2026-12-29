@@ -38,6 +38,9 @@ export class FileCollector {
   // 使本地收集范围（重复率分子）小于 scc 全量扫描范围（分母），重复率被系统性低估。
   static DEFAULT_EXCLUDED_DIRS = ['.git', '.svn', '.hg', '.idea', '.vscode'];
 
+  // 扫描范围只由路径 / 扩展名 / exclude-dirs / 内置排除目录决定，不读取仓库 .gitignore：
+  // 被 .gitignore 命中的代码文件仍参与所有指标统计（scc 侧通过 --no-gitignore 对齐）。
+
   // glob 规则防护上限：超长或 globstar 层数过多的模式存在正则回溯爆炸风险，直接拒绝
   static MAX_GLOB_PATTERN_LENGTH = 256;
   static MAX_GLOBSTAR_COUNT = 16;

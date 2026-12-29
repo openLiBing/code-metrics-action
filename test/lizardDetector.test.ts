@@ -220,7 +220,7 @@ test('detect 在 runLizard 抛错时直接抛出带原因摘要的错误（不�
       );
     };
     await expect(detector.detect(tempDir)).rejects.toThrow(
-      'lizard 扫描失败: /usr/bin/python3: No module named lizard'
+      'lizard 扫描失败: python3: No module named lizard'
     );
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
