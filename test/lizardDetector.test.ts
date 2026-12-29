@@ -117,6 +117,32 @@ test('parseTextOutput 遇到 lizard 告警段后停止解析，不重复累计�
   }
 });
 
+test('parseTextOutput 不把含 Warnings/!!!! 的函数名或路径误判为告警段', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lizard-'));
+  try {
+    const warningDir = path.join(dir, 'Warnings!!!!');
+    fs.mkdirSync(warningDir);
+    const file = path.join(warningDir, 'a.py');
+    fs.writeFileSync(file, ['def showWarnings():', '    a = 1', '', 'def g():', '    b = 2', ''].join('\n'));
+    const detector = new LizardDetector();
+    const output = [
+      'NLOC CCN token PARAM length name@start-end@file',
+      `   2      3      8      0      12 showWarnings@1-2@${file}`,
+      `   2      4      8      0      12 g@4-5@${file}`,
+      '!!!! Warnings (cyclomatic_complexity > 15) or length > 1000 or parameter_count > 100 !!!!',
+      `   2      5      8      0      12 duplicate@1-2@${file}`
+    ].join('\n');
+
+    const result = detector.parseTextOutput(output);
+
+    expect(result.totalFunctions).toBe(2);
+    expect(result.totalCC).toBe(7);
+    expect(result.functions.map((f: any) => f.name)).toEqual(['showWarnings', 'g']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('getEmptyResult 函数总数为 0 时两个均值指标为 null', () => {
   const result = new LizardDetector().getEmptyResult();
   expect(result.totalFunctions).toBe(0);

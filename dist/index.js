@@ -58243,16 +58243,17 @@ class LizardDetector extends BaseDetector {
         let totalCC = 0;
         const functions = [];
         const lines = content.split('\n');
+        const functionLinePattern = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+?)@(\d+)-(\d+)@(.+)$/;
         for (const line of lines) {
+            const match = line.match(functionLinePattern);
             // lizard 会在函数表之后追加 Warnings 告警表，其数据行格式与函数行相同；
-            // 解析到告警段即停止，避免同一函数被重复累计
-            if (line.includes('Warnings') || line.includes('!!!!')) {
+            // 仅当该行不是函数数据行、且是告警段标题行时停止解析，避免函数名/路径含关键字的行被误截断
+            if (!match && /^\s*!{4}\s*Warnings\b/.test(line)) {
                 break;
             }
             if (!line.trim() || line.includes('NLOC') || line.includes('===') || line.includes('----')) {
                 continue;
             }
-            const match = line.match(/^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+?)@(\d+)-(\d+)@(.+)$/);
             if (match) {
                 totalFunctions++;
                 const cc = parseInt(match[2], 10);
