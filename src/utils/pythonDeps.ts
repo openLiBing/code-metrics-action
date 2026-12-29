@@ -6,7 +6,7 @@
  * - 失败分类：网络类失败（读超时、连接失败、域名解析失败、SSL 错误、下载中断、镜像中找不到该版本）
  *   自动换源重试；非网络类失败（python3 缺失、pip 不可用、PEP 668 受管环境、权限不足）不重试；
  * - 成功判据：`python3 -m lizard --version` 退出码为 0，而不只看 pip 的退出码；
- * - 安装失败不阻断扫描：返回失败原因摘要，由 lizard 探测器按 failed 上报（函数级指标为 null 而不是 0）。
+ * - 安装失败返回失败结果，由入口层终止整个插件执行（不再继续扫描并上报不完整指标）。
  *
  * 镜像地址由环境变量 PIP_MIRROR_DEFAULT 注入，未配置时回退默认值；
  * 索引地址只在本次安装子进程中通过 PIP_INDEX_URL 注入，不改写执行机的 pip 配置文件。
@@ -225,8 +225,6 @@ export async function ensurePythonDependencies(
     }
   }
   const error = summarizeError(lastError);
-  core.error(
-    `Python dependency installation failed: ${error}. Function-level metrics will be reported as unavailable (null).`
-  );
+  core.error(`Python dependency installation failed: ${error}. Code metrics scan aborted.`);
   return { ok: false, error: error };
 }

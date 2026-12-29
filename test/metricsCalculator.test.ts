@@ -166,11 +166,11 @@ test('formatForReport 缺失字段回退为 0/空数组，均值指标回退为 
   expect(formatted.fileDetails).toEqual([]);
 });
 
-test('mergeResults 不把探测器的运行状态字段（status / error）混入指标', () => {
+test('mergeResults 不把探测器的运行状态字段混入指标', () => {
   const result = MetricsCalculator.mergeResults(
-    { codeScale: 10, fileDetails: [], status: 'ok' },
-    { averageFunctionLoc: null, fileDetails: [], status: 'failed', error: 'No module named lizard' },
-    { totalCodeDuplicationRate: 0, fileDetails: [], status: 'ok' }
+    { codeScale: 10, fileDetails: [], status: 'ok' } as any,
+    { averageFunctionLoc: null, fileDetails: [], status: 'failed', error: 'No module named lizard' } as any,
+    { totalCodeDuplicationRate: 0, fileDetails: [], status: 'ok' } as any
   );
   expect(result.codeScale).toBe(10);
   expect(result.averageFunctionLoc).toBeNull();
@@ -180,44 +180,7 @@ test('mergeResults 不把探测器的运行状态字段（status / error）混�
   expect('detectorStatuses' in result).toBe(false);
 });
 
-test('formatForReport 在 lizard 为 failed 时函数级四项指标固定为 null', () => {
-  const formatted = MetricsCalculator.formatForReport({
-    codeScale: 100,
-    totalCyclomaticComplexity: 0,
-    cyclomaticComplexityPerFile: 0,
-    averageFunctionLoc: null,
-    averageCyclomaticComplexity: null,
-    totalCodeDuplicationRate: 3,
-    totalFileDuplicationRate: 4,
-    detectorStatuses: { sloc: 'ok', lizard: 'failed', duplication: 'ok' }
-  });
-  expect(formatted.avgFunctionLoc).toBeNull();
-  expect(formatted.avgCyclomaticComplexity).toBeNull();
-  expect(formatted.complexityCount).toBeNull();
-  expect(formatted.cyclomaticComplexityPerFile).toBeNull();
-  // 其他指标不受影响
-  expect(formatted.codeScale).toBe(100);
-  expect(formatted.totalCodeDuplicationRate).toBe(3);
-  expect(formatted.detectorStatuses).toEqual({ sloc: 'ok', lizard: 'failed', duplication: 'ok' });
-});
-
-test('formatForReport 正常仓与无函数仓只是新增 detectorStatuses，其余字段不变', () => {
-  const ok = MetricsCalculator.formatForReport({
-    codeScale: 100,
-    totalCyclomaticComplexity: 8,
-    cyclomaticComplexityPerFile: 2,
-    averageFunctionLoc: 4,
-    averageCyclomaticComplexity: 1.5,
-    totalCodeDuplicationRate: 3,
-    totalFileDuplicationRate: 4,
-    detectorStatuses: { sloc: 'ok', lizard: 'ok', duplication: 'ok' }
-  });
-  expect(ok.avgFunctionLoc).toBe(4);
-  expect(ok.avgCyclomaticComplexity).toBe(1.5);
-  expect(ok.complexityCount).toBe(8);
-  expect(ok.cyclomaticComplexityPerFile).toBe(2);
-  expect(ok.detectorStatuses).toEqual({ sloc: 'ok', lizard: 'ok', duplication: 'ok' });
-
+test('formatForReport 对无函数仓保持均值 null、复杂度总量为 0', () => {
   const notApplicable = MetricsCalculator.formatForReport({
     codeScale: 100,
     totalCyclomaticComplexity: 0,
@@ -225,21 +188,15 @@ test('formatForReport 正常仓与无函数仓只是新增 detectorStatuses，�
     averageFunctionLoc: null,
     averageCyclomaticComplexity: null,
     totalCodeDuplicationRate: 0,
-    totalFileDuplicationRate: 0,
-    detectorStatuses: { sloc: 'ok', lizard: 'not_applicable', duplication: 'ok' }
+    totalFileDuplicationRate: 0
   });
   expect(notApplicable.avgFunctionLoc).toBeNull();
   expect(notApplicable.avgCyclomaticComplexity).toBeNull();
   expect(notApplicable.complexityCount).toBe(0);
   expect(notApplicable.cyclomaticComplexityPerFile).toBe(0);
-  expect(notApplicable.detectorStatuses).toEqual({ sloc: 'ok', lizard: 'not_applicable', duplication: 'ok' });
-
-  // 未提供 detectorStatuses 时补齐为全部 ok，上报字段只增不改
-  const legacy = MetricsCalculator.formatForReport({});
-  expect(legacy.detectorStatuses).toEqual({ sloc: 'ok', lizard: 'ok', duplication: 'ok' });
 });
 
-test('validate 校验 detectorStatuses 的三个键与取值', () => {
+test('validate 校验必填指标与均值键存在性', () => {
   const metrics = {
     codeScale: 1,
     averageFunctionLoc: null,
@@ -247,16 +204,14 @@ test('validate 校验 detectorStatuses 的三个键与取值', () => {
     totalCodeDuplicationRate: 0,
     totalFileDuplicationRate: 0
   };
-  expect(MetricsCalculator.validate({ ...metrics, detectorStatuses: { sloc: 'ok', lizard: 'failed', duplication: 'ok' } })).toBe(true);
+  expect(MetricsCalculator.validate(metrics)).toBe(true);
+  expect(MetricsCalculator.validate({ ...metrics, averageFunctionLoc: 1.5 })).toBe(true);
   expect(() =>
-    MetricsCalculator.validate({
-      ...metrics,
-      detectorStatuses: { sloc: 'ok', lizard: 'broken', duplication: 'ok' } as any
-    })
-  ).toThrow('Invalid detector status: lizard=broken');
+    MetricsCalculator.validate({ ...metrics, codeScale: null as any })
+  ).toThrow('Missing required metric: codeScale');
   expect(() =>
-    MetricsCalculator.validate({ ...metrics, detectorStatuses: { sloc: 'ok', lizard: 'ok' } as any })
-  ).toThrow('Invalid detector status: duplication=undefined');
+    MetricsCalculator.validate({ ...metrics, averageFunctionLoc: undefined as any })
+  ).toThrow('Missing required metric: averageFunctionLoc');
 });
 
 export {};

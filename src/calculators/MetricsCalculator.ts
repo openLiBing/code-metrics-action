@@ -3,17 +3,9 @@
  * 三个检测器的输出契约以 interface 固化，跨模块传递不再依赖 any：
  * - 输入契约（SlocResult 等）：各键允许缺失——检测器可被禁用（整体为 {}），
  *   合并层对缺失字段有防御性兜底，缺哪些由 validate 运行时把关；
- * - 输出契约（MergedFileDetail / ReportMetrics）：字段完整，缺省值在本层归一化。
- * - 探测器运行状态（status / error）由 detectorStatuses 承载：合并层只透传状态、不把 error 混入指标；
- *   lizard 为 failed 时函数级四项指标固定为 null（后端据此写入 scan_failed 标记，不能是 0）。
+ * - 输出契约（MergedFileDetail / ReportMetrics）：字段完整，缺省值在本层归一化；
+ * - 任一探测器失败时整个扫描直接失败（探测器抛错），本层不会收到失败探测器的部分结果。
  */
-import {
-  DETECTOR_NAMES,
-  DETECTOR_STATUS_VALUES,
-  DetectorRunState,
-  DetectorStatuses,
-  normalizeDetectorStatuses
-} from '../detectors/detectorStatus';
 
 /** sloc 检测器的文件级明细（scc --by-file 口径） */
 interface SlocFileDetail {
@@ -70,7 +62,7 @@ interface DuplicationOccurrence {
 }
 
 /** sloc 检测器整体结果（fileDetails 之外的字段原样并入合并结果） */
-interface SlocResult extends DetectorRunState {
+interface SlocResult {
   codeScale?: number;
   rawLines?: number;
   commentLines?: number;
@@ -80,8 +72,8 @@ interface SlocResult extends DetectorRunState {
   fileDetails?: SlocFileDetail[];
 }
 
-/** lizard 检测器整体结果（failed 时函数级指标为 null，并带 error 原因） */
-interface LizardResult extends DetectorRunState {
+/** lizard 检测器整体结果 */
+interface LizardResult {
   totalFunctions?: number;
   totalNloc?: number;
   averageFunctionLoc?: number | null;
@@ -92,7 +84,7 @@ interface LizardResult extends DetectorRunState {
 }
 
 /** duplication 检测器整体结果 */
-interface DuplicationResult extends DetectorRunState {
+interface DuplicationResult {
   totalCodeDuplicationRate?: number;
   totalFileDuplicationRate?: number;
   duplicatedBlocks?: number;
@@ -152,21 +144,18 @@ interface MergedMetrics {
   fileDetails?: MergedFileDetail[];
   identicalFileDetails?: IdenticalFileDetail[];
   duplicationOccurrences?: DuplicationOccurrence[];
-  /** 三个探测器的运行状态（scanner 根据本次执行写入；缺省按 not_applicable 归一化） */
-  detectorStatuses?: DetectorStatuses;
 }
 
 /**
- * 上报格式（uploader 上报契约）：数值缺省兜底 0，两个函数均值无数据保持 null；
- * lizard 探测失败（detectorStatuses.lizard === 'failed'）时函数级四项指标固定为 null。
+ * 上报格式（uploader 上报契约）：数值缺省兜底 0，两个函数均值无函数时保持 null。
  * scanner 以此契约组装扫描结果。
  */
 export interface ReportMetrics {
   codeScale: number;
   codeLineTotal: number;
   commentLines: number;
-  complexityCount: number | null;
-  cyclomaticComplexityPerFile: number | null;
+  complexityCount: number;
+  cyclomaticComplexityPerFile: number;
   duplicatedBlocks: number;
   duplicatedLines: number;
   avgFunctionLoc: number | null;
@@ -176,16 +165,6 @@ export interface ReportMetrics {
   fileDetails: MergedFileDetail[];
   identicalFileDetails: IdenticalFileDetail[];
   duplicationOccurrences: DuplicationOccurrence[];
-  /** 探测器运行状态：sloc / lizard / duplication 三个键固定存在，取值 ok | not_applicable | failed */
-  detectorStatuses: DetectorStatuses;
-}
-
-// 探测器结果去掉运行状态字段（status / error）：状态由 scanner 汇总为 detectorStatuses，不混入指标
-function omitRunState(result: any) {
-  const metrics = { ...result };
-  delete metrics.status;
-  delete metrics.error;
-  return metrics;
 }
 
 export class MetricsCalculator {
@@ -195,15 +174,15 @@ export class MetricsCalculator {
     duplicationResult: DuplicationResult
   ): MergedMetrics {
     // 合并总体指标（排除 fileDetails / identicalFileDetails / duplicationOccurrences，单独处理）
-    const { fileDetails: slocFileDetails, ...slocMetrics } = omitRunState(slocResult);
-    const { fileDetails: lizardFileDetails, ...lizardMetrics } = omitRunState(lizardResult);
+    const { fileDetails: slocFileDetails, ...slocMetrics } = slocResult;
+    const { fileDetails: lizardFileDetails, ...lizardMetrics } = lizardResult;
     // 显式提取 duplicationOccurrences，避免被 ...duplicationMetrics 散开混入总体指标
     const {
       fileDetails: duplicationFileDetails,
       identicalFileDetails,
       duplicationOccurrences,
       ...duplicationMetrics
-    } = omitRunState(duplicationResult);
+    } = duplicationResult;
 
     // 合并文件级指标：以 sloc 的 fileDetails 为基础
     const fileDetails = MetricsCalculator.mergeFileDetails(
@@ -212,15 +191,24 @@ export class MetricsCalculator {
       duplicationFileDetails || []
     );
 
+    // 只保留指标字段：探测器结果里不应混入的运行状态字段不得进入上报指标
+    const omitRunStateFields = (source: object): Record<string, unknown> => {
+      const copy: Record<string, unknown> = { ...source };
+      for (const key of ['status', 'error']) {
+        delete copy[key];
+      }
+      return copy;
+    };
+
     return {
-      ...slocMetrics,
-      ...lizardMetrics,
-      ...duplicationMetrics,
+      ...omitRunStateFields(slocMetrics),
+      ...omitRunStateFields(lizardMetrics),
+      ...omitRunStateFields(duplicationMetrics),
       fileDetails: fileDetails,
       identicalFileDetails: identicalFileDetails || [],
       // 重复块出现位置列表（含每块的明文 content，由 uploader 做 Base64 编码后分批上报）
       duplicationOccurrences: duplicationOccurrences || []
-    };
+    } as MergedMetrics;
   }
 
   /** 合并三个检测器的 fileDetails（以 sloc 为基础，lizard/duplication 按 filePath 匹配） */
@@ -330,16 +318,6 @@ export class MetricsCalculator {
         throw new Error(`Missing required metric: ${key}`);
       }
     }
-    // 探测器运行状态存在时，三个键必须固定存在且取值合法（上报契约）
-    if (metrics.detectorStatuses !== undefined && metrics.detectorStatuses !== null) {
-      for (const name of DETECTOR_NAMES) {
-        const value = metrics.detectorStatuses[name];
-        if (!DETECTOR_STATUS_VALUES.includes(value)) {
-          throw new Error(`Invalid detector status: ${name}=${String(value)}`);
-        }
-      }
-    }
-
     return true;
   }
 
@@ -358,20 +336,13 @@ export class MetricsCalculator {
   }
 
   static formatForReport(metrics: MergedMetrics): ReportMetrics {
-    // 分离 fileDetails、identicalFileDetails、duplicationOccurrences、detectorStatuses 和总体指标
+    // 分离 fileDetails、identicalFileDetails、duplicationOccurrences 和总体指标
     const {
       fileDetails,
       identicalFileDetails,
       duplicationOccurrences,
-      detectorStatuses,
       ...overallMetrics
     } = metrics;
-    // 未提供探测器状态的历史调用方（指标齐全，说明已启用的探测器都正常运行）按 ok 上报
-    const statuses: DetectorStatuses = detectorStatuses
-      ? normalizeDetectorStatuses(detectorStatuses)
-      : { sloc: 'ok', lizard: 'ok', duplication: 'ok' };
-    // lizard 探测失败：函数级四项指标固定为 null（不能是 0），后端据此写入 scan_failed 标记
-    const lizardFailed = statuses.lizard === 'failed';
 
     return {
       codeScale: Number(overallMetrics.codeScale) || 0,
@@ -382,12 +353,10 @@ export class MetricsCalculator {
       // 每文件 commentLines 明细仍随 fileDetails 落 file_detail，供文件级下钻
       commentLines: Number(overallMetrics.commentLines) || 0,
       // 总圈复杂度：lizard 函数圈复杂度总和（方法维度总量，与 avgCyclomaticComplexity 同源）
-      complexityCount: lizardFailed ? null : Number(overallMetrics.totalCyclomaticComplexity) || 0,
+      complexityCount: Number(overallMetrics.totalCyclomaticComplexity) || 0,
       // 文件维度圈复杂度：Σ函数圈复杂度 ÷ 含函数的文件数（lizard 口径，
       // 区别于方法维度的 avgCyclomaticComplexity）
-      cyclomaticComplexityPerFile: lizardFailed
-        ? null
-        : Number(overallMetrics.cyclomaticComplexityPerFile) || 0,
+      cyclomaticComplexityPerFile: Number(overallMetrics.cyclomaticComplexityPerFile) || 0,
       // 重复代码块数量：重复块出现位置总数（与 duplication_block 表行数一致）
       duplicatedBlocks: Number(overallMetrics.duplicatedBlocks) || 0,
       // 重复代码行数量：Σ 每文件重复行数（totalCodeDuplicationRate 的分子）
@@ -401,8 +370,7 @@ export class MetricsCalculator {
       fileDetails: fileDetails || [],
       identicalFileDetails: identicalFileDetails || [],
       // 重复块出现位置列表（含明文 content），uploader 会 Base64 编码后分批上报
-      duplicationOccurrences: duplicationOccurrences || [],
-      detectorStatuses: statuses
+      duplicationOccurrences: duplicationOccurrences || []
     };
   }
 }

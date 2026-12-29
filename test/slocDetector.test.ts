@@ -1,5 +1,5 @@
 /**
- * scc 检测器纯逻辑与本地兜底统计单测（不执行 scc 二进制；runScc 解析路径
+ * scc 检测器纯逻辑解析单测（不执行 scc 二进制；runScc 解析路径
  * 通过 mock child_process 注入固定 scc JSON）。
  */
 // 以别名 jestRef 解构（与全局 jest 同一实现）：直接解构 jest 会与 Jest 注入的
@@ -56,36 +56,13 @@ test('buildSccArgs 拼接 JSON/by-file 参数与扩展名覆盖参数', () => {
   ]);
 });
 
-test('fallbackDetect 在 scc 不可用时逐文件统计有效代码行', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sloc-fallback-'));
-  try {
-    fs.writeFileSync(
-      path.join(dir, 'a.js'),
-      ['const a = 1;', '// comment', '', 'const b = 2;'].join('\n')
-    );
-    const detector = new SlocDetector({});
-    const result = detector.fallbackDetect([dir], []);
-
-    expect(result.codeScale).toBe(2);
-    expect(result.rawLines).toBe(4);
-    expect(result.commentLines).toBe(1);
-    expect(result.blankLines).toBe(1);
-    expect(result.fileDetails.length).toBe(1);
-    expect(result.fileDetails[0].filePath).toBe('a.js');
-    expect(result.fileDetails[0].loc).toBe(2);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('detect 在 scc 路径缺失时自动回退本地统计', async () => {
+test('detect 在 scc 路径缺失时直接抛错（不再回退本地统计）', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sloc-detect-'));
   try {
     fs.writeFileSync(path.join(dir, 'a.js'), 'const a = 1;\n');
     const detector = new SlocDetector({});
     detector.sccPath = null;
-    const result = await detector.detect([dir]);
-    expect(result.codeScale).toBe(1);
+    await expect(detector.detect([dir])).rejects.toThrow('scc 扫描失败: 未找到可用的 scc 可执行文件');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -134,26 +111,19 @@ test('runScc 解析 by-file 明细并输出文件级与语言级汇总', async (
   }
 });
 
-test('runScc 无 by-file 明细时回退本地逐文件统计', async () => {
+test('runScc 无 by-file 明细时直接抛错（不再回退本地逐文件统计）', async () => {
   const { execFileSync } = require('child_process');
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sloc-nofile-'));
   try {
     fs.writeFileSync(path.join(tempDir, 'a.js'), 'const x = 1;\nconst y = 2;\n', 'utf8');
-    // Files 为空数组：scc 只有语言汇总、没有 by-file 明细 → runScc 内部回退逐文件统计
+    // Files 为空数组：scc 只有语言汇总、没有 by-file 明细 → 按扫描失败处理
     const sccJson = [
       { Name: 'JavaScript', Count: 2, Code: 3, Comment: 0, Blank: 0, Lines: 3, Files: [] }
     ];
     execFileSync.mockReturnValueOnce(JSON.stringify(sccJson));
 
     const detector = new SlocDetector({});
-    const result = await detector.detect(tempDir);
-
-    // 回退块基于 FileCollector 逐文件统计出明细，总代码行仍以 scc 语言汇总为准
-    expect(result.fileDetails.length).toBe(1);
-    expect(result.fileDetails[0].filePath).toBe('a.js');
-    expect(result.fileDetails[0].loc).toBe(2);
-    expect(result.fileDetails[0].language).toBe('JavaScript');
-    expect(result.codeScale).toBe(3);
+    await expect(detector.detect(tempDir)).rejects.toThrow('scc 扫描失败: scc 输出缺少文件级明细');
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
     execFileSync.mockReset();

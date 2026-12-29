@@ -77,9 +77,9 @@ test('collectFiles：递归收集并应用默认隐藏目录/排除目录/扩展
   }
 });
 
-test('collectFiles：不存在的路径跳过且不抛异常', () => {
+test('collectFiles：不存在的路径直接抛错（不再静默跳过）', () => {
   const missing = path.join(os.tmpdir(), `missing-${Date.now()}`, 'nope');
-  expect(FileCollector.collectFiles(missing, [], [])).toEqual([]);
+  expect(() => FileCollector.collectFiles(missing, [], [])).toThrow('扫描路径不存在: nope');
 });
 
 test('isDefaultExcludedDir 仅排除版本控制与 IDE 私有目录', () => {

@@ -29,7 +29,6 @@ const { IS_GITHUB, ciEnv, resolveCiBranch, resolveRepoUrlFromEnv, setCiOutput } 
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 import { formatCstTime, buildSummaryMarkdown } from './utils/summary';
 import { ensurePythonDependencies } from './utils/pythonDeps';
-import { failedDetectorNames } from './detectors/detectorStatus';
 
 // 兼容下划线格式的环境变量名（CI 平台 env 块通常不支持连字符变量名）
 // 优先读取 INPUT_<NAME> (连字符)，回退到 INPUT_<NAME> (下划线)
@@ -371,8 +370,6 @@ async function run() {
     }
     config.detectors.duplication.minLines = minLines;
     config.output = outputFile;
-    // fail-on-partial-failure（默认 false）：任一探测器 failed 时，在上报完成后把步骤标为失败
-    const failOnPartialFailure = ['true', '1', 'yes'].includes(getInput('fail-on-partial-failure').trim().toLowerCase());
 
     // 上传配置：插件默认上传到 openLiBing（已移除 upload 开关）
     if (coderepoUrl) {
@@ -392,8 +389,11 @@ async function run() {
 
     // 自动安装 Python 依赖（用户无需在 workflow 中手动配置 install_dependency 步骤）：
     // 固定 lizard 版本，安装失败按失败分类换源重试，成功以 `python3 -m lizard --version` 为准；
-    // 两个源都失败时不阻断扫描，lizard 探测器按 failed 上报（函数级指标为 null 而不是 0）
+    // 安装失败时整个插件直接失败（不再继续扫描并输出不完整的函数级指标）
     const lizardInstall = await ensurePythonDependencies();
+    if (!lizardInstall.ok) {
+      throw new Error(`Python dependency installation failed: ${lizardInstall.error || 'unknown error'}`);
+    }
 
     core.info('Starting code metrics scan...');
     // 只输出目录基名，不落 runner 绝对路径（Ref #60，与 sec-comp #36 同款）
@@ -411,8 +411,6 @@ async function run() {
       sourceDir: config.sourceDir,
       output: config.output,
       upload: true,
-      // lizard 安装失败：扫描阶段跳过 lizard 并标记为 failed（函数级指标上报 null）
-      lizardInstallError: lizardInstall.error,
       // tag / commitId / 非法 ref：跳过上报（仍完成扫描并输出结果）
       skipUpload: Boolean(skipUploadReason),
       gitUrl: gitUrl,
@@ -491,18 +489,6 @@ async function run() {
     core.info(`Avg cyclomatic complexity: ${displayValue(result.avgCyclomaticComplexity)}`);
     core.info(`Code duplication rate: ${result.totalCodeDuplicationRate}%`);
     core.info(`File duplication rate: ${result.totalFileDuplicationRate}%`);
-
-    // 探测器运行状态与失败注解：失败的探测器用 error 注解展示原因（不改变步骤成功/失败）
-    const statuses = result.detectorStatuses;
-    core.info(`Detector statuses: sloc=${statuses.sloc}, lizard=${statuses.lizard}, duplication=${statuses.duplication}`);
-    for (const [detectorName, detectorError] of Object.entries(result.detectorErrors || {})) {
-      core.error(`Detector ${detectorName} failed: ${detectorError}`);
-    }
-    // fail-on-partial-failure：任一探测器 failed 时把步骤标为失败（此时上报已完成，记录已带 detectorStatuses）
-    const failedDetectors = failedDetectorNames(statuses);
-    if (failOnPartialFailure && failedDetectors.length > 0) {
-      core.setFailed(`Code metrics scan completed with failed detector(s): ${failedDetectors.join(', ')}`);
-    }
 
   } catch (error: any) {
     core.setFailed(`Action failed with error: ${error.message}`);

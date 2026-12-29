@@ -56652,42 +56652,41 @@ exports.z = function (fn) {
 /***/ }),
 
 /***/ 4264:
-/***/ ((__unused_webpack_module, exports, __nccwpck_require__) => {
+/***/ ((__unused_webpack_module, exports) => {
 
 "use strict";
 
-Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.MetricsCalculator = void 0;
 /**
  * 指标合并与上报格式化（纯逻辑层，无 IO 副作用）。
  * 三个检测器的输出契约以 interface 固化，跨模块传递不再依赖 any：
  * - 输入契约（SlocResult 等）：各键允许缺失——检测器可被禁用（整体为 {}），
  *   合并层对缺失字段有防御性兜底，缺哪些由 validate 运行时把关；
- * - 输出契约（MergedFileDetail / ReportMetrics）：字段完整，缺省值在本层归一化。
- * - 探测器运行状态（status / error）由 detectorStatuses 承载：合并层只透传状态、不把 error 混入指标；
- *   lizard 为 failed 时函数级四项指标固定为 null（后端据此写入 scan_failed 标记，不能是 0）。
+ * - 输出契约（MergedFileDetail / ReportMetrics）：字段完整，缺省值在本层归一化；
+ * - 任一探测器失败时整个扫描直接失败（探测器抛错），本层不会收到失败探测器的部分结果。
  */
-const detectorStatus_1 = __nccwpck_require__(1403);
-// 探测器结果去掉运行状态字段（status / error）：状态由 scanner 汇总为 detectorStatuses，不混入指标
-function omitRunState(result) {
-    const metrics = { ...result };
-    delete metrics.status;
-    delete metrics.error;
-    return metrics;
-}
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.MetricsCalculator = void 0;
 class MetricsCalculator {
     static mergeResults(slocResult, lizardResult, duplicationResult) {
         // 合并总体指标（排除 fileDetails / identicalFileDetails / duplicationOccurrences，单独处理）
-        const { fileDetails: slocFileDetails, ...slocMetrics } = omitRunState(slocResult);
-        const { fileDetails: lizardFileDetails, ...lizardMetrics } = omitRunState(lizardResult);
+        const { fileDetails: slocFileDetails, ...slocMetrics } = slocResult;
+        const { fileDetails: lizardFileDetails, ...lizardMetrics } = lizardResult;
         // 显式提取 duplicationOccurrences，避免被 ...duplicationMetrics 散开混入总体指标
-        const { fileDetails: duplicationFileDetails, identicalFileDetails, duplicationOccurrences, ...duplicationMetrics } = omitRunState(duplicationResult);
+        const { fileDetails: duplicationFileDetails, identicalFileDetails, duplicationOccurrences, ...duplicationMetrics } = duplicationResult;
         // 合并文件级指标：以 sloc 的 fileDetails 为基础
         const fileDetails = MetricsCalculator.mergeFileDetails(slocFileDetails || [], lizardFileDetails || [], duplicationFileDetails || []);
+        // 只保留指标字段：探测器结果里不应混入的运行状态字段不得进入上报指标
+        const omitRunStateFields = (source) => {
+            const copy = { ...source };
+            for (const key of ['status', 'error']) {
+                delete copy[key];
+            }
+            return copy;
+        };
         return {
-            ...slocMetrics,
-            ...lizardMetrics,
-            ...duplicationMetrics,
+            ...omitRunStateFields(slocMetrics),
+            ...omitRunStateFields(lizardMetrics),
+            ...omitRunStateFields(duplicationMetrics),
             fileDetails: fileDetails,
             identicalFileDetails: identicalFileDetails || [],
             // 重复块出现位置列表（含每块的明文 content，由 uploader 做 Base64 编码后分批上报）
@@ -56794,15 +56793,6 @@ class MetricsCalculator {
                 throw new Error(`Missing required metric: ${key}`);
             }
         }
-        // 探测器运行状态存在时，三个键必须固定存在且取值合法（上报契约）
-        if (metrics.detectorStatuses !== undefined && metrics.detectorStatuses !== null) {
-            for (const name of detectorStatus_1.DETECTOR_NAMES) {
-                const value = metrics.detectorStatuses[name];
-                if (!detectorStatus_1.DETECTOR_STATUS_VALUES.includes(value)) {
-                    throw new Error(`Invalid detector status: ${name}=${String(value)}`);
-                }
-            }
-        }
         return true;
     }
     /**
@@ -56819,14 +56809,8 @@ class MetricsCalculator {
         return Number.isNaN(num) ? null : num;
     }
     static formatForReport(metrics) {
-        // 分离 fileDetails、identicalFileDetails、duplicationOccurrences、detectorStatuses 和总体指标
-        const { fileDetails, identicalFileDetails, duplicationOccurrences, detectorStatuses, ...overallMetrics } = metrics;
-        // 未提供探测器状态的历史调用方（指标齐全，说明已启用的探测器都正常运行）按 ok 上报
-        const statuses = detectorStatuses
-            ? (0, detectorStatus_1.normalizeDetectorStatuses)(detectorStatuses)
-            : { sloc: 'ok', lizard: 'ok', duplication: 'ok' };
-        // lizard 探测失败：函数级四项指标固定为 null（不能是 0），后端据此写入 scan_failed 标记
-        const lizardFailed = statuses.lizard === 'failed';
+        // 分离 fileDetails、identicalFileDetails、duplicationOccurrences 和总体指标
+        const { fileDetails, identicalFileDetails, duplicationOccurrences, ...overallMetrics } = metrics;
         return {
             codeScale: Number(overallMetrics.codeScale) || 0,
             // 扫描代码总行数：代码 + 注释 + 空行的物理总行数（scc Lines 汇总，即 rawLines），
@@ -56836,12 +56820,10 @@ class MetricsCalculator {
             // 每文件 commentLines 明细仍随 fileDetails 落 file_detail，供文件级下钻
             commentLines: Number(overallMetrics.commentLines) || 0,
             // 总圈复杂度：lizard 函数圈复杂度总和（方法维度总量，与 avgCyclomaticComplexity 同源）
-            complexityCount: lizardFailed ? null : Number(overallMetrics.totalCyclomaticComplexity) || 0,
+            complexityCount: Number(overallMetrics.totalCyclomaticComplexity) || 0,
             // 文件维度圈复杂度：Σ函数圈复杂度 ÷ 含函数的文件数（lizard 口径，
             // 区别于方法维度的 avgCyclomaticComplexity）
-            cyclomaticComplexityPerFile: lizardFailed
-                ? null
-                : Number(overallMetrics.cyclomaticComplexityPerFile) || 0,
+            cyclomaticComplexityPerFile: Number(overallMetrics.cyclomaticComplexityPerFile) || 0,
             // 重复代码块数量：重复块出现位置总数（与 duplication_block 表行数一致）
             duplicatedBlocks: Number(overallMetrics.duplicatedBlocks) || 0,
             // 重复代码行数量：Σ 每文件重复行数（totalCodeDuplicationRate 的分子）
@@ -56855,8 +56837,7 @@ class MetricsCalculator {
             fileDetails: fileDetails || [],
             identicalFileDetails: identicalFileDetails || [],
             // 重复块出现位置列表（含明文 content），uploader 会 Base64 编码后分批上报
-            duplicationOccurrences: duplicationOccurrences || [],
-            detectorStatuses: statuses
+            duplicationOccurrences: duplicationOccurrences || []
         };
     }
 }
@@ -56944,6 +56925,7 @@ const crypto = __nccwpck_require__(6982);
 const BaseDetector = __nccwpck_require__(1504);
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 const fileCollector_1 = __nccwpck_require__(8124);
+const errorSummary_1 = __nccwpck_require__(1307);
 class DuplicationDetector extends BaseDetector {
     constructor(config = {}) {
         super(config);
@@ -57019,8 +57001,8 @@ class DuplicationDetector extends BaseDetector {
                 totalSourceLines += sourceLineMap.sourceCount;
             }
             catch (error) {
-                // 只输出文件基名，不落 runner 绝对路径（Ref #60）
-                console.warn(`[WARN] Failed to read file ${path.basename(file)}: ${error.message}`);
+                // 读取文件失败不再跳过：重复率统计缺少任一文件即视为本次扫描失败
+                throw new Error(`duplication 读取文件失败（${path.basename(file)}）: ${(0, errorSummary_1.summarizeError)(error)}`);
             }
         }
         if (binarySkipped > 0) {
@@ -57092,8 +57074,9 @@ class DuplicationDetector extends BaseDetector {
         for (const file of files) {
             const sourceLineMap = fileSourceLineMaps.get(file)
                 || fileSourceLineMaps.get(file.replace(/\//g, '\\'));
-            if (!sourceLineMap || !sourceLineMap.sourceLines)
-                continue;
+            if (!sourceLineMap || !sourceLineMap.sourceLines) {
+                throw new Error(`duplication 缺少文件源代码行映射（${path.basename(file)}）`);
+            }
             fileSourceLines.set(file.replace(/\\/g, '/'), sourceLineMap.sourceLines);
         }
         // Step 2: 10 源代码行滑动窗口，md5 哈希
@@ -57124,8 +57107,9 @@ class DuplicationDetector extends BaseDetector {
             sharedHashWindows.set(hash, windows);
             for (const win of windows) {
                 const sourceLines = fileSourceLines.get(win.file);
-                if (!sourceLines)
-                    continue;
+                if (!sourceLines) {
+                    throw new Error(`duplication 缺少文件源代码行（${path.basename(win.file)}）`);
+                }
                 if (!fileDuplicatedLines.has(win.file))
                     fileDuplicatedLines.set(win.file, new Set());
                 const lineSet = fileDuplicatedLines.get(win.file);
@@ -57143,34 +57127,25 @@ class DuplicationDetector extends BaseDetector {
      */
     calculateFileDetailsFromLines(fileDuplicatedLines, fileSourceLineMaps, sources, locByRel, sccDupByRel) {
         const fileDetails = [];
-        for (const [file, lineSet] of fileDuplicatedLines) {
+        for (const [file] of fileDuplicatedLines) {
             // 兼容路径分隔符：detectWithLineLevel 内部统一用 '/'，fileSourceLineMaps 的 key 是原始路径
             const sourceLineMap = fileSourceLineMaps.get(file)
                 || fileSourceLineMaps.get(file.replace(/\//g, '\\'));
-            if (!sourceLineMap)
-                continue;
+            if (!sourceLineMap) {
+                throw new Error(`duplication 缺少文件源代码行映射（${path.basename(file)}）`);
+            }
             // 分母：优先用 scc 每个文件的 loc（与上报的 loc 完全一致），否则回退到本地分类统计
             const filePath = this.toRelativePath(file, sources);
             const sccLoc = locByRel ? locByRel.get(filePath) : undefined;
             const totalFileSourceLines = (sccLoc !== undefined && sccLoc > 0) ? sccLoc : sourceLineMap.sourceCount;
-            // 分子：优先用 scc 对重复行的重数结果（与分母完全同工具同口径，
-            // 保证重复率明细中的有效代码行与代码规模文件级明细一致，杜绝 >100%）；
-            // scc 重数失败（返回 null）时回退到本地 lineMap 口径并做分母封顶保护
-            let duplicatedSourceLines;
-            if (sccDupByRel) {
-                duplicatedSourceLines = sccDupByRel.get(filePath) || 0;
-                // 块注释边界等极端情况下抽取行重数可能略超全集，按分母封顶
-                duplicatedSourceLines = Math.min(duplicatedSourceLines, totalFileSourceLines);
+            // 分子：scc 对重复行的重数结果（与分母完全同工具同口径，保证重复率明细中的
+            // 有效代码行与代码规模文件级明细一致，杜绝 >100%）；缺少重数结果按扫描失败处理
+            if (!sccDupByRel) {
+                throw new Error('duplication 缺少 scc 重复行统计结果');
             }
-            else {
-                duplicatedSourceLines = 0;
-                for (const lineNum of lineSet) {
-                    if (sourceLineMap.lineMap.get(lineNum)) {
-                        duplicatedSourceLines++;
-                    }
-                }
-                duplicatedSourceLines = Math.min(duplicatedSourceLines, totalFileSourceLines);
-            }
+            let duplicatedSourceLines = sccDupByRel.get(filePath) || 0;
+            // 块注释边界等极端情况下抽取行重数可能略超全集，按分母封顶
+            duplicatedSourceLines = Math.min(duplicatedSourceLines, totalFileSourceLines);
             if (duplicatedSourceLines === 0)
                 continue; // 全是注释/空行：不入 fileDetails
             const duplicationRate = totalFileSourceLines > 0
@@ -57193,12 +57168,12 @@ class DuplicationDetector extends BaseDetector {
      *
      * <p>实现方式：把每个文件的重复物理行按行号顺序抽取到临时镜像目录（保持原相对路径与扩展名，
      * 让 scc 用与全量扫描完全相同的语言规则解析），单次 scc 扫描取每文件 Code 即为重复有效行数。
-     * 任何异常返回 null，调用方回退本地 lineMap 口径。
+     * 任何异常直接抛出（按扫描失败处理，不再回退本地口径）。
      *
      * @param {Map<string, Set<number>>} fileDuplicatedLines 文件 → 重复物理行号集合
      * @param {Map<string, string>} fileContents 文件 → 内容
      * @param {string[]} sources 源目录（用于相对路径对齐）
-     * @returns {Map<string, number>|null} 相对路径 → 重复有效行数（scc 口径），失败返回 null
+     * @returns {Map<string, number>} 相对路径 → 重复有效行数（scc 口径）
      */
     countDuplicatedLinesWithScc(fileDuplicatedLines, fileContents, sources) {
         if (!fileDuplicatedLines || fileDuplicatedLines.size === 0) {
@@ -57207,18 +57182,18 @@ class DuplicationDetector extends BaseDetector {
         const os = __nccwpck_require__(857);
         const { execFileSync } = __nccwpck_require__(5317);
         const sccPath = DuplicationDetector.getSccBinPath();
-        // 未找到可用 scc（内置 bin 与 PATH 均无）：直接返回 null，
-        // 由调用方回退到本地 line-map 统计，跳过注定失败的命令执行
+        // 未找到可用 scc（内置 bin 与 PATH 均无）：重复行统计失败，直接抛出
         if (!sccPath) {
-            return null;
+            throw new Error('duplication 缺少可用的 scc 可执行文件（内置 bin 与 PATH 均无）');
         }
         // 临时镜像目录：mkdtemp 防并发冲突，finally 统一清理
         const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dup-scc-'));
         try {
             for (const [file, lineSet] of fileDuplicatedLines) {
                 const content = fileContents.get(file);
-                if (!content)
-                    continue;
+                if (!content) {
+                    throw new Error(`duplication 缺少文件内容（${path.basename(file)}）`);
+                }
                 const lines = content.replace(/\r\n|\r/g, '\n').split('\n');
                 // 按物理行号升序抽取重复行内容，保持原相对路径与扩展名写入镜像
                 const dupTexts = [...lineSet].sort((a, b) => a - b)
@@ -57252,8 +57227,10 @@ class DuplicationDetector extends BaseDetector {
             return dupByRel;
         }
         catch (error) {
-            console.warn(`[WARN] scc recount of duplicated lines failed, fallback to local line-map: ${error.message}`);
-            return null;
+            if (error && /^duplication /.test(error.message || '')) {
+                throw error;
+            }
+            throw new Error(`duplication 的 scc 重复行统计失败: ${(0, errorSummary_1.summarizeError)(error)}`);
         }
         finally {
             try {
@@ -57303,7 +57280,7 @@ class DuplicationDetector extends BaseDetector {
             return 'scc';
         }
         catch (e) {
-            console.warn('[WARN] 未找到可用的 scc（内置 bin 与 PATH 均无），重复行统计回退到本地 line-map');
+            console.warn('[WARN] 未找到可用的 scc（内置 bin 与 PATH 均无）');
             return null;
         }
     }
@@ -57636,7 +57613,10 @@ class DuplicationDetector extends BaseDetector {
             allReps.add(fileToRep.get(f));
         for (const rep of allReps) {
             const src = fileSourceLines.get(rep);
-            if (!src || src.length < W)
+            if (!src) {
+                throw new Error(`duplication 缺少文件源代码行（${path.basename(rep)}）`);
+            }
+            if (src.length < W)
                 continue;
             const winHashes = new Array(src.length - W + 1);
             const hashToPos = new Map();
@@ -57796,8 +57776,9 @@ class DuplicationDetector extends BaseDetector {
                 const rep = parts[0];
                 const s = Number(parts[1]), e = Number(parts[2]);
                 const src = fileSourceLines.get(rep);
-                if (!src)
-                    continue;
+                if (!src) {
+                    throw new Error(`duplication 缺少文件源代码行（${path.basename(rep)}）`);
+                }
                 fileOccs.push({
                     file: rep,
                     startLine: src[s].lineNum,
@@ -57817,7 +57798,10 @@ class DuplicationDetector extends BaseDetector {
             const fileOccs = [];
             for (const f of files) {
                 const sourceLines = fileSourceLines.get(f);
-                if (!sourceLines || sourceLines.length < this.minLines)
+                if (!sourceLines) {
+                    throw new Error(`duplication 缺少文件源代码行（${path.basename(f)}）`);
+                }
+                if (sourceLines.length < this.minLines)
                     continue;
                 fileOccs.push({
                     file: f,
@@ -57945,8 +57929,9 @@ class DuplicationDetector extends BaseDetector {
         // 兼容路径分隔符：fileContents 的 key 是原始路径（Windows 下含反斜杠）
         const content = fileContents.get(file)
             || fileContents.get(file.replace(/\//g, '\\'));
-        if (!content)
-            return '';
+        if (!content) {
+            throw new Error(`duplication 缺少重复块原文内容（${path.basename(file)}）`);
+        }
         const lines = content.split('\n');
         const start = Math.max(0, startLine - 1);
         const end = Math.min(lines.length, endLine);
@@ -58156,9 +58141,8 @@ class LizardDetector extends BaseDetector {
             lizardResult = this.runLizard(uniqueFiles);
         }
         catch (error) {
-            // lizard 运行失败（未安装、执行超时、输出不可解析等）：按 failed 返回并附带原因，
-            // 不能再退化成全 0 结果（0 会被后端当成真实指标入库）
-            return this.getFailedResult((0, errorSummary_1.summarizeError)(error));
+            // lizard 运行失败（未安装、执行超时、输出不可解析等）：直接抛出并说明原因，整个插件失败
+            throw new Error(`lizard 扫描失败: ${(0, errorSummary_1.summarizeError)(error)}`);
         }
         const totalFunctions = lizardResult.totalFunctions;
         const totalNloc = lizardResult.totalNloc;
@@ -58170,7 +58154,6 @@ class LizardDetector extends BaseDetector {
         const fileDetails = this.aggregateFileDetails(lizardResult.functions, sources);
         // 到达此处 totalFunctions 必然大于 0（为 0 时已提前返回 getEmptyResult）
         return {
-            status: 'ok',
             totalFunctions,
             totalNloc,
             averageFunctionLoc: parseFloat((totalNloc / totalFunctions).toFixed(2)),
@@ -58205,53 +58188,37 @@ class LizardDetector extends BaseDetector {
                 timeout: 300000,
                 stdio: ['pipe', 'pipe', 'pipe']
             });
-            if (tempInputPath) {
-                fs.unlinkSync(tempInputPath);
-                tempInputPath = null;
-            }
             if (!fs.existsSync(tempJsonPath)) {
-                return { totalFunctions: 0, totalNloc: 0, totalCC: 0, functions: [] };
+                throw new Error('lizard 未产出输出文件');
             }
             const content = fs.readFileSync(tempJsonPath, 'utf8').trim();
-            if (fs.existsSync(tempJsonPath))
-                fs.unlinkSync(tempJsonPath);
             if (!content) {
-                return { totalFunctions: 0, totalNloc: 0, totalCC: 0, functions: [] };
+                throw new Error('lizard 输出为空');
             }
             if (content.startsWith('{')) {
                 const results = JSON.parse(content);
                 return this.calculateMetricsFromLizard(results);
             }
-            else {
-                return this.parseTextOutput(content);
-            }
+            return this.parseTextOutput(content);
         }
-        catch (error) {
+        finally {
+            // 清理临时文件；清理异常不掩盖原始失败原因
             if (tempInputPath && fs.existsSync(tempInputPath)) {
-                fs.unlinkSync(tempInputPath);
-                tempInputPath = null;
+                try {
+                    fs.unlinkSync(tempInputPath);
+                }
+                catch (cleanupError) {
+                    console.warn(`Failed to remove lizard input file: ${cleanupError.message}`);
+                }
             }
             if (fs.existsSync(tempJsonPath)) {
                 try {
-                    const content = fs.readFileSync(tempJsonPath, 'utf8').trim();
-                    if (fs.existsSync(tempJsonPath))
-                        fs.unlinkSync(tempJsonPath);
-                    if (content) {
-                        if (content.startsWith('{')) {
-                            return this.calculateMetricsFromLizard(JSON.parse(content));
-                        }
-                        else {
-                            return this.parseTextOutput(content);
-                        }
-                    }
+                    fs.unlinkSync(tempJsonPath);
                 }
-                catch (parseError) {
-                    console.warn(`Failed to parse lizard output: ${parseError.message}`);
+                catch (cleanupError) {
+                    console.warn(`Failed to remove lizard output file: ${cleanupError.message}`);
                 }
             }
-            // 没有可解析的部分输出：向上抛出，由 detect() 标记为 failed（而不是返回全 0）
-            console.warn(`Lizard detection failed: ${error.message}`);
-            throw error;
         }
     }
     parseTextOutput(content) {
@@ -58280,8 +58247,8 @@ class LizardDetector extends BaseDetector {
                     bodyNloc = this.calculateBodyNloc(fileContent, startLine, endLine, defLines);
                 }
                 catch (e) {
-                    // 读取源文件失败时，回退到 nloc - 1
-                    bodyNloc = Math.max(0, bodyNloc - 1);
+                    const fileName = filePath ? path.basename(filePath) : '(unknown)';
+                    throw new Error(`lizard 读取源文件失败（${fileName}）: ${(0, errorSummary_1.summarizeError)(e)}`);
                 }
                 totalNloc += bodyNloc;
                 // 保留 filename 用于按文件聚合
@@ -58302,27 +58269,12 @@ class LizardDetector extends BaseDetector {
         // 函数总数为 0（lizard 不支持的语言、纯配置/文本仓等）时两个均值指标不适用，
         // 返回 null 表示无数据，避免 0 被当成真实指标展示与排序
         return {
-            status: 'not_applicable',
             totalFunctions: 0,
             totalNloc: 0,
             averageFunctionLoc: null,
             totalCyclomaticComplexity: 0,
             averageCyclomaticComplexity: null,
             cyclomaticComplexityPerFile: 0,
-            fileDetails: []
-        };
-    }
-    // lizard 运行失败（未安装 / 执行报错 / 输出不可解析）：函数级指标全部为 null，附带失败原因摘要
-    getFailedResult(error) {
-        return {
-            status: 'failed',
-            error: error,
-            totalFunctions: 0,
-            totalNloc: 0,
-            averageFunctionLoc: null,
-            totalCyclomaticComplexity: null,
-            averageCyclomaticComplexity: null,
-            cyclomaticComplexityPerFile: null,
             fileDetails: []
         };
     }
@@ -58377,35 +58329,35 @@ class LizardDetector extends BaseDetector {
         let totalNloc = 0;
         let totalCC = 0;
         const functions = [];
-        if (results && results.functions) {
-            for (const func of results.functions) {
-                totalFunctions++;
-                totalCC += func.cyclomatic_complexity || 1;
-                // 读取源文件，精确计算函数定义行数，从 nloc 中排除
-                let bodyNloc = func.nloc || 0;
-                if (func.start_line && func.end_line && func.filename) {
-                    try {
-                        const fileContent = fs.readFileSync(func.filename, 'utf8');
-                        const defLines = this.countDefinitionLines(fileContent, func.start_line);
-                        bodyNloc = this.calculateBodyNloc(fileContent, func.start_line, func.end_line, defLines);
-                    }
-                    catch (e) {
-                        bodyNloc = Math.max(0, (func.nloc || 0) - 1);
-                    }
-                }
-                else {
-                    bodyNloc = Math.max(0, (func.nloc || 0) - 1);
-                }
-                totalNloc += bodyNloc;
-                functions.push({
-                    name: func.name,
-                    nloc: bodyNloc,
-                    cc: func.cyclomatic_complexity || 1,
-                    startLine: func.start_line,
-                    endLine: func.end_line,
-                    filename: func.filename || ''
-                });
+        if (!results || !Array.isArray(results.functions)) {
+            throw new Error('lizard 输出缺少 functions 字段，无法统计数据');
+        }
+        for (const func of results.functions) {
+            totalFunctions++;
+            totalCC += func.cyclomatic_complexity || 1;
+            // 缺少函数位置信息时无法从源文件精确计算函数体有效代码行，
+            // 不能退回 nloc-1 估算（会静默产出错误指标），直接按扫描失败处理
+            if (!func.start_line || !func.end_line || !func.filename) {
+                throw new Error(`lizard 输出缺少函数位置信息（${func.name || '(unknown)'}）`);
             }
+            let bodyNloc;
+            try {
+                const fileContent = fs.readFileSync(func.filename, 'utf8');
+                const defLines = this.countDefinitionLines(fileContent, func.start_line);
+                bodyNloc = this.calculateBodyNloc(fileContent, func.start_line, func.end_line, defLines);
+            }
+            catch (e) {
+                throw new Error(`lizard 读取源文件失败（${path.basename(func.filename)}）: ${(0, errorSummary_1.summarizeError)(e)}`);
+            }
+            totalNloc += bodyNloc;
+            functions.push({
+                name: func.name,
+                nloc: bodyNloc,
+                cc: func.cyclomatic_complexity || 1,
+                startLine: func.start_line,
+                endLine: func.end_line,
+                filename: func.filename
+            });
         }
         return { totalFunctions, totalNloc, totalCC, functions };
     }
@@ -58417,8 +58369,9 @@ class LizardDetector extends BaseDetector {
         const fileMap = new Map();
         for (const func of functions) {
             const filename = func.filename || '';
-            if (!filename)
-                continue;
+            if (!filename) {
+                throw new Error(`lizard 输出缺少函数所属文件（${func.name || '(unknown)'}），无法聚合文件级指标`);
+            }
             if (!fileMap.has(filename)) {
                 fileMap.set(filename, []);
             }
@@ -58480,7 +58433,8 @@ const fs = __nccwpck_require__(9896);
 const BaseDetector = __nccwpck_require__(1504);
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 const fileCollector_1 = __nccwpck_require__(8124);
-// scc 二进制文件路径：依次探测多个候选位置，全部失败时返回 null（调用方直接回退本地统计）
+const errorSummary_1 = __nccwpck_require__(1307);
+// scc 二进制文件路径：依次探测多个候选位置，全部失败时返回 null（调用方按扫描失败抛错）
 function getSccPath() {
     // 兼容两种运行形态（typeof 探测未声明变量不抛错）：
     // - ncc bundle：用 ncc 注入的 __nccwpck_require2_.ab（bundle 根 = dist/）定位内置 bin
@@ -58519,7 +58473,7 @@ function getSccPath() {
         return 'scc';
     }
     catch (e) {
-        console.warn('[WARN] 未找到可用的 scc（内置 bin 与 PATH 均无），回退到本地逐文件统计');
+        console.warn('[WARN] 未找到可用的 scc（内置 bin 与 PATH 均无）');
         return null;
     }
 }
@@ -58533,18 +58487,15 @@ class SlocDetector extends BaseDetector {
         const sources = Array.isArray(source) ? source : [source];
         const excludeDirs = this.config.excludeDirs || [];
         const sccArgs = this.buildSccArgs(sources, excludeDirs);
-        // 未找到可用 scc（内置 bin 与 PATH 均无）：直接回退本地逐文件统计，
-        // 跳过注定失败的命令执行
         if (!this.sccPath) {
-            return this.fallbackDetect(sources, excludeDirs);
+            throw new Error('scc 扫描失败: 未找到可用的 scc 可执行文件（内置 bin 与 PATH 均无）');
         }
         try {
             const result = this.runScc(sccArgs, sources);
             return result;
         }
         catch (error) {
-            console.warn(`[WARN] scc 执行失败: ${error.message}，回退到逐文件统计`);
-            return this.fallbackDetect(sources, excludeDirs);
+            throw new Error(`scc 扫描失败: ${(0, errorSummary_1.summarizeError)(error)}`);
         }
     }
     // 构建 scc 命令行参数
@@ -58594,15 +58545,7 @@ class SlocDetector extends BaseDetector {
             // 过滤后累加，保证 codeScale 等与 FileCollector 收集的文件范围口径一致。
             const langFiles = lang.Files;
             if (!langFiles || !Array.isArray(langFiles) || langFiles.length === 0) {
-                // 兜底：若某语言条目缺少/为空按文件明细（Files 缺失或为空数组），无法做文件级
-                // 排除，则按语言级汇总计入，避免该语言整体被丢弃导致总代码量/总文件数/总复杂度偏小。
-                totalCode += lang.Code || 0;
-                totalComment += lang.Comment || 0;
-                totalBlank += lang.Blank || 0;
-                totalLines += lang.Lines || 0;
-                totalComplexity += lang.Complexity || 0;
-                totalFiles += lang.Count || 0;
-                continue;
+                throw new Error(`scc 输出缺少文件级明细（语言 ${lang.Name || '(unknown)'}），无法统计代码规模`);
             }
             for (const file of langFiles) {
                 // scc 不同版本的 --by-file JSON 输出字段名可能不同：
@@ -58646,51 +58589,15 @@ class SlocDetector extends BaseDetector {
         console.log(`  - Total lines: ${totalLines}`);
         console.log(`  - Complexity: ${totalComplexity}`);
         console.log(`  - File details count: ${fileDetails.length}`);
-        // 如果 scc --by-file 未产出有效文件明细，回退到逐文件统计获取明细
+        // scc --by-file 未产出任何文件明细：待扫描文件非空时视为扫描失败（不再回退本地逐文件统计），
+        // 待扫描文件为空时是合法空结果
         if (fileDetails.length === 0) {
-            console.log('[DEBUG] scc --by-file 未产出文件明细，回退到逐文件统计');
-            const excludeDirs = this.config.excludeDirs || [];
-            const allFiles = [];
+            const collectedFiles = [];
             for (const src of sources) {
-                const files = fileCollector_1.FileCollector.collectFiles(src, excludeDirs, this.allowedExtensions);
-                allFiles.push(...files);
+                collectedFiles.push(...fileCollector_1.FileCollector.collectFiles(src, excludeDirs, this.allowedExtensions));
             }
-            const uniqueFiles = [...new Set(allFiles)];
-            for (const file of uniqueFiles) {
-                try {
-                    const content = fs.readFileSync(file, 'utf8');
-                    let sourceCount = 0;
-                    let commentCount = 0;
-                    const lines = content.replace(/\r\n|\r/g, '\n').split('\n');
-                    for (const line of lines) {
-                        const trimmed = line.trim();
-                        if (trimmed && !trimmed.startsWith('//') && !trimmed.startsWith('/*') && !trimmed.startsWith('*') && !trimmed.startsWith('#')) {
-                            sourceCount++;
-                        }
-                        else if (trimmed) {
-                            commentCount++;
-                        }
-                    }
-                    const filePath = this.toRelativePath(file, sources);
-                    const ext = path.extname(file).toLowerCase();
-                    const langMap = {
-                        '.java': 'Java', '.js': 'JavaScript', '.ts': 'TypeScript',
-                        '.py': 'Python', '.go': 'Go', '.c': 'C', '.cpp': 'C++',
-                        '.h': 'C/C++ Header', '.cs': 'C#', '.rb': 'Ruby',
-                        '.php': 'PHP', '.rs': 'Rust', '.kt': 'Kotlin',
-                        '.scala': 'Scala', '.swift': 'Swift'
-                    };
-                    fileDetails.push({
-                        filePath: filePath,
-                        language: langMap[ext] || ext.replace('.', ''),
-                        loc: sourceCount,
-                        commentLines: commentCount
-                    });
-                }
-                catch (e) {
-                    // 只输出文件基名，不落 runner 绝对路径（Ref #60）
-                    console.warn(`[WARN] 跳过文件 ${path.basename(file)}: ${e.message}`);
-                }
+            if (new Set(collectedFiles).size > 0) {
+                throw new Error('scc 未产出文件级明细，无法统计代码规模');
             }
         }
         return {
@@ -58724,158 +58631,11 @@ class SlocDetector extends BaseDetector {
         }
         return filePath.replace(/\\/g, '/');
     }
-    // 回退方案：当 scc 不可用时，逐文件读取并统计行数
-    fallbackDetect(sources, excludeDirs) {
-        const allFiles = [];
-        for (const src of sources) {
-            const files = fileCollector_1.FileCollector.collectFiles(src, excludeDirs, this.allowedExtensions);
-            allFiles.push(...files);
-        }
-        const uniqueFiles = [...new Set(allFiles)];
-        if (uniqueFiles.length === 0) {
-            return { codeScale: 0, rawLines: 0, commentLines: 0, blankLines: 0, sourceLines: 0, complexity: 0, fileDetails: [] };
-        }
-        let totalSource = 0;
-        let totalAll = 0;
-        let totalComment = 0;
-        let totalEmpty = 0;
-        // 收集文件级指标
-        const fileDetails = [];
-        for (const file of uniqueFiles) {
-            try {
-                const content = fs.readFileSync(file, 'utf8');
-                let normalized = content.replace(/\r\n|\r/g, '\n');
-                if (normalized.slice(-1) === '\n')
-                    normalized = normalized.slice(0, -1);
-                const lines = normalized.split('\n');
-                totalAll += lines.length;
-                let fileSourceLines = 0;
-                let fileCommentLines = 0;
-                let inBlock = false;
-                for (const line of lines) {
-                    const trimmed = line.trim();
-                    if (inBlock) {
-                        totalComment++;
-                        fileCommentLines++;
-                        if (trimmed.includes('*/'))
-                            inBlock = false;
-                        continue;
-                    }
-                    if (trimmed === '') {
-                        totalEmpty++;
-                        continue;
-                    }
-                    if (trimmed.startsWith('/*')) {
-                        totalComment++;
-                        fileCommentLines++;
-                        if (!trimmed.includes('*/'))
-                            inBlock = true;
-                        continue;
-                    }
-                    if (trimmed.startsWith('//')) {
-                        totalComment++;
-                        fileCommentLines++;
-                        continue;
-                    }
-                    totalSource++;
-                    fileSourceLines++;
-                }
-                // 将绝对路径转为相对路径
-                let filePath = file;
-                for (const src of sources) {
-                    const normalizedSrc = src.replace(/\\/g, '/');
-                    const normalizedPath = filePath.replace(/\\/g, '/');
-                    if (normalizedPath.startsWith(normalizedSrc)) {
-                        filePath = path.relative(src, file);
-                        break;
-                    }
-                }
-                filePath = filePath.replace(/\\/g, '/');
-                // 根据扩展名推断语言
-                const ext = path.extname(file).toLowerCase();
-                const langMap = {
-                    '.java': 'Java', '.js': 'JavaScript', '.ts': 'TypeScript',
-                    '.py': 'Python', '.go': 'Go', '.c': 'C', '.cpp': 'C++',
-                    '.h': 'C/C++ Header', '.cs': 'C#', '.rb': 'Ruby',
-                    '.php': 'PHP', '.rs': 'Rust', '.kt': 'Kotlin',
-                    '.scala': 'Scala', '.swift': 'Swift'
-                };
-                fileDetails.push({
-                    filePath: filePath,
-                    language: langMap[ext] || ext.replace('.', ''),
-                    loc: fileSourceLines,
-                    commentLines: fileCommentLines
-                });
-            }
-            catch (e) {
-                // 只输出文件基名，不落 runner 绝对路径（Ref #60）
-                console.warn(`[WARN] 跳过文件 ${path.basename(file)}: ${e.message}`);
-            }
-        }
-        console.log(`[DEBUG] Fallback statistics (scc 不可用):`);
-        console.log(`  - Code scale: ${totalSource}`);
-        return {
-            codeScale: totalSource,
-            rawLines: totalAll,
-            commentLines: totalComment,
-            blankLines: totalEmpty,
-            sourceLines: totalSource,
-            complexity: 0,
-            fileDetails: fileDetails
-        };
-    }
     getName() {
         return 'sloc';
     }
 }
 module.exports = SlocDetector;
-
-
-/***/ }),
-
-/***/ 1403:
-/***/ ((__unused_webpack_module, exports) => {
-
-"use strict";
-
-/**
- * 探测器运行状态模型（sloc / lizard / duplication 共用）。
- *
- * - ok：探测器正常运行，指标可用
- * - not_applicable：探测器未启用，或仓内没有可分析对象（如没有函数），均值类指标为 null
- * - failed：探测器运行失败（依赖安装失败、执行报错、输出不可解析），对应指标为 null 而不是 0
- *
- * 状态随上报数据顶层字段 detectorStatuses 一并上报，供后端区分"无函数"与"探测失败"。
- */
-Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.failedDetectorNames = exports.normalizeDetectorStatuses = exports.isDetectorStatus = exports.DETECTOR_STATUS_VALUES = exports.DETECTOR_NAMES = void 0;
-exports.DETECTOR_NAMES = ['sloc', 'lizard', 'duplication'];
-exports.DETECTOR_STATUS_VALUES = ['ok', 'not_applicable', 'failed'];
-function isDetectorStatus(value) {
-    return typeof value === 'string' && exports.DETECTOR_STATUS_VALUES.includes(value);
-}
-exports.isDetectorStatus = isDetectorStatus;
-/** 归一化为三键齐全的状态：缺省或非法的键按 not_applicable 处理（探测器未执行） */
-function normalizeDetectorStatuses(value) {
-    const statuses = {
-        sloc: 'not_applicable',
-        lizard: 'not_applicable',
-        duplication: 'not_applicable'
-    };
-    for (const name of exports.DETECTOR_NAMES) {
-        const raw = value ? value[name] : undefined;
-        if (isDetectorStatus(raw)) {
-            statuses[name] = raw;
-        }
-    }
-    return statuses;
-}
-exports.normalizeDetectorStatuses = normalizeDetectorStatuses;
-/** 失败探测器名称列表（按 sloc / lizard / duplication 固定顺序） */
-function failedDetectorNames(statuses) {
-    return exports.DETECTOR_NAMES.filter((name) => statuses?.[name] === 'failed');
-}
-exports.failedDetectorNames = failedDetectorNames;
 
 
 /***/ }),
@@ -58898,7 +58658,6 @@ const { IS_GITHUB, ciEnv, resolveCiBranch, resolveRepoUrlFromEnv, setCiOutput } 
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 const summary_1 = __nccwpck_require__(8633);
 const pythonDeps_1 = __nccwpck_require__(1597);
-const detectorStatus_1 = __nccwpck_require__(1403);
 // 兼容下划线格式的环境变量名（CI 平台 env 块通常不支持连字符变量名）
 // 优先读取 INPUT_<NAME> (连字符)，回退到 INPUT_<NAME> (下划线)
 function getInput(name) {
@@ -59220,8 +58979,6 @@ async function run() {
         }
         config.detectors.duplication.minLines = minLines;
         config.output = outputFile;
-        // fail-on-partial-failure（默认 false）：任一探测器 failed 时，在上报完成后把步骤标为失败
-        const failOnPartialFailure = ['true', '1', 'yes'].includes(getInput('fail-on-partial-failure').trim().toLowerCase());
         // 上传配置：插件默认上传到 openLiBing（已移除 upload 开关）
         if (coderepoUrl) {
             config.uploader = {
@@ -59238,8 +58995,11 @@ async function run() {
         core.info(`Upload auth mode: ${useOidc ? 'oidc (new endpoint /action-api)' : 'aksk (legacy endpoint /openlibing-coderepo)'}`);
         // 自动安装 Python 依赖（用户无需在 workflow 中手动配置 install_dependency 步骤）：
         // 固定 lizard 版本，安装失败按失败分类换源重试，成功以 `python3 -m lizard --version` 为准；
-        // 两个源都失败时不阻断扫描，lizard 探测器按 failed 上报（函数级指标为 null 而不是 0）
+        // 安装失败时整个插件直接失败（不再继续扫描并输出不完整的函数级指标）
         const lizardInstall = await (0, pythonDeps_1.ensurePythonDependencies)();
+        if (!lizardInstall.ok) {
+            throw new Error(`Python dependency installation failed: ${lizardInstall.error || 'unknown error'}`);
+        }
         core.info('Starting code metrics scan...');
         // 只输出目录基名，不落 runner 绝对路径（Ref #60，与 sec-comp #36 同款）
         core.info(`Source directory: ${path.basename(config.sourceDir)}`);
@@ -59255,8 +59015,6 @@ async function run() {
             sourceDir: config.sourceDir,
             output: config.output,
             upload: true,
-            // lizard 安装失败：扫描阶段跳过 lizard 并标记为 failed（函数级指标上报 null）
-            lizardInstallError: lizardInstall.error,
             // tag / commitId / 非法 ref：跳过上报（仍完成扫描并输出结果）
             skipUpload: Boolean(skipUploadReason),
             gitUrl: gitUrl,
@@ -59323,17 +59081,6 @@ async function run() {
         core.info(`Avg cyclomatic complexity: ${displayValue(result.avgCyclomaticComplexity)}`);
         core.info(`Code duplication rate: ${result.totalCodeDuplicationRate}%`);
         core.info(`File duplication rate: ${result.totalFileDuplicationRate}%`);
-        // 探测器运行状态与失败注解：失败的探测器用 error 注解展示原因（不改变步骤成功/失败）
-        const statuses = result.detectorStatuses;
-        core.info(`Detector statuses: sloc=${statuses.sloc}, lizard=${statuses.lizard}, duplication=${statuses.duplication}`);
-        for (const [detectorName, detectorError] of Object.entries(result.detectorErrors || {})) {
-            core.error(`Detector ${detectorName} failed: ${detectorError}`);
-        }
-        // fail-on-partial-failure：任一探测器 failed 时把步骤标为失败（此时上报已完成，记录已带 detectorStatuses）
-        const failedDetectors = (0, detectorStatus_1.failedDetectorNames)(statuses);
-        if (failOnPartialFailure && failedDetectors.length > 0) {
-            core.setFailed(`Code metrics scan completed with failed detector(s): ${failedDetectors.join(', ')}`);
-        }
     }
     catch (error) {
         core.setFailed(`Action failed with error: ${error.message}`);
@@ -59356,20 +59103,13 @@ const LizardDetector = __nccwpck_require__(5005);
 const DuplicationDetector = __nccwpck_require__(8137);
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 const MetricsCalculator_1 = __nccwpck_require__(4264);
-const detectorStatus_1 = __nccwpck_require__(1403);
 const errorSummary_1 = __nccwpck_require__(1307);
 const CoderepoUploader = __nccwpck_require__(8024);
 const ConfigLoader = __nccwpck_require__(1839);
 const Logger = __nccwpck_require__(7893);
 const FileUtils = __nccwpck_require__(5213);
-const fileCollector_1 = __nccwpck_require__(8124);
 const path = __nccwpck_require__(6928);
 const { sanitize } = __nccwpck_require__(3262);
-// 部分失败的失败原因汇总为上报 errorMessage："lizard: <原因>"（多个探测器以 "; " 分隔），截断到 500 字符以内
-function buildDetectorErrorMessage(detectorErrors) {
-    const entries = Object.keys(detectorErrors).map((name) => `${name}: ${detectorErrors[name]}`);
-    return (0, errorSummary_1.truncateText)(entries.join('; '), errorSummary_1.ERROR_MESSAGE_MAX_LENGTH);
-}
 // 将日期格式化为 yyyy-MM-dd HH:mm:ss
 function formatDateTime(date) {
     // 固定按东八区输出：CI runner 容器时区多为 UTC，用本地组件取值会使检测时间比实际早 8 小时
@@ -59422,63 +59162,29 @@ class MetricsScanner {
         const sourceInput = options.sourceDir || this.config.sourceDir;
         const sources = Array.isArray(sourceInput) ? sourceInput : [sourceInput];
         const resolvedSources = sources.map((src) => path.isAbsolute(src) ? src : path.resolve(this.workingDir, src));
-        const previewFiles = fileCollector_1.FileCollector.collectFiles(resolvedSources, this.config.excludeDirs || [], this.config.allowedExtensions || []);
         let slocResult = {};
         let lizardResult = {};
         let duplicationResult = {};
         const status = 0;
-        // 本次执行中三个探测器的运行状态（未启用的保持 not_applicable）与失败原因
-        const detectorStatuses = (0, detectorStatus_1.normalizeDetectorStatuses)({});
-        const detectorErrors = {};
-        // 记录探测器结果上的运行状态：没有 status 字段的探测器结果视为 ok；failed 时保留原因摘要
-        const recordDetectorResult = (name, result) => {
-            detectorStatuses[name] = result?.status || 'ok';
-            if (detectorStatuses[name] === 'failed') {
-                detectorErrors[name] = result?.error || 'detector failed without error message';
-            }
-        };
-        // 运行一个探测器：抛错时标记为 failed 后原样抛出（sloc / duplication 失败整次扫描失败，保持现状）
-        const runDetector = async (name, detect) => {
-            try {
-                const result = await detect();
-                recordDetectorResult(name, result);
-                return result;
-            }
-            catch (error) {
-                detectorStatuses[name] = 'failed';
-                throw error;
-            }
-        };
         try {
+            // 数据扫描视为一个整体：任一指标探测器失败（抛错）都直接终止整个插件执行，
+            // 不再继续扫描后上报部分结果，也不吞掉失败原因
             if (this.config.detectors?.sloc?.enabled !== false) {
                 this.logger.info('Running scc detector (code size)...');
-                slocResult = await runDetector('sloc', () => this.slocDetector.detect(resolvedSources));
+                slocResult = await this.slocDetector.detect(resolvedSources);
             }
             if (this.config.detectors?.lizard?.enabled !== false) {
-                const installError = typeof options.lizardInstallError === 'string' ? options.lizardInstallError.trim() : '';
-                if (installError) {
-                    // lizard 安装失败：不再运行 lizard（必然报 No module named lizard），直接按 failed 记录，
-                    // 原因取安装阶段给出的失败摘要；函数级指标随之为 null 而不是 0
-                    this.logger.error(`Skipping lizard detector: ${sanitize(installError)}`);
-                    lizardResult = this.lizardDetector.getFailedResult(installError);
-                    recordDetectorResult('lizard', lizardResult);
-                }
-                else {
-                    this.logger.info('Running lizard detector (function complexity)...');
-                    lizardResult = await runDetector('lizard', () => this.lizardDetector.detect(resolvedSources));
-                }
+                this.logger.info('Running lizard detector (function complexity)...');
+                lizardResult = await this.lizardDetector.detect(resolvedSources);
             }
             if (this.config.detectors?.duplication?.enabled !== false) {
                 this.logger.info('Running duplication detector (code duplication)...');
                 // 传入 slocResult：既提供 codeScale（总重复率分母），也提供每个文件的 scc loc（文件重复率分母）
-                duplicationResult = await runDetector('duplication', () => this.duplicationDetector.detect(resolvedSources, slocResult));
+                duplicationResult = await this.duplicationDetector.detect(resolvedSources, slocResult);
             }
             const mergedMetrics = MetricsCalculator_1.MetricsCalculator.mergeResults(slocResult, lizardResult, duplicationResult);
-            mergedMetrics.detectorStatuses = { ...detectorStatuses };
             MetricsCalculator_1.MetricsCalculator.validate(mergedMetrics);
             const formattedMetrics = MetricsCalculator_1.MetricsCalculator.formatForReport(mergedMetrics);
-            // 部分失败的失败原因（当前只有 lizard 失败不阻断扫描），随上报记录写入 errorMessage
-            const partialErrorMessage = buildDetectorErrorMessage(detectorErrors);
             // 从格式化结果中分离 fileDetails 和总体指标
             const { fileDetails, ...overallMetrics } = formattedMetrics;
             const endTime = new Date();
@@ -59497,8 +59203,7 @@ class MetricsScanner {
                         lizard: this.config.detectors?.lizard?.enabled !== false,
                         duplication: this.config.detectors?.duplication?.enabled !== false
                     }
-                },
-                detectorErrors: detectorErrors
+                }
             };
             this.logger.info(`Scan completed in ${durationMs}ms`);
             // 诊断日志：输出扫描结果规模，用于定位大数据量下的序列化超限问题
@@ -59520,7 +59225,8 @@ class MetricsScanner {
                 const compactResult = {
                     ...result,
                     fileDetails: (result.fileDetails || []).map((fd) => {
-                        const { snapshotData, ...rest } = fd;
+                        const rest = { ...fd };
+                        delete rest.snapshotData;
                         return rest;
                     }),
                     // 重复块出现位置：超长明文 content 裁剪为「头部 + 省略标记 + 尾部」，
@@ -59552,9 +59258,7 @@ class MetricsScanner {
                     pipelineName: options.pipelineName,
                     startTime: startTimeFormatted,
                     endTime: endTimeFormatted,
-                    status: status,
-                    // 部分失败（lizard failed）时 status 仍为 0，失败原因写入 errorMessage
-                    errorMessage: partialErrorMessage || undefined
+                    status: status
                 });
                 if (uploadResult.success) {
                     // report 接口已不返回 recordId，改为输出 OBS 全量文件地址便于追溯；
@@ -59569,8 +59273,8 @@ class MetricsScanner {
                     };
                 }
                 else {
-                    this.logger.error(`Failed to upload metrics: ${sanitize(uploadResult.error)}`);
-                    result.uploadInfo = { success: false, error: uploadResult.error };
+                    // 上报失败视为整个插件执行失败：不允许"扫描完成但结果未入库"静默通过
+                    throw new Error(`指标上报失败: ${uploadResult.error || '未知原因'}`);
                 }
             }
             return result;
@@ -59587,8 +59291,8 @@ class MetricsScanner {
             if (!options.skipUpload && (options.upload || this.config.uploader?.enabled)) {
                 const endTimeFormatted = formatDateTime(new Date());
                 try {
-                    // 失败记录带上各探测器的最终状态（失败的探测器为 failed），便于平台区分是哪一步失败
-                    const errorReport = await this.uploader.upload({ detectorStatuses: { ...detectorStatuses } }, {
+                    // 扫描整体失败（任一指标探测器失败）时上报失败记录（仅含错误原因），便于平台区分失败扫描
+                    const errorReport = await this.uploader.upload({}, {
                         gitUrl: options.gitUrl,
                         branchName: options.branchName,
                         pipelineRunId: options.pipelineRunId,
@@ -59598,7 +59302,7 @@ class MetricsScanner {
                         startTime: startTimeFormatted,
                         endTime: endTimeFormatted,
                         status: 1,
-                        errorMessage: error.message
+                        errorMessage: (0, errorSummary_1.summarizeError)(error)
                     });
                     // upload 对「序列化/写盘失败」走返回值而非 throw，这里必须消费返回值，
                     // 否则错误上报失败会静默丢失（可观测性回归）
@@ -60669,8 +60373,7 @@ class FileCollector {
         for (const src of sources) {
             const absolutePath = path_1.default.resolve(src);
             if (!fs_1.default.existsSync(absolutePath)) {
-                console.warn(`[WARN] 路径不存在: ${absolutePath}`);
-                continue;
+                throw new Error(`扫描路径不存在: ${path_1.default.basename(absolutePath)}`);
             }
             const stat = fs_1.default.statSync(absolutePath);
             if (stat.isDirectory()) {
@@ -60699,13 +60402,13 @@ class FileCollector {
     // 递归遍历目录，根据排除规则和扩展名过滤文件。
     // relPrefix：当前目录相对扫描根的路径（用于路径式排除匹配），根目录本身为 ''
     static _walkDir(dir, relPrefix, excludeDirs, allowedExtensions, files) {
-        // readdirSync 失败（如权限/符号链接断裂）时静默跳过该目录
+        // readdirSync 失败（如权限不足/符号链接断裂）时直接失败，不再静默跳过该目录
         let entries;
         try {
             entries = fs_1.default.readdirSync(dir, { withFileTypes: true });
         }
         catch (error) {
-            return;
+            throw new Error(`读取目录失败（${path_1.default.basename(dir)}）: ${error.message}`);
         }
         for (const entry of entries) {
             const fullPath = path_1.default.join(dir, entry.name);
@@ -61347,7 +61050,7 @@ exports.ensurePythonDependencies = exports.detectPipIndexUrls = exports.rankPipI
  * - 失败分类：网络类失败（读超时、连接失败、域名解析失败、SSL 错误、下载中断、镜像中找不到该版本）
  *   自动换源重试；非网络类失败（python3 缺失、pip 不可用、PEP 668 受管环境、权限不足）不重试；
  * - 成功判据：`python3 -m lizard --version` 退出码为 0，而不只看 pip 的退出码；
- * - 安装失败不阻断扫描：返回失败原因摘要，由 lizard 探测器按 failed 上报（函数级指标为 null 而不是 0）。
+ * - 安装失败返回失败结果，由入口层终止整个插件执行（不再继续扫描并上报不完整指标）。
  *
  * 镜像地址由环境变量 PIP_MIRROR_DEFAULT 注入，未配置时回退默认值；
  * 索引地址只在本次安装子进程中通过 PIP_INDEX_URL 注入，不改写执行机的 pip 配置文件。
@@ -61542,7 +61245,7 @@ async function ensurePythonDependencies(options = {}) {
         }
     }
     const error = (0, errorSummary_1.summarizeError)(lastError);
-    core.error(`Python dependency installation failed: ${error}. Function-level metrics will be reported as unavailable (null).`);
+    core.error(`Python dependency installation failed: ${error}. Code metrics scan aborted.`);
     return { ok: false, error: error };
 }
 exports.ensurePythonDependencies = ensurePythonDependencies;

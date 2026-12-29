@@ -4,8 +4,9 @@ const fs = require('fs');
 const BaseDetector = require('./BaseDetector');
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 import { FileCollector } from '../utils/fileCollector';
+import { summarizeError } from '../utils/errorSummary';
 
-// scc 二进制文件路径：依次探测多个候选位置，全部失败时返回 null（调用方直接回退本地统计）
+// scc 二进制文件路径：依次探测多个候选位置，全部失败时返回 null（调用方按扫描失败抛错）
 function getSccPath() {
   // 兼容两种运行形态（typeof 探测未声明变量不抛错）：
   // - ncc bundle：用 ncc 注入的 __nccwpck_require__.ab（bundle 根 = dist/）定位内置 bin
@@ -42,7 +43,7 @@ function getSccPath() {
     execSync('command -v scc', { stdio: 'ignore' });
     return 'scc';
   } catch (e: any) {
-    console.warn('[WARN] 未找到可用的 scc（内置 bin 与 PATH 均无），回退到本地逐文件统计');
+    console.warn('[WARN] 未找到可用的 scc（内置 bin 与 PATH 均无）');
     return null;
   }
 }
@@ -63,18 +64,15 @@ class SlocDetector extends BaseDetector {
 
     const sccArgs = this.buildSccArgs(sources, excludeDirs);
 
-    // 未找到可用 scc（内置 bin 与 PATH 均无）：直接回退本地逐文件统计，
-    // 跳过注定失败的命令执行
     if (!this.sccPath) {
-      return this.fallbackDetect(sources, excludeDirs);
+      throw new Error('scc 扫描失败: 未找到可用的 scc 可执行文件（内置 bin 与 PATH 均无）');
     }
 
     try {
       const result = this.runScc(sccArgs, sources);
       return result;
     } catch (error: any) {
-      console.warn(`[WARN] scc 执行失败: ${error.message}，回退到逐文件统计`);
-      return this.fallbackDetect(sources, excludeDirs);
+      throw new Error(`scc 扫描失败: ${summarizeError(error)}`);
     }
   }
 
@@ -134,15 +132,7 @@ class SlocDetector extends BaseDetector {
       // 过滤后累加，保证 codeScale 等与 FileCollector 收集的文件范围口径一致。
       const langFiles = lang.Files;
       if (!langFiles || !Array.isArray(langFiles) || langFiles.length === 0) {
-        // 兜底：若某语言条目缺少/为空按文件明细（Files 缺失或为空数组），无法做文件级
-        // 排除，则按语言级汇总计入，避免该语言整体被丢弃导致总代码量/总文件数/总复杂度偏小。
-        totalCode += lang.Code || 0;
-        totalComment += lang.Comment || 0;
-        totalBlank += lang.Blank || 0;
-        totalLines += lang.Lines || 0;
-        totalComplexity += lang.Complexity || 0;
-        totalFiles += lang.Count || 0;
-        continue;
+        throw new Error(`scc 输出缺少文件级明细（语言 ${lang.Name || '(unknown)'}），无法统计代码规模`);
       }
       for (const file of langFiles) {
           // scc 不同版本的 --by-file JSON 输出字段名可能不同：
@@ -188,49 +178,15 @@ class SlocDetector extends BaseDetector {
     console.log(`  - Complexity: ${totalComplexity}`);
     console.log(`  - File details count: ${fileDetails.length}`);
 
-    // 如果 scc --by-file 未产出有效文件明细，回退到逐文件统计获取明细
+    // scc --by-file 未产出任何文件明细：待扫描文件非空时视为扫描失败（不再回退本地逐文件统计），
+    // 待扫描文件为空时是合法空结果
     if (fileDetails.length === 0) {
-      console.log('[DEBUG] scc --by-file 未产出文件明细，回退到逐文件统计');
-      const excludeDirs = this.config.excludeDirs || [];
-      const allFiles: any[] = [];
+      const collectedFiles: any[] = [];
       for (const src of sources) {
-        const files = FileCollector.collectFiles(src, excludeDirs, this.allowedExtensions);
-        allFiles.push(...files);
+        collectedFiles.push(...FileCollector.collectFiles(src, excludeDirs, this.allowedExtensions));
       }
-      const uniqueFiles = [...new Set(allFiles)];
-      for (const file of uniqueFiles) {
-        try {
-          const content = fs.readFileSync(file, 'utf8');
-          let sourceCount = 0;
-          let commentCount = 0;
-          const lines = content.replace(/\r\n|\r/g, '\n').split('\n');
-          for (const line of lines) {
-            const trimmed = line.trim();
-            if (trimmed && !trimmed.startsWith('//') && !trimmed.startsWith('/*') && !trimmed.startsWith('*') && !trimmed.startsWith('#')) {
-              sourceCount++;
-            } else if (trimmed) {
-              commentCount++;
-            }
-          }
-          const filePath = this.toRelativePath(file, sources);
-          const ext = path.extname(file).toLowerCase();
-          const langMap: Record<string, string> = {
-            '.java': 'Java', '.js': 'JavaScript', '.ts': 'TypeScript',
-            '.py': 'Python', '.go': 'Go', '.c': 'C', '.cpp': 'C++',
-            '.h': 'C/C++ Header', '.cs': 'C#', '.rb': 'Ruby',
-            '.php': 'PHP', '.rs': 'Rust', '.kt': 'Kotlin',
-            '.scala': 'Scala', '.swift': 'Swift'
-          };
-          fileDetails.push({
-            filePath: filePath,
-            language: langMap[ext] || ext.replace('.', ''),
-            loc: sourceCount,
-            commentLines: commentCount
-          });
-        } catch (e: any) {
-          // 只输出文件基名，不落 runner 绝对路径（Ref #60）
-          console.warn(`[WARN] 跳过文件 ${path.basename(file)}: ${e.message}`);
-        }
+      if (new Set(collectedFiles).size > 0) {
+        throw new Error('scc 未产出文件级明细，无法统计代码规模');
       }
     }
 
@@ -265,106 +221,6 @@ class SlocDetector extends BaseDetector {
       }
     }
     return filePath.replace(/\\/g, '/');
-  }
-
-  // 回退方案：当 scc 不可用时，逐文件读取并统计行数
-  fallbackDetect(sources: any, excludeDirs: any) {
-    const allFiles: any[] = [];
-    for (const src of sources) {
-      const files = FileCollector.collectFiles(src, excludeDirs, this.allowedExtensions);
-      allFiles.push(...files);
-    }
-    const uniqueFiles = [...new Set(allFiles)];
-
-    if (uniqueFiles.length === 0) {
-      return { codeScale: 0, rawLines: 0, commentLines: 0, blankLines: 0, sourceLines: 0, complexity: 0, fileDetails: [] };
-    }
-
-    let totalSource = 0;
-    let totalAll = 0;
-    let totalComment = 0;
-    let totalEmpty = 0;
-
-    // 收集文件级指标
-    const fileDetails: any[] = [];
-
-    for (const file of uniqueFiles) {
-      try {
-        const content = fs.readFileSync(file, 'utf8');
-        let normalized = content.replace(/\r\n|\r/g, '\n');
-        if (normalized.slice(-1) === '\n') normalized = normalized.slice(0, -1);
-        const lines = normalized.split('\n');
-        totalAll += lines.length;
-
-        let fileSourceLines = 0;
-        let fileCommentLines = 0;
-        let inBlock = false;
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (inBlock) {
-            totalComment++;
-            fileCommentLines++;
-            if (trimmed.includes('*/')) inBlock = false;
-            continue;
-          }
-          if (trimmed === '') { totalEmpty++; continue; }
-          if (trimmed.startsWith('/*')) {
-            totalComment++;
-            fileCommentLines++;
-            if (!trimmed.includes('*/')) inBlock = true;
-            continue;
-          }
-          if (trimmed.startsWith('//')) { totalComment++; fileCommentLines++; continue; }
-          totalSource++;
-          fileSourceLines++;
-        }
-
-        // 将绝对路径转为相对路径
-        let filePath = file;
-        for (const src of sources) {
-          const normalizedSrc = src.replace(/\\/g, '/');
-          const normalizedPath = filePath.replace(/\\/g, '/');
-          if (normalizedPath.startsWith(normalizedSrc)) {
-            filePath = path.relative(src, file);
-            break;
-          }
-        }
-        filePath = filePath.replace(/\\/g, '/');
-
-        // 根据扩展名推断语言
-        const ext = path.extname(file).toLowerCase();
-        const langMap: Record<string, string> = {
-          '.java': 'Java', '.js': 'JavaScript', '.ts': 'TypeScript',
-          '.py': 'Python', '.go': 'Go', '.c': 'C', '.cpp': 'C++',
-          '.h': 'C/C++ Header', '.cs': 'C#', '.rb': 'Ruby',
-          '.php': 'PHP', '.rs': 'Rust', '.kt': 'Kotlin',
-          '.scala': 'Scala', '.swift': 'Swift'
-        };
-
-        fileDetails.push({
-          filePath: filePath,
-          language: langMap[ext] || ext.replace('.', ''),
-          loc: fileSourceLines,
-          commentLines: fileCommentLines
-        });
-      } catch (e: any) {
-        // 只输出文件基名，不落 runner 绝对路径（Ref #60）
-        console.warn(`[WARN] 跳过文件 ${path.basename(file)}: ${e.message}`);
-      }
-    }
-
-    console.log(`[DEBUG] Fallback statistics (scc 不可用):`);
-    console.log(`  - Code scale: ${totalSource}`);
-
-    return {
-      codeScale: totalSource,
-      rawLines: totalAll,
-      commentLines: totalComment,
-      blankLines: totalEmpty,
-      sourceLines: totalSource,
-      complexity: 0,
-      fileDetails: fileDetails
-    };
   }
 
   getName() {

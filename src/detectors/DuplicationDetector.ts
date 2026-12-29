@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const BaseDetector = require('./BaseDetector');
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 import { FileCollector } from '../utils/fileCollector';
+import { summarizeError } from '../utils/errorSummary';
 
 class DuplicationDetector extends BaseDetector {
   minLines: number;
@@ -89,8 +90,8 @@ class DuplicationDetector extends BaseDetector {
         fileSourceLineMaps.set(file, sourceLineMap);
         totalSourceLines += sourceLineMap.sourceCount;
       } catch (error: any) {
-        // 只输出文件基名，不落 runner 绝对路径（Ref #60）
-        console.warn(`[WARN] Failed to read file ${path.basename(file)}: ${error.message}`);
+        // 读取文件失败不再跳过：重复率统计缺少任一文件即视为本次扫描失败
+        throw new Error(`duplication 读取文件失败（${path.basename(file)}）: ${summarizeError(error)}`);
       }
     }
     if (binarySkipped > 0) {
@@ -175,7 +176,9 @@ class DuplicationDetector extends BaseDetector {
     for (const file of files) {
       const sourceLineMap = fileSourceLineMaps.get(file)
         || fileSourceLineMaps.get(file.replace(/\//g, '\\'));
-      if (!sourceLineMap || !sourceLineMap.sourceLines) continue;
+      if (!sourceLineMap || !sourceLineMap.sourceLines) {
+        throw new Error(`duplication 缺少文件源代码行映射（${path.basename(file)}）`);
+      }
       fileSourceLines.set(file.replace(/\\/g, '/'), sourceLineMap.sourceLines);
     }
 
@@ -207,7 +210,9 @@ class DuplicationDetector extends BaseDetector {
 
       for (const win of windows) {
         const sourceLines = fileSourceLines.get(win.file);
-        if (!sourceLines) continue;
+        if (!sourceLines) {
+          throw new Error(`duplication 缺少文件源代码行（${path.basename(win.file)}）`);
+        }
 
         if (!fileDuplicatedLines.has(win.file)) fileDuplicatedLines.set(win.file, new Set());
 
@@ -229,34 +234,27 @@ class DuplicationDetector extends BaseDetector {
    */
   calculateFileDetailsFromLines(fileDuplicatedLines: any, fileSourceLineMaps: any, sources: any, locByRel: any, sccDupByRel: any) {
     const fileDetails: any[] = [];
-    for (const [file, lineSet] of fileDuplicatedLines) {
+    for (const [file] of fileDuplicatedLines) {
       // 兼容路径分隔符：detectWithLineLevel 内部统一用 '/'，fileSourceLineMaps 的 key 是原始路径
       const sourceLineMap = fileSourceLineMaps.get(file)
         || fileSourceLineMaps.get(file.replace(/\//g, '\\'));
-      if (!sourceLineMap) continue;
+      if (!sourceLineMap) {
+        throw new Error(`duplication 缺少文件源代码行映射（${path.basename(file)}）`);
+      }
 
       // 分母：优先用 scc 每个文件的 loc（与上报的 loc 完全一致），否则回退到本地分类统计
       const filePath = this.toRelativePath(file, sources);
       const sccLoc = locByRel ? locByRel.get(filePath) : undefined;
       const totalFileSourceLines = (sccLoc !== undefined && sccLoc > 0) ? sccLoc : sourceLineMap.sourceCount;
 
-      // 分子：优先用 scc 对重复行的重数结果（与分母完全同工具同口径，
-      // 保证重复率明细中的有效代码行与代码规模文件级明细一致，杜绝 >100%）；
-      // scc 重数失败（返回 null）时回退到本地 lineMap 口径并做分母封顶保护
-      let duplicatedSourceLines;
-      if (sccDupByRel) {
-        duplicatedSourceLines = sccDupByRel.get(filePath) || 0;
-        // 块注释边界等极端情况下抽取行重数可能略超全集，按分母封顶
-        duplicatedSourceLines = Math.min(duplicatedSourceLines, totalFileSourceLines);
-      } else {
-        duplicatedSourceLines = 0;
-        for (const lineNum of lineSet) {
-          if (sourceLineMap.lineMap.get(lineNum)) {
-            duplicatedSourceLines++;
-          }
-        }
-        duplicatedSourceLines = Math.min(duplicatedSourceLines, totalFileSourceLines);
+      // 分子：scc 对重复行的重数结果（与分母完全同工具同口径，保证重复率明细中的
+      // 有效代码行与代码规模文件级明细一致，杜绝 >100%）；缺少重数结果按扫描失败处理
+      if (!sccDupByRel) {
+        throw new Error('duplication 缺少 scc 重复行统计结果');
       }
+      let duplicatedSourceLines = sccDupByRel.get(filePath) || 0;
+      // 块注释边界等极端情况下抽取行重数可能略超全集，按分母封顶
+      duplicatedSourceLines = Math.min(duplicatedSourceLines, totalFileSourceLines);
       if (duplicatedSourceLines === 0) continue;  // 全是注释/空行：不入 fileDetails
 
       const duplicationRate = totalFileSourceLines > 0
@@ -281,12 +279,12 @@ class DuplicationDetector extends BaseDetector {
    *
    * <p>实现方式：把每个文件的重复物理行按行号顺序抽取到临时镜像目录（保持原相对路径与扩展名，
    * 让 scc 用与全量扫描完全相同的语言规则解析），单次 scc 扫描取每文件 Code 即为重复有效行数。
-   * 任何异常返回 null，调用方回退本地 lineMap 口径。
+   * 任何异常直接抛出（按扫描失败处理，不再回退本地口径）。
    *
    * @param {Map<string, Set<number>>} fileDuplicatedLines 文件 → 重复物理行号集合
    * @param {Map<string, string>} fileContents 文件 → 内容
    * @param {string[]} sources 源目录（用于相对路径对齐）
-   * @returns {Map<string, number>|null} 相对路径 → 重复有效行数（scc 口径），失败返回 null
+   * @returns {Map<string, number>} 相对路径 → 重复有效行数（scc 口径）
    */
   countDuplicatedLinesWithScc(fileDuplicatedLines: any, fileContents: any, sources: any) {
     if (!fileDuplicatedLines || fileDuplicatedLines.size === 0) {
@@ -295,17 +293,18 @@ class DuplicationDetector extends BaseDetector {
     const os = require('os');
     const { execFileSync } = require('child_process');
     const sccPath = DuplicationDetector.getSccBinPath();
-    // 未找到可用 scc（内置 bin 与 PATH 均无）：直接返回 null，
-    // 由调用方回退到本地 line-map 统计，跳过注定失败的命令执行
+    // 未找到可用 scc（内置 bin 与 PATH 均无）：重复行统计失败，直接抛出
     if (!sccPath) {
-      return null;
+      throw new Error('duplication 缺少可用的 scc 可执行文件（内置 bin 与 PATH 均无）');
     }
     // 临时镜像目录：mkdtemp 防并发冲突，finally 统一清理
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dup-scc-'));
     try {
       for (const [file, lineSet] of fileDuplicatedLines) {
         const content = fileContents.get(file);
-        if (!content) continue;
+        if (!content) {
+          throw new Error(`duplication 缺少文件内容（${path.basename(file)}）`);
+        }
         const lines = content.replace(/\r\n|\r/g, '\n').split('\n');
         // 按物理行号升序抽取重复行内容，保持原相对路径与扩展名写入镜像
         const dupTexts = [...lineSet].sort((a: any, b: any) => a - b)
@@ -336,8 +335,10 @@ class DuplicationDetector extends BaseDetector {
       console.log(`[duplication] scc recount done for ${dupByRel.size} duplicated files`);
       return dupByRel;
     } catch (error: any) {
-      console.warn(`[WARN] scc recount of duplicated lines failed, fallback to local line-map: ${error.message}`);
-      return null;
+      if (error && /^duplication /.test(error.message || '')) {
+        throw error;
+      }
+      throw new Error(`duplication 的 scc 重复行统计失败: ${summarizeError(error)}`);
     } finally {
       try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch (e: any) { /* 忽略清理异常 */ }
     }
@@ -382,7 +383,7 @@ class DuplicationDetector extends BaseDetector {
       require('child_process').execSync('command -v scc', { stdio: 'ignore' });
       return 'scc';
     } catch (e: any) {
-      console.warn('[WARN] 未找到可用的 scc（内置 bin 与 PATH 均无），重复行统计回退到本地 line-map');
+      console.warn('[WARN] 未找到可用的 scc（内置 bin 与 PATH 均无）');
       return null;
     }
   }
@@ -692,7 +693,10 @@ class DuplicationDetector extends BaseDetector {
     for (const f of fileToRep.keys()) allReps.add(fileToRep.get(f));
     for (const rep of allReps) {
       const src = fileSourceLines.get(rep);
-      if (!src || src.length < W) continue;
+      if (!src) {
+        throw new Error(`duplication 缺少文件源代码行（${path.basename(rep)}）`);
+      }
+      if (src.length < W) continue;
       const winHashes = new Array(src.length - W + 1);
       const hashToPos = new Map();
       for (let i = 0; i <= src.length - W; i++) {
@@ -837,7 +841,9 @@ class DuplicationDetector extends BaseDetector {
         const rep = parts[0];
         const s = Number(parts[1]), e = Number(parts[2]);
         const src = fileSourceLines.get(rep);
-        if (!src) continue;
+        if (!src) {
+          throw new Error(`duplication 缺少文件源代码行（${path.basename(rep)}）`);
+        }
         fileOccs.push({
           file: rep,
           startLine: src[s].lineNum,
@@ -856,7 +862,10 @@ class DuplicationDetector extends BaseDetector {
       const fileOccs: any[] = [];
       for (const f of files) {
         const sourceLines = fileSourceLines.get(f);
-        if (!sourceLines || sourceLines.length < this.minLines) continue;
+        if (!sourceLines) {
+          throw new Error(`duplication 缺少文件源代码行（${path.basename(f)}）`);
+        }
+        if (sourceLines.length < this.minLines) continue;
         fileOccs.push({
           file: f,
           startLine: sourceLines[0].lineNum,
@@ -982,7 +991,9 @@ class DuplicationDetector extends BaseDetector {
     // 兼容路径分隔符：fileContents 的 key 是原始路径（Windows 下含反斜杠）
     const content = fileContents.get(file)
         || fileContents.get(file.replace(/\//g, '\\'));
-    if (!content) return '';
+    if (!content) {
+      throw new Error(`duplication 缺少重复块原文内容（${path.basename(file)}）`);
+    }
     const lines = content.split('\n');
     const start = Math.max(0, startLine - 1);
     const end = Math.min(lines.length, endLine);
