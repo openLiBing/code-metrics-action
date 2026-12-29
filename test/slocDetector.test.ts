@@ -40,6 +40,7 @@ test('buildSccArgs 拼接 JSON/by-file 参数与扩展名覆盖参数', () => {
     '--no-cocomo',
     '--no-size',
     '--by-file',
+    '--no-gitignore',
     '--include-ext',
     'js,cpp',
     '/repo'
@@ -52,6 +53,7 @@ test('buildSccArgs 拼接 JSON/by-file 参数与扩展名覆盖参数', () => {
     '--no-cocomo',
     '--no-size',
     '--by-file',
+    '--no-gitignore',
     '/repo'
   ]);
 });

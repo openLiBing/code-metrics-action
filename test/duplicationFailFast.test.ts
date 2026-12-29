@@ -114,14 +114,16 @@ test('countDuplicatedLinesWithScc 的 scc 执行失败时抛出摘要错误', ()
   }
 });
 
-test('countDuplicatedLinesWithScc 兼容 Windows 反斜杠 fileContents key 查找', () => {
+test('countDuplicatedLinesWithScc 兼容 Windows 反斜杠 fileContents key 查找并传递 --no-gitignore', () => {
   const detector = new DuplicationDetector({});
   const original = DuplicationDetector.getSccBinPath;
   DuplicationDetector.getSccBinPath = () => '/fake/scc';
+  let capturedArgs: string[] = [];
   jestRef.mocked(childProcess.execFileSync).mockImplementation(((
     _cmd: unknown,
     args: string[]
   ) => {
+    capturedArgs = args;
     const tmpRoot = args[args.length - 1];
     return JSON.stringify([
       { Name: 'JavaScript', Files: [{ Name: 'a.js', Location: path.join(tmpRoot, 'a.js'), Code: 1 }] }
@@ -134,6 +136,7 @@ test('countDuplicatedLinesWithScc 兼容 Windows 反斜杠 fileContents key 查�
       ['/repo']
     );
     expect(result.get('a.js')).toBe(1);
+    expect(capturedArgs).toContain('--no-gitignore');
   } finally {
     DuplicationDetector.getSccBinPath = original;
   }

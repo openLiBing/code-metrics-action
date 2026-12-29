@@ -329,7 +329,8 @@ class DuplicationDetector extends BaseDetector {
         fs.mkdirSync(path.dirname(dest), { recursive: true });
         fs.writeFileSync(dest, dupTexts.join('\n') + '\n', 'utf8');
       }
-      const output = execFileSync(sccPath, ['-f', 'json', '--no-cocomo', '--no-size', '--by-file', tmpRoot], {
+      // --no-gitignore：避免 scc 按 .gitignore 跳过重复文件，与全量扫描口径一致
+      const output = execFileSync(sccPath, ['-f', 'json', '--no-cocomo', '--no-size', '--by-file', '--no-gitignore', tmpRoot], {
         encoding: 'utf8',
         maxBuffer: 100 * 1024 * 1024,
         timeout: 300000,

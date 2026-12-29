@@ -57220,7 +57220,8 @@ class DuplicationDetector extends BaseDetector {
                 fs.mkdirSync(path.dirname(dest), { recursive: true });
                 fs.writeFileSync(dest, dupTexts.join('\n') + '\n', 'utf8');
             }
-            const output = execFileSync(sccPath, ['-f', 'json', '--no-cocomo', '--no-size', '--by-file', tmpRoot], {
+            // --no-gitignore：避免 scc 按 .gitignore 跳过重复文件，与全量扫描口径一致
+            const output = execFileSync(sccPath, ['-f', 'json', '--no-cocomo', '--no-size', '--by-file', '--no-gitignore', tmpRoot], {
                 encoding: 'utf8',
                 maxBuffer: 100 * 1024 * 1024,
                 timeout: 300000,
@@ -58518,7 +58519,9 @@ class SlocDetector extends BaseDetector {
     }
     // 构建 scc 命令行参数
     buildSccArgs(sources, excludeDirs) {
-        const args = ['-f', 'json', '--no-cocomo', '--no-size', '--by-file'];
+        // --by-file 输出逐文件数据；--no-gitignore 让 scc 不按 .gitignore 跳过文件，
+        // 与插件全量扫描 / 其他扫描工具口径一致（scc 默认遵循 .gitignore）
+        const args = ['-f', 'json', '--no-cocomo', '--no-size', '--by-file', '--no-gitignore'];
         // 不再向 scc 传 --exclude-dir：scc 自身的排除规则不支持 ** 等 glob 通配符，
         // 无法与 FileCollector 的 exclude-dirs 语义对齐。改为扫描全量后，在 runScc 里
         // 用 FileCollector.isPathExcluded 对每个文件做后置过滤，保证与其余指标完全一致。
