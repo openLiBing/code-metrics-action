@@ -42,7 +42,7 @@ function getSccPath() {
   try {
     execSync('command -v scc', { stdio: 'ignore' });
     return 'scc';
-  } catch (e: any) {
+  } catch {
     console.warn('[WARN] 未找到可用的 scc（内置 bin 与 PATH 均无）');
     return null;
   }
