@@ -57130,7 +57130,7 @@ class DuplicationDetector extends BaseDetector {
      */
     calculateFileDetailsFromLines(fileDuplicatedLines, fileSourceLineMaps, sources, locByRel, sccDupByRel) {
         const fileDetails = [];
-        for (const [file] of fileDuplicatedLines) {
+        for (const [file, duplicatedLineSet] of fileDuplicatedLines) {
             // 兼容路径分隔符：detectWithLineLevel 内部统一用 '/'，fileSourceLineMaps 的 key 是原始路径
             const sourceLineMap = fileSourceLineMaps.get(file)
                 || fileSourceLineMaps.get(file.replace(/\//g, '\\'));
@@ -57141,12 +57141,21 @@ class DuplicationDetector extends BaseDetector {
             const filePath = this.toRelativePath(file, sources);
             const sccLoc = locByRel ? locByRel.get(filePath) : undefined;
             const totalFileSourceLines = (sccLoc !== undefined && sccLoc > 0) ? sccLoc : sourceLineMap.sourceCount;
-            // 分子：scc 对重复行的重数结果（与分母完全同工具同口径，保证重复率明细中的
-            // 有效代码行与代码规模文件级明细一致，杜绝 >100%）；缺少重数结果按扫描失败处理
+            // 重复行数：优先用 scc 的重数结果（与分母同工具同口径，保证重复率明细中的
+            // 有效代码行与代码规模文件级明细一致，杜绝 >100%）；整张统计缺失按扫描失败处理，
+            // 单文件缺少 scc 条目（scc 不识别的扩展名，如 .prelds）时回退行级匹配计数，
+            // 与分母回退本地 sourceCount 的口径保持一致，避免重复块存在而文件级重复行记 0。
             if (!sccDupByRel) {
                 throw new Error('duplication 缺少 scc 重复行统计结果');
             }
-            let duplicatedSourceLines = sccDupByRel.get(filePath) || 0;
+            let duplicatedSourceLines;
+            if (sccDupByRel.has(filePath)) {
+                duplicatedSourceLines = sccDupByRel.get(filePath);
+            }
+            else {
+                console.warn(`[duplication] scc 未返回该文件的重复行统计，回退行级匹配计数：${filePath}`);
+                duplicatedSourceLines = duplicatedLineSet.size;
+            }
             // 块注释边界等极端情况下抽取行重数可能略超全集，按分母封顶
             duplicatedSourceLines = Math.min(duplicatedSourceLines, totalFileSourceLines);
             if (duplicatedSourceLines === 0)
@@ -58113,7 +58122,7 @@ module.exports = DuplicationDetector;
 "use strict";
 
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-const { execSync } = __nccwpck_require__(5317);
+const { execFileSync } = __nccwpck_require__(5317);
 const path = __nccwpck_require__(6928);
 const fs = __nccwpck_require__(9896);
 const os = __nccwpck_require__(857);
@@ -58124,7 +58133,6 @@ const errorSummary_1 = __nccwpck_require__(1307);
 class LizardDetector extends BaseDetector {
     constructor(config = {}) {
         super(config);
-        this.tempJsonFile = './lizard_output.json';
         this.allowedExtensions = config.allowedExtensions || [];
     }
     async detect(source) {
@@ -58180,16 +58188,19 @@ class LizardDetector extends BaseDetector {
         return tempInputPath;
     }
     runLizard(files) {
-        const tempJsonPath = path.resolve(this.tempJsonFile);
+        // 在空临时目录中执行，避免被测仓根目录的 lizard.py / lizard 遮蔽官方模块
+        // （python -m 会把当前工作目录放到 sys.path 首位）
+        const isolatedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lizard-run-'));
+        const tempJsonPath = path.join(isolatedDir, 'lizard_output.json');
         let tempInputPath = null;
         try {
-            if (fs.existsSync(tempJsonPath)) {
-                fs.unlinkSync(tempJsonPath);
-            }
-            // 使用 -f 参数从临时文件读取文件列表，避免命令行长度限制
+            // 使用 -f 参数从临时文件读取文件列表，避免命令行长度限制。
+            // --ignore_warnings=-1：lizard 对超过复杂度/长度阈值的函数会告警并以 1 退出，
+            // 告警不代表扫描失败，显式忽略告警退出码，只有真实执行错误才失败。
             tempInputPath = this.writeInputFile(files);
-            const args = ['-f', tempInputPath, '-o', tempJsonPath];
-            execSync('python3 -m lizard ' + args.join(' '), {
+            const args = ['-m', 'lizard', '-f', tempInputPath, '-o', tempJsonPath, '--ignore_warnings=-1'];
+            execFileSync('python3', args, {
+                cwd: isolatedDir,
                 encoding: 'utf8',
                 maxBuffer: 50 * 1024 * 1024,
                 timeout: 300000,
@@ -58215,16 +58226,14 @@ class LizardDetector extends BaseDetector {
                     fs.unlinkSync(tempInputPath);
                 }
                 catch (cleanupError) {
-                    console.warn(`Failed to remove lizard input file: ${cleanupError.message}`);
+                    console.warn(`Failed to remove lizard input file: ${(0, errorSummary_1.summarizeError)(cleanupError)}`);
                 }
             }
-            if (fs.existsSync(tempJsonPath)) {
-                try {
-                    fs.unlinkSync(tempJsonPath);
-                }
-                catch (cleanupError) {
-                    console.warn(`Failed to remove lizard output file: ${cleanupError.message}`);
-                }
+            try {
+                fs.rmSync(isolatedDir, { recursive: true, force: true });
+            }
+            catch (cleanupError) {
+                console.warn(`Failed to remove lizard run directory: ${(0, errorSummary_1.summarizeError)(cleanupError)}`);
             }
         }
     }
@@ -58551,8 +58560,16 @@ class SlocDetector extends BaseDetector {
             // 注意：不再累加语言级汇总（含被 exclude-dirs 排除的文件），改为逐文件统计并
             // 过滤后累加，保证 codeScale 等与 FileCollector 收集的文件范围口径一致。
             const langFiles = lang.Files;
-            if (!langFiles || !Array.isArray(langFiles) || langFiles.length === 0) {
+            if (!langFiles || !Array.isArray(langFiles)) {
                 throw new Error(`scc 输出缺少文件级明细（语言 ${lang.Name || '(unknown)'}），无法统计代码规模`);
+            }
+            if (langFiles.length === 0) {
+                // 语言计数为 0 表示没有可分析文件（例如扩展名不在 scc 语言表内），属于合法空结果；
+                // 计数大于 0 却没有任何文件明细，说明 scc 输出不完整，按扫描失败处理
+                if ((lang.Count || 0) > 0) {
+                    throw new Error(`scc 输出缺少文件级明细（语言 ${lang.Name || '(unknown)'}），无法统计代码规模`);
+                }
+                continue;
             }
             for (const file of langFiles) {
                 // scc 不同版本的 --by-file JSON 输出字段名可能不同：
@@ -58596,17 +58613,8 @@ class SlocDetector extends BaseDetector {
         console.log(`  - Total lines: ${totalLines}`);
         console.log(`  - Complexity: ${totalComplexity}`);
         console.log(`  - File details count: ${fileDetails.length}`);
-        // scc --by-file 未产出任何文件明细：待扫描文件非空时视为扫描失败（不再回退本地逐文件统计），
-        // 待扫描文件为空时是合法空结果
-        if (fileDetails.length === 0) {
-            const collectedFiles = [];
-            for (const src of sources) {
-                collectedFiles.push(...fileCollector_1.FileCollector.collectFiles(src, excludeDirs, this.allowedExtensions));
-            }
-            if (new Set(collectedFiles).size > 0) {
-                throw new Error('scc 未产出文件级明细，无法统计代码规模');
-            }
-        }
+        // scc --by-file 未产出任何文件明细时：若仓内文件均不在 scc 支持的语言表内，
+        // 属于「没有可分析文件」的合法空结果；scc 报告语言计数但缺少 Files 明细的情况已在上面抛错。
         return {
             codeScale: totalCode,
             rawLines: totalLines,
@@ -60108,16 +60116,26 @@ const NOISE_LINE_RE = /^(\d+\s+)?Command failed:|^(WARNING: Retrying|Traceback \
 const KEY_LINE_RE = /(\bERROR\b|\w*Error\b|\w*Exception\b|No module named|timed out|timeout|ETIMEDOUT|ENOENT|EACCES|EPERM|ENOTFOUND|ECONN[A-Z]+|EAI_AGAIN|\bdenied\b|externally-managed|No matching distribution|Could not find a version|spawnSync|\bspawn\b)/i;
 /** 上报 errorMessage 与探测器失败原因的最大长度（契约：截断到 500 字符以内） */
 exports.ERROR_MESSAGE_MAX_LENGTH = 500;
-const WINDOWS_ABS_PATH_RE = /[A-Za-z]:\\[^\s'"`<>|]+/g;
+// 绝对路径脱敏（允许路径内出现空格：按路径分隔结构匹配，遇引号/冒号/非法字符等边界结束）
+const QUOTED_WINDOWS_PATH_RE = /(["'])([A-Za-z]:[\\/][^"'\r\n]+)\1/g;
+const QUOTED_POSIX_PATH_RE = /(["'])(\/(?:home|Users|tmp|var|workspace|workspaces|runner|builds|github|__w|root)\/[^"'\r\n]+)\1/g;
+const WINDOWS_ABS_PATH_RE = /[A-Za-z]:[\\/](?:[^\\/:*?"'`<>|\r\n]+[\\/])*[^\\/:*?"'`<>|\r\n]+/g;
+const WINDOWS_UNC_PATH_RE = /\\\\[^\\/:*?"'`<>|\r\n]+(?:\\[^\\/:*?"'`<>|\r\n]+)+/g;
 // 只脱敏常见 runner / 工作区 / 临时目录前缀的 POSIX 绝对路径，保留 /usr/bin/python3 等系统路径用于排查
-const POSIX_ABS_PATH_RE = /(^|[\s('"=:])(\/(?:home|Users|tmp|var|workspace|workspaces|runner|builds|github|__w|root)\/[^/\s'"`<>|]+(?:\/[^/\s'"`<>|]+)*)/g;
+const POSIX_ABS_PATH_RE = /(^|[\s('"=:])(\/(?:home|Users|tmp|var|workspace|workspaces|runner|builds|github|__w|root)(?:\/[^\/:*?"'`<>|\r\n]+)+)/g;
 function basenameOfPath(value) {
     const parts = value.split(/[\\/]+/).filter((part) => part.length > 0);
     return parts.length > 0 ? parts[parts.length - 1] : value;
 }
 /** 把文本中的 Windows / POSIX 绝对路径替换为文件基名，避免 runner 工作区路径进入日志与上报 */
 function redactAbsolutePaths(text) {
-    const withoutWindows = String(text || '').replace(WINDOWS_ABS_PATH_RE, (match) => basenameOfPath(match));
+    const replaceQuoted = (value) => basenameOfPath(value.trim());
+    const withoutQuoted = String(text || '')
+        .replace(QUOTED_WINDOWS_PATH_RE, (_m, quote, filePath) => quote + replaceQuoted(filePath) + quote)
+        .replace(QUOTED_POSIX_PATH_RE, (_m, quote, filePath) => quote + replaceQuoted(filePath) + quote);
+    const withoutWindows = withoutQuoted
+        .replace(WINDOWS_UNC_PATH_RE, (match) => basenameOfPath(match))
+        .replace(WINDOWS_ABS_PATH_RE, (match) => basenameOfPath(match));
     return withoutWindows.replace(POSIX_ABS_PATH_RE, (_match, prefix, filePath) => (prefix + basenameOfPath(filePath)));
 }
 exports.redactAbsolutePaths = redactAbsolutePaths;

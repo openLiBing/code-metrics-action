@@ -237,7 +237,7 @@ class DuplicationDetector extends BaseDetector {
    */
   calculateFileDetailsFromLines(fileDuplicatedLines: any, fileSourceLineMaps: any, sources: any, locByRel: any, sccDupByRel: any) {
     const fileDetails: any[] = [];
-    for (const [file] of fileDuplicatedLines) {
+    for (const [file, duplicatedLineSet] of fileDuplicatedLines) {
       // 兼容路径分隔符：detectWithLineLevel 内部统一用 '/'，fileSourceLineMaps 的 key 是原始路径
       const sourceLineMap = fileSourceLineMaps.get(file)
         || fileSourceLineMaps.get(file.replace(/\//g, '\\'));
@@ -250,12 +250,20 @@ class DuplicationDetector extends BaseDetector {
       const sccLoc = locByRel ? locByRel.get(filePath) : undefined;
       const totalFileSourceLines = (sccLoc !== undefined && sccLoc > 0) ? sccLoc : sourceLineMap.sourceCount;
 
-      // 分子：scc 对重复行的重数结果（与分母完全同工具同口径，保证重复率明细中的
-      // 有效代码行与代码规模文件级明细一致，杜绝 >100%）；缺少重数结果按扫描失败处理
+      // 重复行数：优先用 scc 的重数结果（与分母同工具同口径，保证重复率明细中的
+      // 有效代码行与代码规模文件级明细一致，杜绝 >100%）；整张统计缺失按扫描失败处理，
+      // 单文件缺少 scc 条目（scc 不识别的扩展名，如 .prelds）时回退行级匹配计数，
+      // 与分母回退本地 sourceCount 的口径保持一致，避免重复块存在而文件级重复行记 0。
       if (!sccDupByRel) {
         throw new Error('duplication 缺少 scc 重复行统计结果');
       }
-      let duplicatedSourceLines = sccDupByRel.get(filePath) || 0;
+      let duplicatedSourceLines: number;
+      if (sccDupByRel.has(filePath)) {
+        duplicatedSourceLines = sccDupByRel.get(filePath);
+      } else {
+        console.warn(`[duplication] scc 未返回该文件的重复行统计，回退行级匹配计数：${filePath}`);
+        duplicatedSourceLines = duplicatedLineSet.size;
+      }
       // 块注释边界等极端情况下抽取行重数可能略超全集，按分母封顶
       duplicatedSourceLines = Math.min(duplicatedSourceLines, totalFileSourceLines);
       if (duplicatedSourceLines === 0) continue;  // 全是注释/空行：不入 fileDetails

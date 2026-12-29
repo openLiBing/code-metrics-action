@@ -151,4 +151,20 @@ test('calculateFileDetailsFromLines 缺少 scc 重复行统计结果时抛错', 
   )).toThrow('duplication 缺少 scc 重复行统计结果');
 });
 
+test('calculateFileDetailsFromLines 单文件缺少 scc 条目时回退行级匹配计数', () => {
+  const detector = new DuplicationDetector({});
+  const sourceMap = new Map([['/repo/hook.prelds', { lineMap: new Map(), sourceCount: 20, sourceLines: [] }]]);
+  const details = detector.calculateFileDetailsFromLines(
+    new Map([['/repo/hook.prelds', new Set([1, 2, 3])]]),
+    sourceMap,
+    ['/repo'],
+    new Map(),
+    new Map()
+  );
+  expect(details).toHaveLength(1);
+  expect(details[0].duplicationLineCount).toBe(3);
+  expect(details[0].totalLines).toBe(20);
+  expect(details[0].duplicationRate).toBe(15);
+});
+
 export {};
