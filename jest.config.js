@@ -8,8 +8,8 @@ module.exports = {
   testMatch: ['<rootDir>/test/**/*.test.ts'],
   clearMocks: true,
   collectCoverage: true,
-  // 与 .c8rc.json 口径保持一致：全量纳入 src，排除 action 入口壳、主流程与内置二进制目录
-  collectCoverageFrom: ['src/**/*.ts', '!src/index.ts', '!src/main.ts', '!src/types/**', '!src/bin/**'],
+  // 与 .c8rc.json 口径保持一致：全量纳入 src，排除 action 入口壳与主流程
+  collectCoverageFrom: ['src/**/*.ts', '!src/index.ts', '!src/main.ts', '!src/types/**'],
   coverageDirectory: 'coverage',
   coverageReporters: ['text', 'json', 'cobertura']
 };

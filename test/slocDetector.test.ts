@@ -94,16 +94,39 @@ test('detect 在 sccPath 为空时通过 resolveSccBinary 解析并缓存路径'
   try {
     fs.writeFileSync(path.join(dir, 'a.js'), 'const a = 1;\n');
     jestRef.mocked(sccBinary.resolveSccBinary).mockReturnValue('/resolved/scc');
+    const sccJson = JSON.stringify([
+      { Name: 'JavaScript', Count: 1, Code: 1, Comment: 0, Blank: 0, Lines: 1, Files: [
+        { Name: 'a.js', Location: path.join(dir, 'a.js'), Code: 1, Comment: 0, Blank: 0, Lines: 1 }
+      ] }
+    ]);
+    execFileSync.mockReturnValue(sccJson);
+    const detector = new SlocDetector({});
+    const result = await detector.detect(dir);
+    expect(sccBinary.resolveSccBinary).toHaveBeenCalledTimes(1);
+    expect(detector.sccPath).toBe('/resolved/scc');
+    expect(result.codeScale).toBe(1);
+
+    await detector.detect(dir);
+    expect(sccBinary.resolveSccBinary).toHaveBeenCalledTimes(1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('detect 在显式 sccPath 下不调用 resolveSccBinary', async () => {
+  const { execFileSync } = require('child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sloc-explicit-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'a.js'), 'const a = 1;\n');
     execFileSync.mockReturnValueOnce(JSON.stringify([
       { Name: 'JavaScript', Count: 1, Code: 1, Comment: 0, Blank: 0, Lines: 1, Files: [
         { Name: 'a.js', Location: path.join(dir, 'a.js'), Code: 1, Comment: 0, Blank: 0, Lines: 1 }
       ] }
     ]));
-    const detector = new SlocDetector({});
+    const detector = new SlocDetector({ sccPath: '/fake/scc' });
     const result = await detector.detect(dir);
-    expect(sccBinary.resolveSccBinary).toHaveBeenCalled();
-    expect(detector.sccPath).toBe('/resolved/scc');
     expect(result.codeScale).toBe(1);
+    expect(sccBinary.resolveSccBinary).not.toHaveBeenCalled();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

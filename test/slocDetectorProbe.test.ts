@@ -23,11 +23,11 @@ afterEach(() => {
   jestRef.mocked(childProcess.execFileSync).mockReset();
 });
 
-test('构造时优先使用显式 sccPath，其次读取 CODE_METRICS_SCC_PATH 环境变量', () => {
+test('构造时只使用显式 sccPath，环境变量由 sccBinary 统一解析', () => {
   const prev = process.env.CODE_METRICS_SCC_PATH;
   try {
     process.env.CODE_METRICS_SCC_PATH = '/env/scc';
-    expect(new SlocDetector({}).sccPath).toBe('/env/scc');
+    expect(new SlocDetector({}).sccPath).toBeNull();
     expect(new SlocDetector({ sccPath: '/cfg/scc' }).sccPath).toBe('/cfg/scc');
     delete process.env.CODE_METRICS_SCC_PATH;
     expect(new SlocDetector({}).sccPath).toBeNull();

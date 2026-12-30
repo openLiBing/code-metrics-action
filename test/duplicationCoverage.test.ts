@@ -19,7 +19,7 @@ function buildSourceLines(count: number) {
   return Array.from({ length: count }, (_v, i) => ({ lineNum: i + 1, text: `line${i + 1}` }));
 }
 
-test('getSccBinPath 在无法解析 scc 发布包时告警并返回 null', () => {
+test('getSccBinPath 在无法解析 scc 发布包时保留根因并抛错', () => {
   jestRef.mocked(sccBinary.resolveSccBinary).mockImplementation(() => {
     throw new Error('scc 发布包未就绪：未找到 scc-bins-* 发行版');
   });
@@ -30,8 +30,13 @@ test('getSccBinPath 在无法解析 scc 发布包时告警并返回 null', () =>
     new Map([['/repo/a.js', new Set([1])]]),
     new Map([['/repo/a.js', 'const a = 1;']]),
     ['/repo']
-  )).toThrow('duplication 缺少可用的 scc 可执行文件');
-  expect(warn).toHaveBeenCalledWith(expect.stringContaining('获取 scc 可执行文件失败'));
+  )).toThrow('duplication 获取 scc 可执行文件失败: scc 发布包未就绪：未找到 scc-bins-* 发行版');
+  expect(warn).not.toHaveBeenCalled();
+});
+
+test('getSccBinPath 成功时返回解析到的 scc 路径', () => {
+  jestRef.mocked(sccBinary.resolveSccBinary).mockReturnValue('/resolved/scc');
+  expect(DuplicationDetector.getSccBinPath()).toBe('/resolved/scc');
 });
 
 test('buildDuplicationOccurrences 在代表文件缺少源代码行时抛错', () => {

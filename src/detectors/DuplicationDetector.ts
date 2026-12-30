@@ -370,8 +370,7 @@ class DuplicationDetector extends BaseDetector {
     try {
       return resolveSccBinary();
     } catch (e: any) {
-      console.warn(`[WARN] 获取 scc 可执行文件失败: ${e.message}`);
-      return null;
+      throw new Error(`duplication 获取 scc 可执行文件失败: ${summarizeError(e)}`);
     }
   }
 

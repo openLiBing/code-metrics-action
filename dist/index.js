@@ -57267,8 +57267,7 @@ class DuplicationDetector extends BaseDetector {
             return (0, sccBinary_1.resolveSccBinary)();
         }
         catch (e) {
-            console.warn(`[WARN] 获取 scc 可执行文件失败: ${e.message}`);
-            return null;
+            throw new Error(`duplication 获取 scc 可执行文件失败: ${(0, errorSummary_1.summarizeError)(e)}`);
         }
     }
     // 语言 → 注释/多行字符串规则（与 scc 的"有效代码行"语义对齐）
@@ -58255,7 +58254,12 @@ class LizardDetector extends BaseDetector {
                 }
             }
         }
-        // 按文件分组：同一文件的函数共享一次读盘与一次按行拆分；处理完一个文件即释放其内容
+        const totalNloc = this.fillFunctionLocByFile(functionsByFile, functions);
+        return { totalFunctions, totalNloc, totalCC, functions };
+    }
+    // 按文件分组回填每个函数的有效代码行：同一文件的函数共享一次读盘与一次按行拆分，
+    // 处理完一个文件即释放其内容，避免把全仓源码常驻内存；functions 按原始顺序回填
+    fillFunctionLocByFile(functionsByFile, functions) {
         let totalNloc = 0;
         for (const [filePath, entries] of functionsByFile) {
             let fileLines;
@@ -58280,7 +58284,7 @@ class LizardDetector extends BaseDetector {
                 };
             }
         }
-        return { totalFunctions, totalNloc, totalCC, functions };
+        return totalNloc;
     }
     getEmptyResult() {
         // 函数总数为 0（lizard 不支持的语言、纯配置/文本仓等）时两个均值指标不适用，
@@ -58314,10 +58318,6 @@ class LizardDetector extends BaseDetector {
         }
         return 1;
     }
-    // 根据源文件内容，计算函数定义占用的行数
-    countDefinitionLines(fileContent, startLine) {
-        return this.countDefinitionLinesInLines(fileContent.split('\n'), startLine);
-    }
     // 判断一行是否为有效代码行（非空行、非纯注释行）
     static isSourceLine(line) {
         const trimmed = line.trim();
@@ -58343,13 +58343,8 @@ class LizardDetector extends BaseDetector {
         }
         return bodyNloc;
     }
-    // 从源文件中精确计算函数体的有效代码行数（排除定义行）
-    calculateBodyNloc(fileContent, startLine, endLine, defLines) {
-        return this.calculateBodyNlocInLines(fileContent.split('\n'), startLine, endLine, defLines);
-    }
     calculateMetricsFromLizard(results) {
         let totalFunctions = 0;
-        let totalNloc = 0;
         let totalCC = 0;
         if (!results || !Array.isArray(results.functions)) {
             throw new Error('lizard 输出缺少 functions 字段，无法统计数据');
@@ -58360,42 +58355,29 @@ class LizardDetector extends BaseDetector {
         const functionsByFile = new Map();
         results.functions.forEach((func, index) => {
             totalFunctions++;
-            totalCC += func.cyclomatic_complexity || 1;
+            const cc = func.cyclomatic_complexity || 1;
+            totalCC += cc;
             // 缺少函数位置信息时无法从源文件精确计算函数体有效代码行，
             // 不能退回 nloc-1 估算（会静默产出错误指标），直接按扫描失败处理
             if (!func.start_line || !func.end_line || !func.filename) {
                 throw new Error(`lizard 输出缺少函数位置信息（${func.name || '(unknown)'}）`);
             }
+            const entry = {
+                name: func.name,
+                cc: cc,
+                startLine: func.start_line,
+                endLine: func.end_line,
+                filename: func.filename
+            };
             const entries = functionsByFile.get(func.filename);
             if (entries) {
-                entries.push({ func, index });
+                entries.push({ entry, index });
             }
             else {
-                functionsByFile.set(func.filename, [{ func, index }]);
+                functionsByFile.set(func.filename, [{ entry, index }]);
             }
         });
-        for (const [filename, entries] of functionsByFile) {
-            let lines;
-            try {
-                lines = fs.readFileSync(filename, 'utf8').split('\n');
-            }
-            catch (e) {
-                throw new Error(`lizard 读取源文件失败（${path.basename(filename)}）: ${(0, errorSummary_1.summarizeError)(e)}`);
-            }
-            for (const { func, index } of entries) {
-                const defLines = this.countDefinitionLinesInLines(lines, func.start_line);
-                const bodyNloc = this.calculateBodyNlocInLines(lines, func.start_line, func.end_line, defLines);
-                totalNloc += bodyNloc;
-                functions[index] = {
-                    name: func.name,
-                    nloc: bodyNloc,
-                    cc: func.cyclomatic_complexity || 1,
-                    startLine: func.start_line,
-                    endLine: func.end_line,
-                    filename: func.filename
-                };
-            }
-        }
+        const totalNloc = this.fillFunctionLocByFile(functionsByFile, functions);
         return { totalFunctions, totalNloc, totalCC, functions };
     }
     // 按文件聚合函数数据，保留每个函数的明细（函数名、行数、开始行、结束行）
@@ -58476,7 +58458,7 @@ class SlocDetector extends BaseDetector {
     constructor(config = {}) {
         super(config);
         this.allowedExtensions = config.allowedExtensions || [];
-        this.sccPath = config.sccPath || process.env.CODE_METRICS_SCC_PATH || null;
+        this.sccPath = config.sccPath || null;
     }
     async detect(source) {
         const sources = Array.isArray(source) ? source : [source];
@@ -61872,10 +61854,11 @@ var __importStar = (this && this.__importStar) || function (mod) {
     return result;
 };
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.resolveSccBinary = exports.extractSccFromTarGz = exports.parseSha256 = exports.findAttachAssetUrl = exports.selectLatestSccRelease = exports.selectSccPlatform = exports.SCC_RELEASES_API = void 0;
+exports.resolveSccBinary = exports.extractSccFromTarGz = exports.parseSha256 = exports.findAttachAssetUrl = exports.validateSccUrl = exports.findSccReleaseByTag = exports.selectLatestSccRelease = exports.selectSccPlatform = exports.SCC_RELEASES_API = void 0;
 /**
  * 运行时按 runner 架构从插件 release 的 scc-bins-* 发行版获取 scc 可执行文件。
  * 资产约定：scc-linux-<arch>.tar.gz + 同名 .sha256；新 scc 版本只需新建 release，无需改代码。
+ * 下载、校验、解压均在进程私有临时目录完成，失败清理，避免共享目录预置与并发竞态。
  */
 const crypto = __importStar(__nccwpck_require__(6982));
 const fs = __importStar(__nccwpck_require__(9896));
@@ -61885,11 +61868,15 @@ const zlib = __importStar(__nccwpck_require__(3106));
 const child_process_1 = __nccwpck_require__(5317);
 exports.SCC_RELEASES_API = 'https://api.gitcode.com/api/v5/repos/openlibing/code-metrics-action/releases?per_page=100';
 const SCC_TAG_RE = /^scc-bins-(\d+(?:\.\d+){0,3})$/;
-const CURL_DOWNLOAD_ARGS = ['-sS', '-L', '--fail', '--retry', '3', '--connect-timeout', '30', '--max-time', '600'];
+const ALLOWED_DOWNLOAD_HOSTS = new Set(['gitcode.com', 'api.gitcode.com']);
+const DOWNLOAD_TEXT_MAX_TIME = 60;
+const DOWNLOAD_FILE_MAX_TIME = 600;
+const MAX_TAR_OUTPUT_BYTES = 64 * 1024 * 1024;
+const MAX_TAR_ENTRIES = 1000;
 const resolvedCache = new Map();
 function selectSccPlatform(platform = process.platform, arch = process.arch) {
     if (platform !== 'linux') {
-        throw new Error(`不支持的运行平台 ${platform}：scc 发布包仅提供 Linux 版本`);
+        throw new Error(`不支持的运行平台 ${platform}：scc 发布包仅提供 Linux 版本，可通过 CODE_METRICS_SCC_PATH 指定本地 scc`);
     }
     if (arch === 'x64') {
         return { arch: 'amd64', assetName: 'scc-linux-amd64.tar.gz' };
@@ -61897,7 +61884,7 @@ function selectSccPlatform(platform = process.platform, arch = process.arch) {
     if (arch === 'arm64') {
         return { arch: 'arm64', assetName: 'scc-linux-arm64.tar.gz' };
     }
-    throw new Error(`不支持的 CPU 架构 ${arch}：scc 发布包仅支持 x64/arm64`);
+    throw new Error(`不支持的 CPU 架构 ${arch}：scc 发布包仅支持 x64/arm64，可通过 CODE_METRICS_SCC_PATH 指定本地 scc`);
 }
 exports.selectSccPlatform = selectSccPlatform;
 function parseTagVersion(tag) {
@@ -61915,7 +61902,14 @@ function compareVersions(a, b) {
     }
     return 0;
 }
-function selectLatestSccRelease(releases) {
+function hasAsset(release, name) {
+    const assets = Array.isArray(release && release.assets) ? release.assets : [];
+    return assets.some((asset) => asset && asset.name === name);
+}
+function hasRequiredAssets(release, assetName) {
+    return hasAsset(release, assetName) && hasAsset(release, `${assetName}.sha256`);
+}
+function selectLatestSccRelease(releases, assetName) {
     if (!Array.isArray(releases)) {
         throw new Error('scc 发行版列表格式异常：期望数组');
     }
@@ -61924,8 +61918,12 @@ function selectLatestSccRelease(releases) {
     for (const release of releases) {
         if (!release || typeof release.tag_name !== 'string')
             continue;
+        if (release.draft === true || release.prerelease === true)
+            continue;
         const version = parseTagVersion(release.tag_name);
         if (!version)
+            continue;
+        if (assetName && !hasRequiredAssets(release, assetName))
             continue;
         if (!latestVersion || compareVersions(version, latestVersion) > 0) {
             latest = release;
@@ -61935,12 +61933,42 @@ function selectLatestSccRelease(releases) {
     return latest;
 }
 exports.selectLatestSccRelease = selectLatestSccRelease;
+function findSccReleaseByTag(releases, tag) {
+    if (!SCC_TAG_RE.test(tag)) {
+        throw new Error(`scc 发行版 tag 格式非法: ${tag}（应为 scc-bins-<version>）`);
+    }
+    if (!Array.isArray(releases)) {
+        throw new Error('scc 发行版列表格式异常：期望数组');
+    }
+    for (const release of releases) {
+        if (release && typeof release.tag_name === 'string' && release.tag_name === tag
+            && release.draft !== true && release.prerelease !== true) {
+            return release;
+        }
+    }
+    return null;
+}
+exports.findSccReleaseByTag = findSccReleaseByTag;
+function validateSccUrl(url) {
+    let parsed;
+    try {
+        parsed = new URL(url);
+    }
+    catch {
+        throw new Error(`scc 下载地址格式无效: ${url}`);
+    }
+    if (parsed.protocol !== 'https:' || !ALLOWED_DOWNLOAD_HOSTS.has(parsed.hostname)) {
+        throw new Error(`scc 下载地址不受信任: ${url}`);
+    }
+    return url;
+}
+exports.validateSccUrl = validateSccUrl;
 function findAttachAssetUrl(release, name) {
     const assets = Array.isArray(release && release.assets) ? release.assets : [];
     for (const asset of assets) {
         const url = asset && asset.browser_download_url;
         if (asset && asset.name === name && typeof url === 'string' && url.length > 0) {
-            return url;
+            return validateSccUrl(url);
         }
     }
     const tag = release && release.tag_name ? release.tag_name : '(unknown)';
@@ -61958,18 +61986,39 @@ exports.parseSha256 = parseSha256;
 function sha256File(filePath) {
     return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
 }
-function extractSccFromTarGz(archivePath, destDir) {
-    const tarData = zlib.gunzipSync(fs.readFileSync(archivePath));
+function isValidTarChecksum(header) {
+    const stored = parseInt(header.subarray(148, 156).toString('ascii').replace(/\0.*$/, '').trim(), 8);
+    if (!Number.isFinite(stored))
+        return false;
+    let sum = 0;
+    for (let i = 0; i < 512; i++) {
+        sum += i >= 148 && i < 156 ? 32 : header[i];
+    }
+    return sum === stored;
+}
+function extractSccFromTarGz(archivePath, destDir, maxOutputBytes = MAX_TAR_OUTPUT_BYTES) {
+    const tarData = zlib.gunzipSync(fs.readFileSync(archivePath), { maxOutputLength: maxOutputBytes });
     let offset = 0;
+    let entries = 0;
     while (offset + 512 <= tarData.length) {
         const header = tarData.subarray(offset, offset + 512);
         if (header.every((byte) => byte === 0))
             break;
+        if (entries >= MAX_TAR_ENTRIES) {
+            throw new Error('scc 发布包条目数量超出上限');
+        }
+        if (!isValidTarChecksum(header)) {
+            throw new Error('scc 发布包 tar 头校验失败');
+        }
+        entries++;
         const nameField = header.subarray(0, 100).toString('utf8').replace(/\0.*$/, '');
         const sizeField = header.subarray(124, 136).toString('ascii').replace(/\0.*$/, '').trim();
         const size = parseInt(sizeField, 8) || 0;
         const dataStart = offset + 512;
         const dataEnd = dataStart + size;
+        if (dataEnd > tarData.length) {
+            throw new Error('scc 发布包条目数据截断或大小异常');
+        }
         const typeFlag = String.fromCharCode(header[156]);
         const normalized = nameField.replace(/^\.\//, '');
         if (normalized === 'scc' && (typeFlag === '0' || typeFlag === '\0')) {
@@ -61984,15 +62033,48 @@ function extractSccFromTarGz(archivePath, destDir) {
     throw new Error('scc 发布包中未找到 scc 可执行文件');
 }
 exports.extractSccFromTarGz = extractSccFromTarGz;
+function buildCurlArgs(maxTimeSeconds, extra = []) {
+    return [
+        '-sS',
+        '-L',
+        '--fail',
+        '--retry',
+        '3',
+        '--connect-timeout',
+        '10',
+        '--retry-max-time',
+        '60',
+        '--proto',
+        '=https',
+        '--proto-redir',
+        '=https',
+        '--max-time',
+        String(maxTimeSeconds),
+        ...extra
+    ];
+}
+function runCurl(args, options) {
+    try {
+        return (0, child_process_1.execFileSync)('curl', args, options);
+    }
+    catch (error) {
+        if (error && error.code === 'ENOENT') {
+            throw new Error('未找到 curl 可执行文件：请安装 curl，或通过 CODE_METRICS_SCC_PATH 指定本地 scc');
+        }
+        throw error;
+    }
+}
 function downloadText(url) {
-    return (0, child_process_1.execFileSync)('curl', [...CURL_DOWNLOAD_ARGS, '--max-time', '60', url], {
+    validateSccUrl(url);
+    return runCurl([...buildCurlArgs(DOWNLOAD_TEXT_MAX_TIME), '--', url], {
         encoding: 'utf8',
         maxBuffer: 10 * 1024 * 1024,
         stdio: ['ignore', 'pipe', 'pipe']
     });
 }
 function downloadFile(url, destPath) {
-    (0, child_process_1.execFileSync)('curl', [...CURL_DOWNLOAD_ARGS, '-o', destPath, url], {
+    validateSccUrl(url);
+    runCurl([...buildCurlArgs(DOWNLOAD_FILE_MAX_TIME), '-o', destPath, '--', url], {
         stdio: ['ignore', 'pipe', 'pipe']
     });
 }
@@ -62005,10 +62087,14 @@ function resolveSccBinary(deps = {}) {
     const platform = deps.platform || process.platform;
     const arch = deps.arch || process.arch;
     const tmpRoot = deps.tmpRoot || os.tmpdir();
-    const cacheKey = `${platform}|${arch}|${tmpRoot}`;
+    const requestedTag = (env.CODE_METRICS_SCC_TAG || '').trim();
+    const cacheKey = `${platform}|${arch}|${tmpRoot}|${requestedTag}`;
     const cached = resolvedCache.get(cacheKey);
-    if (cached) {
+    if (cached && fs.existsSync(cached)) {
         return cached;
+    }
+    if (cached) {
+        resolvedCache.delete(cacheKey);
     }
     const info = selectSccPlatform(platform, arch);
     const fetchText = deps.downloadText || downloadText;
@@ -62021,35 +62107,35 @@ function resolveSccBinary(deps = {}) {
     catch (error) {
         throw new Error(`scc 发行版列表解析失败: ${error.message}`);
     }
-    const release = selectLatestSccRelease(releases);
+    const release = requestedTag
+        ? findSccReleaseByTag(releases, requestedTag)
+        : selectLatestSccRelease(releases, info.assetName);
     if (!release) {
-        throw new Error('scc 发布包未就绪：未找到 scc-bins-* 发行版');
+        throw new Error(requestedTag
+            ? `scc 发布包未就绪：未找到发行版 ${requestedTag}`
+            : `scc 发布包未就绪：未找到包含 ${info.assetName} 与校验文件的 scc-bins-* 发行版`);
     }
     const archiveUrl = findAttachAssetUrl(release, info.assetName);
     const checksumUrl = findAttachAssetUrl(release, `${info.assetName}.sha256`);
-    const workDir = path.join(tmpRoot, 'code-metrics-action-scc', release.tag_name, info.arch);
-    const sccPath = path.join(workDir, 'scc');
-    if (fs.existsSync(sccPath)) {
-        resolvedCache.set(cacheKey, sccPath);
-        return sccPath;
-    }
-    fs.mkdirSync(workDir, { recursive: true });
-    const archivePath = path.join(workDir, info.assetName);
+    const expected = parseSha256(fetchText(checksumUrl));
+    const workDir = fs.mkdtempSync(path.join(tmpRoot, 'code-metrics-action-scc-'));
     try {
+        fs.chmodSync(workDir, 0o700);
+        const archivePath = path.join(workDir, info.assetName);
         fetchFile(archiveUrl, archivePath);
-        const expected = parseSha256(fetchText(checksumUrl));
         const actual = sha256File(archivePath);
         if (actual !== expected) {
             throw new Error(`scc 安装包校验失败: ${info.assetName} sha256 不匹配`);
         }
         const extracted = extractSccFromTarGz(archivePath, workDir);
+        fs.rmSync(archivePath, { force: true });
+        console.log(`[scc] 使用 scc 发行版 ${release.tag_name}（${info.assetName}），路径: ${extracted}`);
         resolvedCache.set(cacheKey, extracted);
         return extracted;
     }
-    finally {
-        if (fs.existsSync(archivePath)) {
-            fs.rmSync(archivePath, { force: true });
-        }
+    catch (error) {
+        fs.rmSync(workDir, { recursive: true, force: true });
+        throw error;
     }
 }
 exports.resolveSccBinary = resolveSccBinary;

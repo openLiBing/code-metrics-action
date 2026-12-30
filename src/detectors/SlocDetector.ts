@@ -14,7 +14,7 @@ class SlocDetector extends BaseDetector {
   constructor(config: any = {}) {
     super(config);
     this.allowedExtensions = config.allowedExtensions || [];
-    this.sccPath = config.sccPath || process.env.CODE_METRICS_SCC_PATH || null;
+    this.sccPath = config.sccPath || null;
   }
 
   async detect(source: any) {

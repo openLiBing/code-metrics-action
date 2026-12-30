@@ -184,7 +184,17 @@ class LizardDetector extends BaseDetector {
       }
     }
 
-    // 按文件分组：同一文件的函数共享一次读盘与一次按行拆分；处理完一个文件即释放其内容
+    const totalNloc = this.fillFunctionLocByFile(functionsByFile, functions);
+
+    return { totalFunctions, totalNloc, totalCC, functions };
+  }
+
+  // 按文件分组回填每个函数的有效代码行：同一文件的函数共享一次读盘与一次按行拆分，
+  // 处理完一个文件即释放其内容，避免把全仓源码常驻内存；functions 按原始顺序回填
+  fillFunctionLocByFile(
+    functionsByFile: Map<string, Array<{ entry: any; index: number }>>,
+    functions: any[]
+  ) {
     let totalNloc = 0;
     for (const [filePath, entries] of functionsByFile) {
       let fileLines: string[];
@@ -209,8 +219,7 @@ class LizardDetector extends BaseDetector {
         };
       }
     }
-
-    return { totalFunctions, totalNloc, totalCC, functions };
+    return totalNloc;
   }
 
   getEmptyResult() {
@@ -248,11 +257,6 @@ class LizardDetector extends BaseDetector {
     return 1;
   }
 
-  // 根据源文件内容，计算函数定义占用的行数
-  countDefinitionLines(fileContent: any, startLine: any) {
-    return this.countDefinitionLinesInLines(fileContent.split('\n'), startLine);
-  }
-
   // 判断一行是否为有效代码行（非空行、非纯注释行）
   static isSourceLine(line: any) {
     const trimmed = line.trim();
@@ -279,14 +283,8 @@ class LizardDetector extends BaseDetector {
     return bodyNloc;
   }
 
-  // 从源文件中精确计算函数体的有效代码行数（排除定义行）
-  calculateBodyNloc(fileContent: any, startLine: any, endLine: any, defLines: any) {
-    return this.calculateBodyNlocInLines(fileContent.split('\n'), startLine, endLine, defLines);
-  }
-
   calculateMetricsFromLizard(results: any) {
     let totalFunctions = 0;
-    let totalNloc = 0;
     let totalCC = 0;
     if (!results || !Array.isArray(results.functions)) {
       throw new Error('lizard 输出缺少 functions 字段，无法统计数据');
@@ -295,10 +293,11 @@ class LizardDetector extends BaseDetector {
 
     // 按文件名分组：同一文件的函数共享一次读盘与一次按行拆分；处理完一个文件即释放其内容，
     // 避免把全仓源码常驻内存；functions 按原始顺序回填
-    const functionsByFile = new Map<string, Array<{ func: any; index: number }>>();
+    const functionsByFile = new Map<string, Array<{ entry: any; index: number }>>();
     results.functions.forEach((func: any, index: number) => {
       totalFunctions++;
-      totalCC += func.cyclomatic_complexity || 1;
+      const cc = func.cyclomatic_complexity || 1;
+      totalCC += cc;
 
       // 缺少函数位置信息时无法从源文件精确计算函数体有效代码行，
       // 不能退回 nloc-1 估算（会静默产出错误指标），直接按扫描失败处理
@@ -306,36 +305,22 @@ class LizardDetector extends BaseDetector {
         throw new Error(`lizard 输出缺少函数位置信息（${func.name || '(unknown)'}）`);
       }
 
+      const entry = {
+        name: func.name,
+        cc: cc,
+        startLine: func.start_line,
+        endLine: func.end_line,
+        filename: func.filename
+      };
       const entries = functionsByFile.get(func.filename);
       if (entries) {
-        entries.push({ func, index });
+        entries.push({ entry, index });
       } else {
-        functionsByFile.set(func.filename, [{ func, index }]);
+        functionsByFile.set(func.filename, [{ entry, index }]);
       }
     });
 
-    for (const [filename, entries] of functionsByFile) {
-      let lines: string[];
-      try {
-        lines = fs.readFileSync(filename, 'utf8').split('\n');
-      } catch (e: any) {
-        throw new Error(`lizard 读取源文件失败（${path.basename(filename)}）: ${summarizeError(e)}`);
-      }
-
-      for (const { func, index } of entries) {
-        const defLines = this.countDefinitionLinesInLines(lines, func.start_line);
-        const bodyNloc = this.calculateBodyNlocInLines(lines, func.start_line, func.end_line, defLines);
-        totalNloc += bodyNloc;
-        functions[index] = {
-          name: func.name,
-          nloc: bodyNloc,
-          cc: func.cyclomatic_complexity || 1,
-          startLine: func.start_line,
-          endLine: func.end_line,
-          filename: func.filename
-        };
-      }
-    }
+    const totalNloc = this.fillFunctionLocByFile(functionsByFile, functions);
 
     return { totalFunctions, totalNloc, totalCC, functions };
   }

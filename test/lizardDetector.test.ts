@@ -19,20 +19,20 @@ test('isSourceLine 过滤空行与注释行', () => {
   expect(LizardDetector.isSourceLine('const a = 1;')).toBe(true);
 });
 
-test('countDefinitionLines 识别 Python 冒号与 C 风格左花括号', () => {
+test('countDefinitionLinesInLines 识别 Python 冒号与 C 风格左花括号', () => {
   const detector = new LizardDetector();
-  expect(detector.countDefinitionLines('def f():\n    pass\n', 1)).toBe(1);
+  expect(detector.countDefinitionLinesInLines(['def f():', '    pass', ''], 1)).toBe(1);
   // ')' 与下一行 '{' 的分支返回签名起始到 ')' 的行数
-  expect(detector.countDefinitionLines('int f()\n{\n  return 1;\n}\n', 1)).toBe(1);
+  expect(detector.countDefinitionLinesInLines(['int f()', '{', '  return 1;', '}', ''], 1)).toBe(1);
   // 多行签名以 '{' 结束行作为定义行数
-  expect(detector.countDefinitionLines('function f(\n  a,\n  b) {\n}\n', 1)).toBe(3);
-  expect(detector.countDefinitionLines('single line', 1)).toBe(1);
+  expect(detector.countDefinitionLinesInLines(['function f(', '  a,', '  b) {', '}', ''], 1)).toBe(3);
+  expect(detector.countDefinitionLinesInLines(['single line'], 1)).toBe(1);
 });
 
-test('calculateBodyNloc 仅统计函数体有效代码行', () => {
+test('calculateBodyNlocInLines 仅统计函数体有效代码行', () => {
   const detector = new LizardDetector();
   const content = ['def f():', '    a = 1', '    # comment', '    b = 2', ''].join('\n');
-  expect(detector.calculateBodyNloc(content, 1, 4, 1)).toBe(2);
+  expect(detector.calculateBodyNlocInLines(content.split('\n'), 1, 4, 1)).toBe(2);
 });
 
 test('aggregateFileDetails 按文件聚合函数数与平均指标', () => {

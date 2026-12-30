@@ -412,6 +412,9 @@ GitCode Actions 只写上述中文概览键与下方「扫描结果链接」，�
 
 ## 依赖
 
-- **scc** — 代码行数统计（运行时按 runner 架构从插件 release 的 `scc-bins-*` 发行版下载 `scc-linux-<arch>.tar.gz`，校验同名 `.sha256` 后解压使用；后续升级 scc 只需新建对应版本 release，无需改代码；离线或自备二进制可通过环境变量 `CODE_METRICS_SCC_PATH` 指定）
+- **scc** — 代码行数统计（运行时按 runner 架构从插件 release 的 `scc-bins-*` 发行版下载 `scc-linux-<arch>.tar.gz`，校验同名 `.sha256` 后解压到进程私有临时目录使用；后续升级 scc 只需新建对应版本 release，无需改代码）
+  - 运行前提：Linux x64 / arm64 runner，需可访问 `api.gitcode.com` 与 `gitcode.com`，并预装 `curl`（用于下载 release 列表、校验文件与安装包）；下载与解压不保留共享缓存目录
+  - 版本固定：默认选择 `scc-bins-*` 中版本号最高的发行版；需要可复现时可通过环境变量 `CODE_METRICS_SCC_TAG` 指定具体 tag（如 `scc-bins-4.1.0`）
+  - 离线或自备二进制：通过环境变量 `CODE_METRICS_SCC_PATH` 指定本地 scc 可执行文件（需 scc 4.x 及以上，以支持 `--no-config`、`--no-ignore`、`--no-scc-ignore` 参数）
 - **lizard** — 计算函数数、函数代码行数与圈复杂度（Python 包，运行时自动安装）
 - **重复代码与文件重复检测** — 插件内置实现，无需额外依赖
