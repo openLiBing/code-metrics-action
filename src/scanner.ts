@@ -4,7 +4,7 @@ const DuplicationDetector = require('./detectors/DuplicationDetector');
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 import { MetricsCalculator } from './calculators/MetricsCalculator';
 // 纯类型导入：仅编译期使用，tsc / ncc 产物中都会被完全擦除
-import type { ReportMetrics } from './calculators/MetricsCalculator';
+import type { ReportMetrics, SlocResult } from './calculators/MetricsCalculator';
 import { summarizeError, redactAbsolutePaths } from './utils/errorSummary';
 const CoderepoUploader = require('./uploaders/CoderepoUploader');
 const ConfigLoader = require('./config/loader');
@@ -113,7 +113,7 @@ class MetricsScanner {
       path.isAbsolute(src) ? src : path.resolve(this.workingDir, src)
     );
 
-    let slocResult = {};
+    let slocResult: SlocResult = {};
     let lizardResult = {};
     let duplicationResult = {};
     const status = 0;
@@ -128,7 +128,12 @@ class MetricsScanner {
 
       if (this.config.detectors?.lizard?.enabled !== false) {
         this.logger.info('Running lizard detector (function complexity)...');
-        lizardResult = await this.lizardDetector.detect(resolvedSources);
+        // 把 scc 已统计的仓库规模传给 lizard，用于按规模动态计算扫描超时
+        const slocFileDetails = Array.isArray(slocResult.fileDetails) ? slocResult.fileDetails : [];
+        lizardResult = await this.lizardDetector.detect(resolvedSources, {
+          fileCount: slocFileDetails.length,
+          codeLines: slocResult.codeScale
+        });
       }
 
       if (this.config.detectors?.duplication?.enabled !== false) {

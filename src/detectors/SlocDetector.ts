@@ -1,52 +1,11 @@
-const { execSync, execFileSync } = require('child_process');
+const { execFileSync } = require('child_process');
 const path = require('path');
-const fs = require('fs');
 const BaseDetector = require('./BaseDetector');
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 import { FileCollector } from '../utils/fileCollector';
 import { summarizeError } from '../utils/errorSummary';
-
-// scc 二进制文件路径：依次探测多个候选位置，全部失败时返回 null（调用方按扫描失败抛错）
-function getSccPath() {
-  // 兼容两种运行形态（typeof 探测未声明变量不抛错）：
-  // - ncc bundle：用 ncc 注入的 __nccwpck_require__.ab（bundle 根 = dist/）定位内置 bin
-  // - 源码结构：无 __nccwpck_require__ 全局，__dirname 即 src/detectors
-  const bundleRoot = (typeof __nccwpck_require__ !== 'undefined')
-    ? __nccwpck_require__.ab
-    : null;
-  // 候选顺序：
-  // 1. bundle 根 + bin/（标准 ncc 打包形态，asset 随目录分发）
-  // 2. bundle 根根目录平铺（部分平台分发时把 asset 平铺到 dist/ 根）
-  // 3. 源码结构：__dirname=src/detectors，上溯一层为 src/（即 src/bin/scc）
-  const candidates: any[] = [];
-  if (bundleRoot) {
-    candidates.push(path.join(bundleRoot, 'bin', 'scc'));
-    candidates.push(path.join(bundleRoot, 'scc'));
-  }
-  candidates.push(path.join(__dirname, 'bin', 'scc'));
-  candidates.push(path.join(__dirname, '..', 'bin', 'scc'));
-  candidates.push(path.join(__dirname, 'scc'));
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) {
-      // zip 打包 / git clone 解压后可能丢失可执行权限位，运行时强制赋予 0o755，保证可执行
-      try {
-        fs.chmodSync(candidate, 0o755);
-      } catch (e: any) {
-        console.warn(`[WARN] 无法设置 scc 可执行权限: ${e.message}`);
-      }
-      return candidate;
-    }
-  }
-  // PATH 探测：确认 runner 环境本身安装了 scc 才使用裸命令名，
-  // 避免执行注定失败的命令产生误导性报错
-  try {
-    execSync('command -v scc', { stdio: 'ignore' });
-    return 'scc';
-  } catch {
-    console.warn('[WARN] 未找到可用的 scc（内置 bin 与 PATH 均无）');
-    return null;
-  }
-}
+import { SCC_COMMON_ARGS } from '../utils/sccArgs';
+import { resolveSccBinary } from '../utils/sccBinary';
 
 class SlocDetector extends BaseDetector {
   allowedExtensions: string[];
@@ -55,7 +14,7 @@ class SlocDetector extends BaseDetector {
   constructor(config: any = {}) {
     super(config);
     this.allowedExtensions = config.allowedExtensions || [];
-    this.sccPath = getSccPath();
+    this.sccPath = config.sccPath || process.env.CODE_METRICS_SCC_PATH || null;
   }
 
   async detect(source: any) {
@@ -64,11 +23,10 @@ class SlocDetector extends BaseDetector {
 
     const sccArgs = this.buildSccArgs(sources, excludeDirs);
 
-    if (!this.sccPath) {
-      throw new Error('scc 扫描失败: 未找到可用的 scc 可执行文件（内置 bin 与 PATH 均无）');
-    }
-
     try {
+      if (!this.sccPath) {
+        this.sccPath = resolveSccBinary();
+      }
       const result = this.runScc(sccArgs, sources);
       return result;
     } catch (error: any) {
@@ -78,9 +36,8 @@ class SlocDetector extends BaseDetector {
 
   // 构建 scc 命令行参数
   buildSccArgs(sources: any, excludeDirs: any) {
-    // --by-file 输出逐文件数据；--no-gitignore 让 scc 不按 .gitignore 跳过文件，
-    // 与插件全量扫描 / 其他扫描工具口径一致（scc 默认遵循 .gitignore）
-    const args = ['-f', 'json', '--no-cocomo', '--no-size', '--by-file', '--no-gitignore'];
+    // 公共参数（--no-gitignore / --no-config 等）集中在 utils/sccArgs.ts，与重复率统计共用
+    const args = [...SCC_COMMON_ARGS];
 
     // 不再向 scc 传 --exclude-dir：scc 自身的排除规则不支持 ** 等 glob 通配符，
     // 无法与 FileCollector 的 exclude-dirs 语义对齐。改为扫描全量后，在 runScc 里

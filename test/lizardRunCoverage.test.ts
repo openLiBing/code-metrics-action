@@ -13,6 +13,7 @@ jestRef.mock('child_process', () => ({
 
 const childProcess = require('child_process');
 const LizardDetector = require('../src/detectors/LizardDetector');
+const { MIN_LIZARD_TIMEOUT_MS } = require('../src/utils/scanTimeout');
 
 let tmpDir: string;
 
@@ -42,7 +43,7 @@ test('runLizard 在输出非 JSON 文本时走文本解析并返回结果', () =
   }) as never);
 
   const detector = new LizardDetector({});
-  const result = detector.runLizard([sourceFile]);
+  const result = detector.runLizard([sourceFile], MIN_LIZARD_TIMEOUT_MS);
 
   expect(result.totalFunctions).toBe(0);
   expect(result.totalNloc).toBe(0);
@@ -66,7 +67,7 @@ test('runLizard 在清理临时文件与隔离目录均失败时告警不掩盖�
 
   const detector = new LizardDetector({});
 
-  expect(() => detector.runLizard([sourceFile])).toThrow(/No module named lizard/);
+  expect(() => detector.runLizard([sourceFile], MIN_LIZARD_TIMEOUT_MS)).toThrow(/No module named lizard/);
   expect(warn).toHaveBeenCalledWith(expect.stringContaining('Failed to remove lizard input file'));
   expect(warn).toHaveBeenCalledWith(expect.stringContaining('Failed to remove lizard run directory'));
 });

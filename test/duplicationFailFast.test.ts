@@ -137,6 +137,9 @@ test('countDuplicatedLinesWithScc 兼容 Windows 反斜杠 fileContents key 查�
     );
     expect(result.get('a.js')).toBe(1);
     expect(capturedArgs).toContain('--no-gitignore');
+    expect(capturedArgs).toContain('--no-ignore');
+    expect(capturedArgs).toContain('--no-scc-ignore');
+    expect(capturedArgs).toContain('--no-config');
   } finally {
     DuplicationDetector.getSccBinPath = original;
   }
