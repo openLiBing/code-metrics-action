@@ -136,6 +136,21 @@ class LizardDetector extends BaseDetector {
     }
   }
 
+  // 把函数条目登记到按文件分组的结果中（parseTextOutput 与 calculateMetricsFromLizard 共用）
+  addFunctionToFileMap(
+    functionsByFile: Map<string, Array<{ entry: any; index: number }>>,
+    filename: string,
+    entry: any,
+    index: number
+  ) {
+    const entries = functionsByFile.get(filename);
+    if (entries) {
+      entries.push({ entry, index });
+    } else {
+      functionsByFile.set(filename, [{ entry, index }]);
+    }
+  }
+
   parseTextOutput(content: any) {
     let totalFunctions = 0;
     let totalCC = 0;
@@ -175,12 +190,7 @@ class LizardDetector extends BaseDetector {
           filename: filePath
         };
         functions.push(entry);
-        const entries = functionsByFile.get(filePath);
-        if (entries) {
-          entries.push({ entry, index });
-        } else {
-          functionsByFile.set(filePath, [{ entry, index }]);
-        }
+        this.addFunctionToFileMap(functionsByFile, filePath, entry, index);
       }
     }
 
@@ -312,12 +322,7 @@ class LizardDetector extends BaseDetector {
         endLine: func.end_line,
         filename: func.filename
       };
-      const entries = functionsByFile.get(func.filename);
-      if (entries) {
-        entries.push({ entry, index });
-      } else {
-        functionsByFile.set(func.filename, [{ entry, index }]);
-      }
+      this.addFunctionToFileMap(functionsByFile, func.filename, entry, index);
     });
 
     const totalNloc = this.fillFunctionLocByFile(functionsByFile, functions);

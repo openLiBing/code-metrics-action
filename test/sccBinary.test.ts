@@ -132,6 +132,8 @@ test('validateSccUrl 仅接受 gitcode 域名下的 https 地址', () => {
   expect(sccBinary.validateSccUrl(`${RELEASE_BASE}/${TAG}/${AMD_ASSET}`))
     .toBe(`${RELEASE_BASE}/${TAG}/${AMD_ASSET}`);
   expect(sccBinary.validateSccUrl('https://api.gitcode.com/api/v5/x')).toBe('https://api.gitcode.com/api/v5/x');
+  expect(sccBinary.validateSccUrl('https://file-cdn.gitcode.com/10565146/releases/x.zip'))
+    .toBe('https://file-cdn.gitcode.com/10565146/releases/x.zip');
   expect(() => sccBinary.validateSccUrl('not-a-url')).toThrow('scc 下载地址格式无效');
   expect(() => sccBinary.validateSccUrl('http://gitcode.com/x')).toThrow('scc 下载地址不受信任');
   expect(() => sccBinary.validateSccUrl('https://evil.example/x')).toThrow('scc 下载地址不受信任');
@@ -208,8 +210,29 @@ test('extractSccFromTarGz 拒绝校验环损坏、条目超限、数据截断与
   }
 });
 
-test('resolveSccBinary 优先返回 CODE_METRICS_SCC_PATH 指定的本地路径', () => {
-  expect(sccBinary.resolveSccBinary({ env: { CODE_METRICS_SCC_PATH: '/custom/scc' } })).toBe('/custom/scc');
+test('resolveSccBinary 校验 CODE_METRICS_SCC_PATH 存在、为文件且可执行', () => {
+  const tmp = newTemp('scc-override-');
+  try {
+    const missing = path.join(tmp, 'missing-scc');
+    expect(() => sccBinary.resolveSccBinary({ env: { CODE_METRICS_SCC_PATH: missing }, platform: 'linux' }))
+      .toThrow('CODE_METRICS_SCC_PATH 指向的 scc 不存在');
+    expect(() => sccBinary.resolveSccBinary({ env: { CODE_METRICS_SCC_PATH: tmp }, platform: 'linux' }))
+      .toThrow('CODE_METRICS_SCC_PATH 指向的不是文件');
+
+    const executable = path.join(tmp, 'scc');
+    fs.writeFileSync(executable, '#!/bin/sh\n');
+    fs.chmodSync(executable, 0o755);
+    expect(sccBinary.resolveSccBinary({ env: { CODE_METRICS_SCC_PATH: executable } })).toBe(executable);
+
+    const notExecutable = path.join(tmp, 'scc-noexec');
+    fs.writeFileSync(notExecutable, '#!/bin/sh\n');
+    fs.chmodSync(notExecutable, 0o644);
+    expect(() => sccBinary.resolveSccBinary({
+      env: { CODE_METRICS_SCC_PATH: notExecutable }, platform: 'linux'
+    })).toThrow('CODE_METRICS_SCC_PATH 指向的 scc 不可执行');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test('resolveSccBinary 下载、校验并解压在私有目录，进程内命中缓存', () => {
@@ -249,6 +272,43 @@ test('resolveSccBinary 下载、校验并解压在私有目录，进程内命中
     expect(fs.readFileSync(refreshed, 'utf8')).toBe('scc-binary');
     expect(fetchText).toHaveBeenCalledTimes(4);
     expect(fetchFile).toHaveBeenCalledTimes(2);
+
+    // 退出清理会删除成功路径创建的私有目录并清空进程内缓存
+    sccBinary.cleanupResolvedSccDirs();
+    expect(fs.existsSync(path.dirname(refreshed))).toBe(false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('resolveSccBinary 分页拉取发行版列表（第一页满 100 条时继续取下一页）', () => {
+  const tmp = newTemp('scc-pages-');
+  try {
+    const archive = buildArchive();
+    const sha = crypto.createHash('sha256').update(archive).digest('hex');
+    const page1 = Array.from({ length: 100 }, (_v, i) => ({ tag_name: `v1.0.${i}`, assets: [] }));
+    const fetchText = jestRef.fn((url: string) => {
+      if (url === sccBinary.SCC_RELEASES_API) return JSON.stringify(page1);
+      if (url === `${sccBinary.SCC_RELEASES_API}&page=2`) {
+        return JSON.stringify([releaseObj(AMD_ASSET, 'scc-bins-4.2.0')]);
+      }
+      if (url.endsWith('.sha256')) return `${sha}  ${AMD_ASSET}\n`;
+      throw new Error(`unexpected url: ${url}`);
+    });
+    const fetchFile = jestRef.fn((_url: string, destPath: string) => fs.writeFileSync(destPath, archive));
+    const log = jestRef.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const result = sccBinary.resolveSccBinary({
+        env: {}, platform: 'linux', arch: 'x64', tmpRoot: tmp,
+        downloadText: fetchText, downloadFile: fetchFile
+      });
+      expect(fs.readFileSync(result, 'utf8')).toBe('scc-binary');
+      expect(fetchText).toHaveBeenCalledWith(`${sccBinary.SCC_RELEASES_API}&page=2`);
+      expect(log).toHaveBeenCalledWith(expect.stringContaining('scc-bins-4.2.0'));
+    } finally {
+      log.mockRestore();
+      sccBinary.cleanupResolvedSccDirs();
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -289,6 +349,9 @@ test('resolveSccBinary 覆盖发行版列表异常、无可选发行版与 tag �
     expect(() => sccBinary.resolveSccBinary({
       ...base, downloadText: () => 'not-json', downloadFile: jestRef.fn()
     })).toThrow('scc 发行版列表解析失败');
+    expect(() => sccBinary.resolveSccBinary({
+      ...base, downloadText: () => '{"message":"not an array"}', downloadFile: jestRef.fn()
+    })).toThrow('scc 发行版列表格式异常：期望数组');
     expect(() => sccBinary.resolveSccBinary({
       ...base, downloadText: () => '[]', downloadFile: jestRef.fn()
     })).toThrow('scc 发布包未就绪：未找到包含');
@@ -343,15 +406,19 @@ test('resolveSccBinary 默认使用 curl 下载文本与安装包，参数受控
     const archive = buildArchive();
     const sha = crypto.createHash('sha256').update(archive).digest('hex');
     jestRef.mocked(childProcess.execFileSync).mockImplementation((_cmd: string, args: any[]) => {
-      const outputIndex = args.indexOf('-o');
-      if (outputIndex >= 0) {
-        fs.writeFileSync(args[outputIndex + 1], archive);
-        return Buffer.alloc(0);
-      }
       const url = args[args.length - 1];
-      if (url === sccBinary.SCC_RELEASES_API) return JSON.stringify([releaseObj(AMD_ASSET)]);
-      if (url.endsWith('.sha256')) return `${sha}  ${AMD_ASSET}\n`;
-      throw new Error(`unexpected url: ${url}`);
+      const outputIndex = args.indexOf('-o');
+      const bodyPath = outputIndex >= 0 ? args[outputIndex + 1] : '';
+      if (url === sccBinary.SCC_RELEASES_API) {
+        fs.writeFileSync(bodyPath, JSON.stringify([releaseObj(AMD_ASSET)]));
+      } else if (url.endsWith('.sha256')) {
+        fs.writeFileSync(bodyPath, `${sha}  ${AMD_ASSET}\n`);
+      } else if (url.endsWith(AMD_ASSET)) {
+        fs.writeFileSync(bodyPath, archive);
+      } else {
+        throw new Error(`unexpected url: ${url}`);
+      }
+      return url;
     });
     const result = sccBinary.resolveSccBinary({ env: {}, platform: 'linux', arch: 'x64', tmpRoot: tmp });
     expect(fs.readFileSync(result, 'utf8')).toBe('scc-binary');
@@ -362,7 +429,63 @@ test('resolveSccBinary 默认使用 curl 下载文本与安装包，参数受控
       expect(args).toContain('--');
       expect(args).toContain('--proto');
       expect(args).toContain('--proto-redir');
+      expect(args).toContain('--max-redirs');
+      const retryMaxTime = args[args.indexOf('--retry-max-time') + 1];
+      expect(retryMaxTime).toBe(args[args.indexOf('--max-time') + 1]);
     }
+    sccBinary.cleanupResolvedSccDirs();
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('resolveSccBinary 在 curl 实际落点重定向到白名单外主机时拒绝', () => {
+  const tmp = newTemp('scc-redirect-');
+  try {
+    jestRef.mocked(childProcess.execFileSync).mockImplementation((_cmd: string, args: any[]) => {
+      const url = args[args.length - 1];
+      const bodyPath = args[args.indexOf('-o') + 1];
+      if (url === sccBinary.SCC_RELEASES_API) {
+        fs.writeFileSync(bodyPath, JSON.stringify([releaseObj(AMD_ASSET)]));
+        return url;
+      }
+      return 'https://evil.example/redirected';
+    });
+    expect(() => sccBinary.resolveSccBinary({
+      env: {}, platform: 'linux', arch: 'x64', tmpRoot: tmp
+    })).toThrow('scc 下载地址不受信任');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('resolveSccBinary 在下载校验文件或安装包失败时补充阶段与处置指引', () => {
+  const tmp = newTemp('scc-stage-');
+  try {
+    const base = { env: {}, platform: 'linux', arch: 'x64', tmpRoot: tmp };
+    expect(() => sccBinary.resolveSccBinary({
+      ...base,
+      downloadText: (url: string) => {
+        if (url === sccBinary.SCC_RELEASES_API) return JSON.stringify([releaseObj(AMD_ASSET)]);
+        throw new Error('curl timeout');
+      },
+      downloadFile: jestRef.fn()
+    })).toThrow('下载 scc 校验文件失败');
+    expect(() => sccBinary.resolveSccBinary({
+      ...base,
+      downloadText: (url: string) => (url === sccBinary.SCC_RELEASES_API
+        ? JSON.stringify([releaseObj(AMD_ASSET)])
+        : `${'0'.repeat(64)}  ${AMD_ASSET}`),
+      downloadFile: () => { throw new Error('curl exit 28'); }
+    })).toThrow('下载 scc 安装包失败');
+    expect(() => sccBinary.resolveSccBinary({
+      ...base,
+      downloadText: (url: string) => {
+        if (url === sccBinary.SCC_RELEASES_API) return JSON.stringify([releaseObj(AMD_ASSET)]);
+        throw new Error('curl timeout');
+      },
+      downloadFile: jestRef.fn()
+    })).toThrow('请检查 runner 网络/代理');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

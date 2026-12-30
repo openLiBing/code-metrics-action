@@ -66,21 +66,6 @@ test('detect 跳过二进制文件，不因缺少源代码行映射而失败', a
   }
 });
 
-test('countDuplicatedLinesWithScc 缺少 scc 可执行文件时抛错', () => {
-  const detector = new DuplicationDetector({});
-  const original = DuplicationDetector.getSccBinPath;
-  DuplicationDetector.getSccBinPath = () => null;
-  try {
-    expect(() => detector.countDuplicatedLinesWithScc(
-      new Map([['/repo/a.js', new Set([1])]]),
-      new Map([['/repo/a.js', 'const a = 1;']]),
-      ['/repo']
-    )).toThrow('duplication 缺少可用的 scc 可执行文件');
-  } finally {
-    DuplicationDetector.getSccBinPath = original;
-  }
-});
-
 test('countDuplicatedLinesWithScc 缺少文件内容时抛错', () => {
   const detector = new DuplicationDetector({});
   const original = DuplicationDetector.getSccBinPath;

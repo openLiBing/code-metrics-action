@@ -21,11 +21,13 @@ jestRef.mock('../src/utils/sccBinary', () => ({
   resolveSccBinary: jestRef.fn()
 }));
 
+const childProcess = require('child_process');
 const SlocDetector = require('../src/detectors/SlocDetector');
 const sccBinary = require('../src/utils/sccBinary');
 
 afterEach(() => {
   jestRef.mocked(sccBinary.resolveSccBinary).mockReset();
+  jestRef.mocked(childProcess.execFileSync).mockReset();
 });
 
 test('isFilePath 区分文件路径与语言汇总行', () => {

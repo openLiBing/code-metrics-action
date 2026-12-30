@@ -304,10 +304,6 @@ class DuplicationDetector extends BaseDetector {
     const os = require('os');
     const { execFileSync } = require('child_process');
     const sccPath = DuplicationDetector.getSccBinPath();
-    // 无法获取可用 scc（发布包下载/校验失败或平台不支持）：重复行统计失败，直接抛出
-    if (!sccPath) {
-      throw new Error('duplication 缺少可用的 scc 可执行文件');
-    }
     // 临时镜像目录：mkdtemp 防并发冲突，finally 统一清理
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dup-scc-'));
     try {
@@ -364,7 +360,7 @@ class DuplicationDetector extends BaseDetector {
    * 获取 scc 二进制路径：通过 utils/sccBinary 按 runner 架构从 release 发行版
    * （scc-bins-*）下载、校验、解压；保证重复率分子分母使用同一个 scc。
    *
-   * @returns {string|null} scc 可执行路径；获取失败返回 null（调用方按扫描失败抛错）
+   * @returns {string} scc 可执行路径；获取失败抛出 Error（按扫描失败处理）
    */
   static getSccBinPath() {
     try {
