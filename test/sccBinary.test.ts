@@ -434,14 +434,18 @@ test('resolveSccBinary 在 curl 实际落点重定向到非白名单主机（含
   }
 });
 
-test('resolveSccBinary 在错误对象 status 为 404 时识别为直链缺失，但不凭子进程退出码 code=404 误判', () => {
+test('resolveSccBinary 识别 curl/HTTP 404 文本，但不凭子进程退出码 code/status 字段误判', () => {
   const tmp = newTemp('scc-code-404-');
   try {
     const base = { env: {}, platform: 'linux', arch: 'x64', tmpRoot: tmp };
     expect(() => sccBinary.resolveSccBinary({
       ...base,
-      downloadText: () => { throw Object.assign(new Error('HTTP Not Found'), { status: 404 }); }
+      downloadText: () => { throw Object.assign(new Error('HTTP 404 Not Found'), { status: 404, code: 22 }); }
     })).toThrow(/HTTP 404.*CODE_METRICS_SCC_TAG/);
+    expect(() => sccBinary.resolveSccBinary({
+      ...base,
+      downloadText: () => { throw Object.assign(new Error('child process failed'), { status: 404 }); }
+    })).toThrow('请检查 runner 网络/代理');
     assertTempClean(tmp);
 
     expect(() => sccBinary.resolveSccBinary({
@@ -526,6 +530,13 @@ test('resolveSccBinary 404 识别与摘要：stderr 补充/Buffer/去重/HTTP �
     expect(noisy).not.toContain('pwd123');
     expect(noisy).not.toContain('z'.repeat(600));
     expect(noisy.length).toBeLessThan(800);
+
+    // 7) 非标准 Error 抛出值与 stderr 非字符串对象：走 errorText / String 回退且不抛未包装异常
+    const plainString = runWith('plain string failure');
+    expect(plainString).toContain('plain string failure');
+    expect(plainString).toContain('请检查 runner 网络/代理');
+    const objStderr = runWith({ stderr: { toString: () => 'ECONNRESET custom stderr detail' } });
+    expect(objStderr).toContain('ECONNRESET custom stderr detail');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

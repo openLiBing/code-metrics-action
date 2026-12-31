@@ -61827,7 +61827,7 @@ exports.resolveSccBinary = exports.extractSccFromTarGz = exports.parseSha256 = e
  * 运行时按 runner 架构从指定 tag（默认 scc-bins-v1）的插件 release 直链下载 scc 二进制发行版。
  * 资产约定：scc-linux-<arch>.tar.gz + 同名 .sha256；不调用 GitCode 发行版 API，
  * 默认使用 tag scc-bins-v1；使用方切换版本可通过 CODE_METRICS_SCC_TAG 指定目标 release tag（无需改代码），
- * 插件默认版本升级则更新 DEFAULT_SCC_RELEASE_TAG 或原地更新该 tag 下的 scc 资产。
+ * 插件默认版本升级须新建 release tag 并更新 DEFAULT_SCC_RELEASE_TAG（禁止原地覆盖旧 tag 下的 scc 资产，避免统计口径静默漂移）。
  * 下载、校验、解压均在进程私有临时目录完成，失败清理，避免共享目录预置与并发竞态。
  */
 const crypto = __importStar(__nccwpck_require__(6982));
@@ -61908,7 +61908,7 @@ function resolveSccReleaseTag(env) {
     if (tag.length > MAX_SCC_RELEASE_TAG_LENGTH ||
         !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(tag) ||
         tag.includes('..')) {
-        throw new Error(`CODE_METRICS_SCC_TAG 格式非法: ${tag}（须以字母数字开头，仅含字母数字、.、_、-，不含连续点且不超过 ${MAX_SCC_RELEASE_TAG_LENGTH} 字符）`);
+        throw new Error(`CODE_METRICS_SCC_TAG 格式非法: ${(0, errorSummary_1.summarizeError)(tag, 200)}（须以字母数字开头，仅含字母数字、.、_、-，不含连续点且不超过 ${MAX_SCC_RELEASE_TAG_LENGTH} 字符）`);
     }
     return tag;
 }
@@ -62037,16 +62037,12 @@ function curlErrorSummary(error) {
     return (0, errorSummary_1.summarizeError)(`${msg}\n${decodeStderr(error)}`);
 }
 // 识别 HTTP 404（curl --fail 对 404 退出码为 22，错误文本含 404 状态），用于区分 tag/资产缺失与网络故障。
-// 子进程 error.code 是退出码或 ENOENT 等系统码而非 HTTP 状态，不作为 404 依据；
+// 子进程 error.code 与 error.status 是退出码或 ENOENT 等系统码而非 HTTP 状态，不作为 404 依据；
 // 非英文 locale 只匹配 curl 自身 "curl: (22)" 错误行，避免命令回显 URL 含 404 词元或时间戳误命中。
 function isHttpNotFoundError(error) {
-    const err = (error && typeof error === 'object') ? error : {};
-    if (err.status === 404) {
-        return true;
-    }
     const summary = curlErrorSummary(error);
     if (/returned error:\s*404\b/i.test(summary)
-        || /\bHTTP\/\d(?:\.\d)?\s+404\b/.test(summary)
+        || /\bHTTP(?:\/\d(?:\.\d)?)?\s+404\b/i.test(summary)
         || /\bstatus(?:\s*code)?\s*[:=]?\s*404\b/i.test(summary)) {
         return true;
     }

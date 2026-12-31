@@ -421,7 +421,7 @@ GitCode Actions 只写上述中文概览键与下方「扫描结果链接」，�
 - **scc** — 文件集识别与代码行数统计（所有代码量指标的唯一口径，运行时按 runner 架构从插件 release 直链下载 `scc-linux-<arch>.tar.gz`，校验同名 `.sha256` 后解压到进程私有临时目录使用）
   - 下载地址：`https://gitcode.com/openlibing/code-metrics-action/releases/download/<tag>/scc-linux-<arch>.tar.gz`（及同名 `.sha256`），只请求 `gitcode.com` 直链下载页（跟随 302 到 `file-cdn.gitcode.com`），**不调用 `api.gitcode.com` 发行版列表等 API**，避免触发 GitCode API 限流；跟随重定向后也会复核落点域名白名单
   - 版本选择：默认使用 release tag `scc-bins-v1`（对应 scc 4.1.0）；需要切换 scc 版本时通过环境变量 `CODE_METRICS_SCC_TAG` 指定已上传上述资产的 release tag（仅允许字母数字开头，含字母数字、`.`、`_`、`-`，不含连续点且不超过 100 字符），实际使用的 tag 与下载地址会输出到运行日志
-  - 从 1.1.x 升级注意：1.1.x 默认自动选取最新含 scc 资产的 release，1.2.0 起为消除发行版列表 API 限流改为默认固定 tag `scc-bins-v1`；若需沿用其它 scc 版本请显式设置 `CODE_METRICS_SCC_TAG`（不要原地覆盖 `scc-bins-v1` 资产，以免同一 tag 下统计口径静默变化）
+  - 从 1.1.x 升级注意：1.1.x 默认自动选取最新含 scc 资产的 release，1.2.0 起为消除发行版列表 API 限流改为默认固定 tag `scc-bins-v1`；若需沿用其它 scc 版本请显式设置 `CODE_METRICS_SCC_TAG`（不要原地覆盖 `scc-bins-v1` 资产，以免同一 tag 下统计口径静默变化）；1.2.0 起 `CODE_METRICS_SCC_TAG` 新增格式校验（不再接受含 `/`、空格或非 ASCII 字符的 tag），升级前请确认自定义 tag 符合上述格式
   - 离线或自备二进制：通过环境变量 `CODE_METRICS_SCC_PATH` 指定本地 scc 可执行文件（需 scc 4.x 及以上，以支持 `--no-config`、`--no-ignore`、`--no-scc-ignore` 参数）
 - **lizard** — 识别函数、函数起止行与圈复杂度（Python 包，运行时自动安装）；函数代码行由函数体切片交给 scc 计数
 - **重复代码与文件重复检测** — 插件内置实现，无需额外依赖

@@ -20,4 +20,5 @@ jobs:
 
       # 插件使用 OIDC 联邦认证上传（无需凭证），permissions: id-token: write 已声明
       - name: code-metrics-scan
+        # 临时引用 v1.1.1（远端 v1.1.2 tag 已删除，避免悬空引用失败）：待 v1.2.0 tag 发布后升回 @v1.2.0
         uses: openlibing/code-metrics-action@v1.1.1
