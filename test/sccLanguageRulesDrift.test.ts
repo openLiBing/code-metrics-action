@@ -17,7 +17,7 @@ const {
 } = require('../src/utils/sccLanguageRules');
 const { SCC_COMMON_ARGS } = require('../src/utils/sccArgs');
 
-// 与 scc-bins-* 发行版（运行时经 sccBinary 下载）声明的版本保持一致
+// 与 scc 二进制发行版（运行时经 sccBinary 下载）声明的版本保持一致
 const SCC_EXPECTED_VERSION = '4.1.0';
 const sccBin = process.env.SCC_REAL_BIN || process.env.CODE_METRICS_SCC_PATH || '';
 
@@ -44,7 +44,7 @@ const describeIfRunnable = available ? describe : describe.skip;
 describeIfRunnable('scc 语言规则表与真实 scc 一致（漂移检测）', () => {
   test(`scc 版本与规则表声明一致（${SCC_EXPECTED_VERSION}）`, () => {
     const version = childProcess.execFileSync(sccBin, ['--version'], { encoding: 'utf8' }).trim();
-    // 与 scc-bins-* 发行版声明的版本做完整相等比较（14.1.0 不等于 4.1.0）
+    // 与 scc 二进制发行版声明的版本做完整相等比较（14.1.0 不等于 4.1.0）
     expect(version.replace(/^scc version\s*/i, '').trim()).toBe(SCC_EXPECTED_VERSION);
   });
 

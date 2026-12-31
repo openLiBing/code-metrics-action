@@ -333,14 +333,14 @@ test('detect 的重复行 scc 复核失败时整个扫描失败', async () => {
 
 test('countDuplicatedLinesWithScc 无法获取 scc 可执行文件时保留根因抛错', () => {
   jestRef.mocked(sccBinary.resolveSccBinary).mockImplementation(() => {
-    throw new Error('scc 发布包未就绪：未找到 scc-bins-* 发行版');
+    throw new Error('scc 发布包未就绪：未找到包含 scc-linux-amd64.tar.gz 与校验文件的发行版');
   });
   const detector = new DuplicationDetector({});
   expect(() => detector.countDuplicatedLinesWithScc(
     new Map([['/repo/a.js', new Set([1])]]),
     new Map([['/repo/a.js', 'const a = 1;']]),
     toRel
-  )).toThrow('duplication 获取 scc 可执行文件失败: scc 发布包未就绪：未找到 scc-bins-* 发行版');
+  )).toThrow('duplication 获取 scc 可执行文件失败: scc 发布包未就绪：未找到包含 scc-linux-amd64.tar.gz 与校验文件的发行版');
 });
 
 test('countDuplicatedLinesWithScc 缺少文件内容时抛错', () => {

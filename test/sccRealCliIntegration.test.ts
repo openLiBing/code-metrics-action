@@ -21,6 +21,11 @@ jestRef.setTimeout(30000);
 const actualChildProcess: any = jestRef.requireActual('child_process');
 const realScc = process.env.SCC_REAL_BIN || process.env.CODE_METRICS_SCC_PATH || '';
 const realPython = process.env.SCC_REAL_PYTHON || '';
+// 真实 CLI 集成测试仅验证扫描逻辑与 scc/lizard 的交互，不经过仅 Linux 生效的 scc 下载解析
+jestRef.mock('../src/utils/sccBinary', () => ({
+  ...jestRef.requireActual('../src/utils/sccBinary'),
+  resolveSccBinary: () => realScc
+}));
 
 // 插件固定调用 scc 与 python3；本机验证时把这两个命令重定向到可执行的真实二进制，其余原样透传
 jestRef.mock('child_process', () => {

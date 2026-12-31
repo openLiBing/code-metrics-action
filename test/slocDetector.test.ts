@@ -169,7 +169,7 @@ test('detect 在 scc 路径缺失且解析失败时抛错（不再回退本地�
   try {
     fs.writeFileSync(path.join(dir, 'a.js'), 'const a = 1;\n');
     jestRef.mocked(sccBinary.resolveSccBinary).mockImplementation(() => {
-      throw new Error('scc 发布包未就绪：未找到 scc-bins-* 发行版');
+      throw new Error('scc 发布包未就绪：未找到包含 scc-linux-amd64.tar.gz 与校验文件的发行版');
     });
     const detector = new SlocDetector({});
     detector.sccPath = null;

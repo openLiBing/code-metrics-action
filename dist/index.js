@@ -61824,8 +61824,9 @@ var __importStar = (this && this.__importStar) || function (mod) {
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.resolveSccBinary = exports.extractSccFromTarGz = exports.parseSha256 = exports.findAttachAssetUrl = exports.validateSccUrl = exports.findSccReleaseByTag = exports.selectLatestSccRelease = exports.selectSccPlatform = exports.assertSccOverrideMode = exports.cleanupResolvedSccDirs = exports.SCC_RELEASES_API = void 0;
 /**
- * 运行时按 runner 架构从插件 release 的 scc-bins-* 发行版获取 scc 可执行文件。
- * 资产约定：scc-linux-<arch>.tar.gz + 同名 .sha256；新 scc 版本只需新建 release，无需改代码。
+ * 运行时按 runner 架构从插件 release 的 scc 二进制发行版获取 scc 可执行文件。
+ * 资产约定：scc-linux-<arch>.tar.gz + 同名 .sha256；发行版只按资产识别，不校验 release 标题/tag 格式，
+ * 新 scc 版本只需新建含上述资产的 release，无需改代码。
  * 下载、校验、解压均在进程私有临时目录完成，失败清理，避免共享目录预置与并发竞态。
  */
 const crypto = __importStar(__nccwpck_require__(6982));
@@ -61839,7 +61840,6 @@ const SCC_RELEASES_API_BASE = 'https://api.gitcode.com/api/v5/repos/openlibing/c
 exports.SCC_RELEASES_API = `${SCC_RELEASES_API_BASE}?per_page=100`;
 const RELEASE_PAGE_SIZE = 100;
 const MAX_RELEASE_PAGES = 10;
-const SCC_TAG_RE = /^scc-bins-(\d+(?:\.\d+){0,3})$/;
 const ALLOWED_DOWNLOAD_HOSTS = new Set(['gitcode.com', 'api.gitcode.com', 'file-cdn.gitcode.com']);
 const DOWNLOAD_TEXT_MAX_TIME = 60;
 const DOWNLOAD_FILE_MAX_TIME = 600;
@@ -61903,21 +61903,6 @@ function selectSccPlatform(platform = process.platform, arch = process.arch) {
     throw new Error(`不支持的 CPU 架构 ${arch}：scc 发布包仅支持 x64/arm64，可通过 CODE_METRICS_SCC_PATH 指定本地 scc`);
 }
 exports.selectSccPlatform = selectSccPlatform;
-function parseTagVersion(tag) {
-    const match = SCC_TAG_RE.exec(tag);
-    if (!match)
-        return null;
-    return match[1].split('.').map((part) => Number(part));
-}
-function compareVersions(a, b) {
-    const length = Math.max(a.length, b.length);
-    for (let i = 0; i < length; i++) {
-        const diff = (a[i] || 0) - (b[i] || 0);
-        if (diff !== 0)
-            return diff;
-    }
-    return 0;
-}
 function hasAsset(release, name) {
     const assets = Array.isArray(release && release.assets) ? release.assets : [];
     return assets.some((asset) => asset && asset.name === name);
@@ -61929,30 +61914,19 @@ function selectLatestSccRelease(releases, assetName) {
     if (!Array.isArray(releases)) {
         throw new Error('scc 发行版列表格式异常：期望数组');
     }
-    let latest = null;
-    let latestVersion = null;
     for (const release of releases) {
         if (!release || typeof release.tag_name !== 'string')
             continue;
         if (release.draft === true || release.prerelease === true)
             continue;
-        const version = parseTagVersion(release.tag_name);
-        if (!version)
-            continue;
         if (assetName && !hasRequiredAssets(release, assetName))
             continue;
-        if (!latestVersion || compareVersions(version, latestVersion) > 0) {
-            latest = release;
-            latestVersion = version;
-        }
+        return release;
     }
-    return latest;
+    return null;
 }
 exports.selectLatestSccRelease = selectLatestSccRelease;
 function findSccReleaseByTag(releases, tag) {
-    if (!SCC_TAG_RE.test(tag)) {
-        throw new Error(`scc 发行版 tag 格式非法: ${tag}（应为 scc-bins-<version>）`);
-    }
     if (!Array.isArray(releases)) {
         throw new Error('scc 发行版列表格式异常：期望数组');
     }
@@ -62181,7 +62155,7 @@ function resolveSccBinary(deps = {}) {
     if (!release) {
         throw new Error(requestedTag
             ? `scc 发布包未就绪：未找到发行版 ${requestedTag}`
-            : `scc 发布包未就绪：未找到包含 ${info.assetName} 与校验文件的 scc-bins-* 发行版`);
+            : `scc 发布包未就绪：未找到包含 ${info.assetName} 与校验文件的发行版`);
     }
     const archiveUrl = findAttachAssetUrl(release, info.assetName);
     const checksumUrl = findAttachAssetUrl(release, `${info.assetName}.sha256`);

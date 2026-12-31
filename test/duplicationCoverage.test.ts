@@ -34,7 +34,7 @@ function toRel(absolutePath: string): string {
 
 test('getSccBinPath 在无法解析 scc 发布包时保留根因并抛错', () => {
   jestRef.mocked(sccBinary.resolveSccBinary).mockImplementation(() => {
-    throw new Error('scc 发布包未就绪：未找到 scc-bins-* 发行版');
+    throw new Error('scc 发布包未就绪：未找到包含 scc-linux-amd64.tar.gz 与校验文件的发行版');
   });
   const warn = jestRef.spyOn(console, 'warn').mockImplementation(() => {});
   const detector = new DuplicationDetector({});
@@ -44,7 +44,7 @@ test('getSccBinPath 在无法解析 scc 发布包时保留根因并抛错', () =
     new Map([['/repo/a.js', new Set([1])]]),
     new Map([['/repo/a.js', 'const a = 1;']]),
     toRel
-  )).toThrow('duplication 获取 scc 可执行文件失败: scc 发布包未就绪：未找到 scc-bins-* 发行版');
+  )).toThrow('duplication 获取 scc 可执行文件失败: scc 发布包未就绪：未找到包含 scc-linux-amd64.tar.gz 与校验文件的发行版');
   expect(warn).not.toHaveBeenCalled();
 });
 
