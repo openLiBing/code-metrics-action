@@ -324,7 +324,9 @@ permissions:
 
 **目录剪枝**：上述规则只针对文件；目录层面默认自动排除版本控制与 IDE 私有目录（`.git`、`.svn`、`.hg`、`.idea`、`.vscode`），其下文件不参与任何指标计算；其余隐藏目录（如平台流水线的 `.gitcode`、`.github`）正常参与扫描。需要排除更多目录请使用 `exclude-dirs`。
 
-**`.gitignore` 不生效**：扫描范围只由上面的文件规则、目录剪枝与 `exclude-dirs` 决定，不读取仓库的 `.gitignore`（scc 统计使用 `--no-gitignore`）。被 `.gitignore` 命中的代码文件仍会参与代码规模、重复率及函数级指标统计；如需排除，请显式配置 `exclude-dirs`。
+**`.gitignore` / `.ignore` / `.sccignore` 不生效**：扫描范围只由上面的文件规则、目录剪枝与 `exclude-dirs` 决定，不读取仓库的 `.gitignore` / `.ignore` / `.sccignore`（scc 统计使用 `--no-gitignore` / `--no-ignore` / `--no-scc-ignore`）。被这些文件命中的代码文件仍会参与代码规模、重复率及函数级指标统计；如需排除，请显式配置 `exclude-dirs`。
+
+**`.sccconfig` 与 `SCC_CONFIG_PATH` 不生效**：插件调用 scc 时统一传入 `--no-config`（scc 4.x），禁用扫描现场 `.sccconfig` 与 `SCC_CONFIG_PATH` 的隐式配置加载，避免外部配置改变代码规模与重复率统计口径。
 
 ### 排除规则（exclude-dirs）
 
@@ -410,6 +412,9 @@ GitCode Actions 只写上述中文概览键与下方「扫描结果链接」，�
 
 ## 依赖
 
-- **scc** — 代码行数统计（内置二进制包）
+- **scc** — 代码行数统计（运行时按 runner 架构从插件 release 的 `scc-bins-*` 发行版下载 `scc-linux-<arch>.tar.gz`，校验同名 `.sha256` 后解压到进程私有临时目录使用；后续升级 scc 只需新建对应版本 release，无需改代码）
+  - 运行前提：Linux x64 / arm64 runner，需可访问 `api.gitcode.com` 与 `gitcode.com`，并预装 `curl`（用于下载 release 列表、校验文件与安装包）；下载与解压不保留共享缓存目录
+  - 版本选择：默认选择 `scc-bins-*` 中版本号最高的发行版（升级 scc 只需新建对应版本 release）；需要可复现时可通过环境变量 `CODE_METRICS_SCC_TAG` 指定具体 tag（如 `scc-bins-4.1.0`），实际使用的 tag 会输出到运行日志
+  - 离线或自备二进制：通过环境变量 `CODE_METRICS_SCC_PATH` 指定本地 scc 可执行文件（需 scc 4.x 及以上，以支持 `--no-config`、`--no-ignore`、`--no-scc-ignore` 参数）
 - **lizard** — 计算函数数、函数代码行数与圈复杂度（Python 包，运行时自动安装）
 - **重复代码与文件重复检测** — 插件内置实现，无需额外依赖

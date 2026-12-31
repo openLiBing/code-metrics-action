@@ -24,7 +24,7 @@ export const PIP_INDEX_ORIGINAL = 'https://pypi.org/simple'; // gitleaks:allow �
 export const PIP_INDEX_MIRROR_DEFAULT = 'https://mirrors.huaweicloud.com/repository/pypi/simple';
 const SPEED_TEST_TIMEOUT_SECONDS = 5;
 // 固定 lizard 版本，避免不同执行机装到不同版本导致指标基线不可比
-const LIZARD_VERSION = '1.24.0';
+const LIZARD_VERSION = '1.26.2';
 // pip 读超时（默认 15 秒在镜像下载大包时容易超时）
 const PIP_READ_TIMEOUT_SECONDS = 60;
 // 单次安装（含下载）的整体超时
@@ -164,7 +164,7 @@ function verifyLizard(cwd: string): string {
   return String(version).trim();
 }
 
-/** 从 lizard --version 输出中提取版本号（兼容 "1.24.0" 与 "lizard 1.24.0" 形态） */
+/** 从 lizard --version 输出中提取版本号（兼容 "x.y.z" 与 "lizard x.y.z" 形态） */
 export function parseLizardVersion(output: string): string {
   const match = String(output || '').match(/\d+\.\d+(?:\.\d+)?/);
   return match ? match[0] : '';

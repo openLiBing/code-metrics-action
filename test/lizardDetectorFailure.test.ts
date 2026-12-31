@@ -15,6 +15,7 @@ jestRef.mock('child_process', () => ({
 
 const childProcess = require('child_process');
 const LizardDetector = require('../src/detectors/LizardDetector');
+const { computeLizardTimeoutMs, MIN_LIZARD_TIMEOUT_MS } = require('../src/utils/scanTimeout');
 
 let tmpDir: string;
 
@@ -116,7 +117,7 @@ test('lizard 以参数数组在隔离 cwd 执行，并显式忽略告警退出�
     return '';
   }) as never);
   const detector = new LizardDetector({});
-  const result = detector.runLizard([path.join(tmpDir, 'a.py')]);
+  const result = detector.runLizard([path.join(tmpDir, 'a.py')], MIN_LIZARD_TIMEOUT_MS);
 
   expect(result.totalFunctions).toBe(1);
   expect(calls.length).toBe(1);
@@ -126,5 +127,13 @@ test('lizard 以参数数组在隔离 cwd 执行，并显式忽略告警退出�
   );
   expect(typeof calls[0].options.cwd).toBe('string');
   expect(path.resolve(calls[0].options.cwd)).not.toBe(path.resolve(tmpDir));
+  expect(calls[0].options.timeout).toBe(MIN_LIZARD_TIMEOUT_MS);
+
+  const largeTimeout = computeLizardTimeoutMs({ fileCount: 1000, codeLines: 30000000 });
+  const explicit = detector.runLizard([path.join(tmpDir, 'a.py')], largeTimeout);
+  expect(explicit.totalFunctions).toBe(1);
+  expect(calls.length).toBe(2);
+  expect(calls[1].options.timeout).toBe(largeTimeout);
 });
+
 export {};

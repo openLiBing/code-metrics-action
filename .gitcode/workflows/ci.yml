@@ -93,7 +93,7 @@ jobs:
           version: 3.14.3
 
       # Jest 运行单测并采集覆盖率：json 供平台上报，cobertura 供 diff-cover 计算变更行覆盖率
-      # 覆盖率口径由 jest.config.js 统一配置（collectCoverageFrom 覆盖 src，排除 action 入口与内置二进制）
+      # 覆盖率口径由 jest.config.js 统一配置（collectCoverageFrom 覆盖 src，排除 action 入口）
       - name: ut
         run: npm run test:coverage
 

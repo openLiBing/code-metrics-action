@@ -8,7 +8,7 @@
  */
 
 /** sloc 检测器的文件级明细（scc --by-file 口径） */
-interface SlocFileDetail {
+export interface SlocFileDetail {
   filePath: string;
   language?: string;
   loc?: number;
@@ -62,7 +62,7 @@ interface DuplicationOccurrence {
 }
 
 /** sloc 检测器整体结果（fileDetails 之外的字段原样并入合并结果） */
-interface SlocResult {
+export interface SlocResult {
   codeScale?: number;
   rawLines?: number;
   commentLines?: number;

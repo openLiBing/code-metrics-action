@@ -1,5 +1,5 @@
 /**
- * scc 路径探测失败告警与语言条目缺少 Files 字段的失败路径单测。
+ * scc 路径配置与环境变量覆盖、以及语言条目缺少 Files 字段的失败路径单测。
  */
 const { test, expect, jest: jestRef, afterEach } = require('@jest/globals');
 const fs = require('fs');
@@ -8,8 +8,11 @@ const path = require('path');
 
 jestRef.mock('child_process', () => ({
   ...jestRef.requireActual('child_process'),
-  execSync: jestRef.fn(),
   execFileSync: jestRef.fn()
+}));
+
+jestRef.mock('../src/utils/sccBinary', () => ({
+  resolveSccBinary: jestRef.fn()
 }));
 
 const childProcess = require('child_process');
@@ -17,21 +20,24 @@ const SlocDetector = require('../src/detectors/SlocDetector');
 
 afterEach(() => {
   jestRef.restoreAllMocks();
-  jestRef.mocked(childProcess.execSync).mockReset();
   jestRef.mocked(childProcess.execFileSync).mockReset();
 });
 
-test('getSccPath 在无内置 scc 且 PATH 探测失败时告警并返回 null', () => {
-  jestRef.mocked(childProcess.execSync).mockImplementation(() => {
-    throw new Error('command not found');
-  });
-  jestRef.spyOn(fs, 'existsSync').mockReturnValue(false);
-  const warn = jestRef.spyOn(console, 'warn').mockImplementation(() => {});
-
-  const detector = new SlocDetector({});
-
-  expect(detector.sccPath).toBeNull();
-  expect(warn).toHaveBeenCalledWith(expect.stringContaining('未找到可用的 scc'));
+test('构造时只使用显式 sccPath，环境变量由 sccBinary 统一解析', () => {
+  const prev = process.env.CODE_METRICS_SCC_PATH;
+  try {
+    process.env.CODE_METRICS_SCC_PATH = '/env/scc';
+    expect(new SlocDetector({}).sccPath).toBeNull();
+    expect(new SlocDetector({ sccPath: '/cfg/scc' }).sccPath).toBe('/cfg/scc');
+    delete process.env.CODE_METRICS_SCC_PATH;
+    expect(new SlocDetector({}).sccPath).toBeNull();
+  } finally {
+    if (prev === undefined) {
+      delete process.env.CODE_METRICS_SCC_PATH;
+    } else {
+      process.env.CODE_METRICS_SCC_PATH = prev;
+    }
+  }
 });
 
 test('runScc 在语言条目缺少 Files 字段时按扫描失败抛错', async () => {

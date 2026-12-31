@@ -4,7 +4,7 @@
  */
 // 以别名 jestRef 解构（与全局 jest 同一实现）：直接解构 jest 会与 Jest 注入的
 // 全局名冲突（already declared），且 tsconfig types 未含 jest（TS2304）。
-const { test, expect, jest: jestRef } = require('@jest/globals');
+const { test, expect, jest: jestRef, afterEach } = require('@jest/globals');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -17,7 +17,18 @@ jestRef.mock('child_process', () => {
   return { ...actual, execFileSync: jestRef.fn() };
 });
 
+jestRef.mock('../src/utils/sccBinary', () => ({
+  resolveSccBinary: jestRef.fn()
+}));
+
+const childProcess = require('child_process');
 const SlocDetector = require('../src/detectors/SlocDetector');
+const sccBinary = require('../src/utils/sccBinary');
+
+afterEach(() => {
+  jestRef.mocked(sccBinary.resolveSccBinary).mockReset();
+  jestRef.mocked(childProcess.execFileSync).mockReset();
+});
 
 test('isFilePath 区分文件路径与语言汇总行', () => {
   const detector = new SlocDetector({});
@@ -41,6 +52,9 @@ test('buildSccArgs 拼接 JSON/by-file 参数与扩展名覆盖参数', () => {
     '--no-size',
     '--by-file',
     '--no-gitignore',
+    '--no-ignore',
+    '--no-scc-ignore',
+    '--no-config',
     '--include-ext',
     'js,cpp',
     '/repo'
@@ -54,17 +68,67 @@ test('buildSccArgs 拼接 JSON/by-file 参数与扩展名覆盖参数', () => {
     '--no-size',
     '--by-file',
     '--no-gitignore',
+    '--no-ignore',
+    '--no-scc-ignore',
+    '--no-config',
     '/repo'
   ]);
 });
 
-test('detect 在 scc 路径缺失时直接抛错（不再回退本地统计）', async () => {
+test('detect 在 scc 路径缺失且解析失败时抛错（不再回退本地统计）', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sloc-detect-'));
   try {
     fs.writeFileSync(path.join(dir, 'a.js'), 'const a = 1;\n');
+    jestRef.mocked(sccBinary.resolveSccBinary).mockImplementation(() => {
+      throw new Error('scc 发布包未就绪：未找到 scc-bins-* 发行版');
+    });
     const detector = new SlocDetector({});
     detector.sccPath = null;
-    await expect(detector.detect([dir])).rejects.toThrow('scc 扫描失败: 未找到可用的 scc 可执行文件');
+    await expect(detector.detect([dir])).rejects.toThrow('scc 扫描失败: scc 发布包未就绪');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('detect 在 sccPath 为空时通过 resolveSccBinary 解析并缓存路径', async () => {
+  const { execFileSync } = require('child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sloc-resolve-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'a.js'), 'const a = 1;\n');
+    jestRef.mocked(sccBinary.resolveSccBinary).mockReturnValue('/resolved/scc');
+    const sccJson = JSON.stringify([
+      { Name: 'JavaScript', Count: 1, Code: 1, Comment: 0, Blank: 0, Lines: 1, Files: [
+        { Name: 'a.js', Location: path.join(dir, 'a.js'), Code: 1, Comment: 0, Blank: 0, Lines: 1 }
+      ] }
+    ]);
+    execFileSync.mockReturnValue(sccJson);
+    const detector = new SlocDetector({});
+    const result = await detector.detect(dir);
+    expect(sccBinary.resolveSccBinary).toHaveBeenCalledTimes(1);
+    expect(detector.sccPath).toBe('/resolved/scc');
+    expect(result.codeScale).toBe(1);
+
+    await detector.detect(dir);
+    expect(sccBinary.resolveSccBinary).toHaveBeenCalledTimes(1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('detect 在显式 sccPath 下不调用 resolveSccBinary', async () => {
+  const { execFileSync } = require('child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sloc-explicit-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'a.js'), 'const a = 1;\n');
+    execFileSync.mockReturnValueOnce(JSON.stringify([
+      { Name: 'JavaScript', Count: 1, Code: 1, Comment: 0, Blank: 0, Lines: 1, Files: [
+        { Name: 'a.js', Location: path.join(dir, 'a.js'), Code: 1, Comment: 0, Blank: 0, Lines: 1 }
+      ] }
+    ]));
+    const detector = new SlocDetector({ sccPath: '/fake/scc' });
+    const result = await detector.detect(dir);
+    expect(result.codeScale).toBe(1);
+    expect(sccBinary.resolveSccBinary).not.toHaveBeenCalled();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -97,7 +161,7 @@ test('runScc 解析 by-file 明细并输出文件级与语言级汇总', async (
     ];
     execFileSync.mockReturnValueOnce(JSON.stringify(sccJson));
 
-    const detector = new SlocDetector({});
+    const detector = new SlocDetector({ sccPath: '/fake/scc' });
     const result = await detector.detect(tempDir);
 
     expect(result.codeScale).toBe(12);
@@ -124,7 +188,7 @@ test('runScc 无 by-file 明细时直接抛错（不再回退本地逐文件统�
     ];
     execFileSync.mockReturnValueOnce(JSON.stringify(sccJson));
 
-    const detector = new SlocDetector({});
+    const detector = new SlocDetector({ sccPath: '/fake/scc' });
     await expect(detector.detect(tempDir)).rejects.toThrow('scc 扫描失败: scc 输出缺少文件级明细');
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });

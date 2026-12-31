@@ -33,7 +33,7 @@ const ORIGINAL = 'https://pypi.org/simple';
 const MIRROR = 'https://repo.huaweicloud.com/repository/pypi/simple';
 
 /** pip 回显行（含 --timeout 参数）：分类时必须被当作噪音行，不能误判为网络类失败 */
-const PIP_ECHO = 'python3 -m pip install lizard==1.24.0 --timeout 60';
+const PIP_ECHO = 'python3 -m pip install lizard==1.26.2 --timeout 60';
 
 beforeEach(() => {
   jestRef.mocked(childProcess.execFileSync).mockReset();
@@ -203,17 +203,17 @@ describe('ensurePythonDependencies 安装流程', () => {
   );
 
   test('pip 命令带 --timeout 60 与 300 秒整体超时，并用 PIP_INDEX_URL 指定源', async () => {
-    mockPython({ verify: [NO_MODULE_LIZARD, '1.24.0'] });
+    mockPython({ verify: [NO_MODULE_LIZARD, '1.26.2'] });
     const result = await ensurePythonDependencies({ indexUrls: [ORIGINAL, MIRROR] });
     expect(result).toEqual({ ok: true });
     const [call] = pipInstallCalls();
-    expect(call.args).toEqual(['-m', 'pip', 'install', '--break-system-packages', 'lizard==1.24.0', '--timeout', '60']);
+    expect(call.args).toEqual(['-m', 'pip', 'install', '--break-system-packages', 'lizard==1.26.2', '--timeout', '60']);
     expect(call.timeout).toBe(300000);
     expect(call.env.PIP_INDEX_URL).toBe(ORIGINAL);
   });
 
   test('第一个源出现网络类失败时改用另一个源重试并成功', async () => {
-    mockPython({ pip: { [ORIGINAL]: NETWORK_ERROR }, verify: [NO_MODULE_LIZARD, '1.24.0'] });
+    mockPython({ pip: { [ORIGINAL]: NETWORK_ERROR }, verify: [NO_MODULE_LIZARD, '1.26.2'] });
     const result = await ensurePythonDependencies({ indexUrls: [ORIGINAL, MIRROR] });
     expect(result).toEqual({ ok: true });
     expect(pipInstallCalls().map((call: { env: Record<string, string> }) => call.env.PIP_INDEX_URL)).toEqual([ORIGINAL, MIRROR]);
@@ -231,11 +231,11 @@ describe('ensurePythonDependencies 安装流程', () => {
   });
 
   test('两个源都失败时返回最后一次错误的关键摘要', async () => {
-    const lastError = new Error(`Command failed: ${PIP_ECHO}\nERROR: No matching distribution found for lizard==1.24.0`);
+    const lastError = new Error(`Command failed: ${PIP_ECHO}\nERROR: No matching distribution found for lizard==1.26.2`);
     mockPython({ pip: { [ORIGINAL]: NETWORK_ERROR, [MIRROR]: lastError } });
     const result = await ensurePythonDependencies({ indexUrls: [ORIGINAL, MIRROR] });
     expect(result.ok).toBe(false);
-    expect(result.error).toBe('ERROR: No matching distribution found for lizard==1.24.0');
+    expect(result.error).toBe('ERROR: No matching distribution found for lizard==1.26.2');
     expect(pipInstallCalls()).toHaveLength(2);
     expect(core.error).toHaveBeenCalledWith(expect.stringContaining('Python dependency installation failed'));
   });
@@ -262,7 +262,7 @@ describe('ensurePythonDependencies 安装流程', () => {
   });
 
   test('已预装 lizard 时跳过 pip install 直接成功', async () => {
-    mockPython({ verify: ['1.24.0'] });
+    mockPython({ verify: ['1.26.2'] });
     const result = await ensurePythonDependencies({ indexUrls: [ORIGINAL, MIRROR] });
     expect(result).toEqual({ ok: true });
     expect(pipInstallCalls()).toHaveLength(0);
@@ -270,20 +270,20 @@ describe('ensurePythonDependencies 安装流程', () => {
   });
 
   test('安装全部失败但环境里已有可用 lizard 时兜底验证成功', async () => {
-    mockPython({ pip: { [ORIGINAL]: NETWORK_ERROR, [MIRROR]: NETWORK_ERROR }, verify: [NO_MODULE_LIZARD, '1.24.0'] });
+    mockPython({ pip: { [ORIGINAL]: NETWORK_ERROR, [MIRROR]: NETWORK_ERROR }, verify: [NO_MODULE_LIZARD, '1.26.2'] });
     const result = await ensurePythonDependencies({ indexUrls: [ORIGINAL, MIRROR] });
     expect(result).toEqual({ ok: true });
     expect(pipInstallCalls()).toHaveLength(2);
   });
 
   test('parseLizardVersion 提取版本号并兼容带前缀的输出', () => {
-    expect(parseLizardVersion('1.24.0')).toBe('1.24.0');
-    expect(parseLizardVersion('lizard 1.24.0')).toBe('1.24.0');
+    expect(parseLizardVersion('1.26.2')).toBe('1.26.2');
+    expect(parseLizardVersion('lizard 1.26.2')).toBe('1.26.2');
     expect(parseLizardVersion('')).toBe('');
   });
 
   test('预装 lizard 版本与固定基线不一致时触发安装并在匹配后成功', async () => {
-    mockPython({ verify: ['1.23.0', '1.24.0'] });
+    mockPython({ verify: ['1.23.0', '1.26.2'] });
     const result = await ensurePythonDependencies({ indexUrls: [ORIGINAL] });
     expect(result).toEqual({ ok: true });
     expect(pipInstallCalls()).toHaveLength(1);

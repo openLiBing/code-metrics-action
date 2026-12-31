@@ -44,8 +44,9 @@ test('MetricsScanner 构造时按配置创建检测器与上报器', () => {
   expect(path.isAbsolute(scanner.workingDir)).toBe(true);
 });
 
-/** 用桩替换三个探测器（测试环境不依赖 scc 二进制与 python3/lizard） */
+/** 用桩替换三个探测器（测试环境不依赖 scc 二进制与 python3/lizard）；返回 lizard 调用记录 */
 function stubDetectors(scanner: any) {
+  const lizardCalls: any[][] = [];
   scanner.slocDetector.detect = async () => ({
     codeScale: 2,
     rawLines: 2,
@@ -53,7 +54,10 @@ function stubDetectors(scanner: any) {
     blankLines: 0,
     fileDetails: [{ filePath: 'a.js', loc: 2, language: 'JavaScript' }]
   });
-  scanner.lizardDetector.detect = async () => scanner.lizardDetector.getEmptyResult();
+  scanner.lizardDetector.detect = async (...args: any[]) => {
+    lizardCalls.push(args);
+    return scanner.lizardDetector.getEmptyResult();
+  };
   scanner.duplicationDetector.detect = async () => ({
     totalCodeDuplicationRate: 0,
     totalFileDuplicationRate: 0,
@@ -63,6 +67,7 @@ function stubDetectors(scanner: any) {
     identicalFileDetails: [],
     duplicationOccurrences: []
   });
+  return { lizardCalls };
 }
 
 test('scan 全流程返回总体指标与文件明细（不上传）', async () => {
@@ -75,9 +80,12 @@ test('scan 全流程返回总体指标与文件明细（不上传）', async () 
       sourceDir: tempDir,
       detectors: { sloc: { enabled: true }, lizard: { enabled: true }, duplication: { enabled: true } }
     });
-    stubDetectors(scanner);
+    const { lizardCalls } = stubDetectors(scanner);
     const result = await scanner.scan();
 
+    // lizard 收到 scc 统计的仓库规模（fileCount = fileDetails 条数，codeLines = codeScale）
+    expect(lizardCalls.length).toBe(1);
+    expect(lizardCalls[0][1]).toEqual({ fileCount: 1, codeLines: 2 });
     // validate 4 项全局指标全部就位
     expect(result.codeScale).toBe(2);
     expect(typeof result.totalCodeDuplicationRate).toBe('number');
@@ -89,6 +97,27 @@ test('scan 全流程返回总体指标与文件明细（不上传）', async () 
     // detectionInfo 携带解析后的 source 列表与三个探测器的启用状态
     expect(result.detectionInfo.sources).toEqual([tempDir]);
     expect(result.detectionInfo.tools).toEqual({ sloc: true, lizard: true, duplication: true });
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('scan 在 sloc 结果缺少 fileDetails 时向 lizard 传递 fileCount 0', async () => {
+  const os = require('os');
+  const fs = require('fs');
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scan-scale-fallback-'));
+  try {
+    fs.writeFileSync(path.join(tempDir, 'a.js'), 'const x = 1;\n', 'utf8');
+    const scanner = new MetricsScanner({
+      sourceDir: tempDir,
+      detectors: { sloc: { enabled: true }, lizard: { enabled: true }, duplication: { enabled: true } }
+    });
+    const { lizardCalls } = stubDetectors(scanner);
+    scanner.slocDetector.detect = async () => ({ codeScale: 5 });
+    await scanner.scan();
+
+    expect(lizardCalls.length).toBe(1);
+    expect(lizardCalls[0][1]).toEqual({ fileCount: 0, codeLines: 5 });
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }

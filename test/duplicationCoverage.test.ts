@@ -1,33 +1,28 @@
 /**
- * duplication 剩余失败分支单测：scc 探测失败告警、重复块构建缺少源代码行映射。
+ * duplication 剩余失败分支单测：scc 获取失败告警、重复块构建缺少源代码行映射。
  */
 const { test, expect, jest: jestRef, afterEach } = require('@jest/globals');
-const fs = require('fs');
 
-jestRef.mock('child_process', () => ({
-  ...jestRef.requireActual('child_process'),
-  execSync: jestRef.fn(),
-  execFileSync: jestRef.fn()
+jestRef.mock('../src/utils/sccBinary', () => ({
+  resolveSccBinary: jestRef.fn()
 }));
 
-const childProcess = require('child_process');
 const DuplicationDetector = require('../src/detectors/DuplicationDetector');
+const sccBinary = require('../src/utils/sccBinary');
 
 afterEach(() => {
   jestRef.restoreAllMocks();
-  jestRef.mocked(childProcess.execSync).mockReset();
-  jestRef.mocked(childProcess.execFileSync).mockReset();
+  jestRef.mocked(sccBinary.resolveSccBinary).mockReset();
 });
 
 function buildSourceLines(count: number) {
   return Array.from({ length: count }, (_v, i) => ({ lineNum: i + 1, text: `line${i + 1}` }));
 }
 
-test('getSccBinPath 在内置 bin 与 PATH 均无 scc 时告警并返回 null', () => {
-  jestRef.mocked(childProcess.execSync).mockImplementation(() => {
-    throw new Error('command not found');
+test('getSccBinPath 在无法解析 scc 发布包时保留根因并抛错', () => {
+  jestRef.mocked(sccBinary.resolveSccBinary).mockImplementation(() => {
+    throw new Error('scc 发布包未就绪：未找到 scc-bins-* 发行版');
   });
-  jestRef.spyOn(fs, 'existsSync').mockReturnValue(false);
   const warn = jestRef.spyOn(console, 'warn').mockImplementation(() => {});
   const detector = new DuplicationDetector({});
 
@@ -35,8 +30,13 @@ test('getSccBinPath 在内置 bin 与 PATH 均无 scc 时告警并返回 null', 
     new Map([['/repo/a.js', new Set([1])]]),
     new Map([['/repo/a.js', 'const a = 1;']]),
     ['/repo']
-  )).toThrow('duplication 缺少可用的 scc 可执行文件');
-  expect(warn).toHaveBeenCalledWith(expect.stringContaining('未找到可用的 scc'));
+  )).toThrow('duplication 获取 scc 可执行文件失败: scc 发布包未就绪：未找到 scc-bins-* 发行版');
+  expect(warn).not.toHaveBeenCalled();
+});
+
+test('getSccBinPath 成功时返回解析到的 scc 路径', () => {
+  jestRef.mocked(sccBinary.resolveSccBinary).mockReturnValue('/resolved/scc');
+  expect(DuplicationDetector.getSccBinPath()).toBe('/resolved/scc');
 });
 
 test('buildDuplicationOccurrences 在代表文件缺少源代码行时抛错', () => {

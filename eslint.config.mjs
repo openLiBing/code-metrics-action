@@ -41,8 +41,6 @@ export default [
       sourceType: "commonjs",
       globals: {
         ...globals.node,
-        // ncc 注入的运行时全局：源码以 typeof 探测，仅 bundle 形态下存在
-        __nccwpck_require__: "readonly",
       },
     },
     rules: {

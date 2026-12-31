@@ -5,6 +5,8 @@ const BaseDetector = require('./BaseDetector');
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 import { FileCollector } from '../utils/fileCollector';
 import { summarizeError } from '../utils/errorSummary';
+import { SCC_COMMON_ARGS } from '../utils/sccArgs';
+import { resolveSccBinary } from '../utils/sccBinary';
 
 class DuplicationDetector extends BaseDetector {
   minLines: number;
@@ -302,10 +304,6 @@ class DuplicationDetector extends BaseDetector {
     const os = require('os');
     const { execFileSync } = require('child_process');
     const sccPath = DuplicationDetector.getSccBinPath();
-    // 未找到可用 scc（内置 bin 与 PATH 均无）：重复行统计失败，直接抛出
-    if (!sccPath) {
-      throw new Error('duplication 缺少可用的 scc 可执行文件（内置 bin 与 PATH 均无）');
-    }
     // 临时镜像目录：mkdtemp 防并发冲突，finally 统一清理
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dup-scc-'));
     try {
@@ -329,8 +327,8 @@ class DuplicationDetector extends BaseDetector {
         fs.mkdirSync(path.dirname(dest), { recursive: true });
         fs.writeFileSync(dest, dupTexts.join('\n') + '\n', 'utf8');
       }
-      // --no-gitignore：避免 scc 按 .gitignore 跳过重复文件，与全量扫描口径一致
-      const output = execFileSync(sccPath, ['-f', 'json', '--no-cocomo', '--no-size', '--by-file', '--no-gitignore', tmpRoot], {
+      // 公共参数（--no-gitignore / --no-config 等）集中在 utils/sccArgs.ts，与代码规模统计共用
+      const output = execFileSync(sccPath, [...SCC_COMMON_ARGS, tmpRoot], {
         encoding: 'utf8',
         maxBuffer: 100 * 1024 * 1024,
         timeout: 300000,
@@ -359,46 +357,16 @@ class DuplicationDetector extends BaseDetector {
   }
 
   /**
-   * 获取 scc 二进制路径，策略与 slocDetector 完全一致：
-   * 优先使用 dist/bin 内置二进制，其次回退 PATH 查找（保证分子分母用同一个 scc）。
+   * 获取 scc 二进制路径：通过 utils/sccBinary 按 runner 架构从 release 发行版
+   * （scc-bins-*）下载、校验、解压；保证重复率分子分母使用同一个 scc。
    *
-   * @returns {string} scc 可执行路径
+   * @returns {string} scc 可执行路径；获取失败抛出 Error（按扫描失败处理）
    */
   static getSccBinPath() {
-    // 兼容两种运行形态（typeof 探测未声明变量不抛错）：
-    // - ncc bundle：用 ncc 注入的 __nccwpck_require__.ab（bundle 根 = dist/）定位内置 bin
-    // - 源码结构：无 __nccwpck_require__ 全局，__dirname 即 src/detectors（上溯一层为 src/bin）
-    const bundleRoot = (typeof __nccwpck_require__ !== 'undefined')
-      ? __nccwpck_require__.ab
-      : null;
-    // 候选顺序：bundle 根 + bin/ → bundle 根平铺（asset 平铺分发形态）→ 源码结构上溯
-    const candidates: any[] = [];
-    if (bundleRoot) {
-      candidates.push(path.join(bundleRoot, 'bin', 'scc'));
-      candidates.push(path.join(bundleRoot, 'scc'));
-    }
-    candidates.push(path.join(__dirname, 'bin', 'scc'));
-    candidates.push(path.join(__dirname, '..', 'bin', 'scc'));
-    candidates.push(path.join(__dirname, 'scc'));
-    for (const candidate of candidates) {
-      if (fs.existsSync(candidate)) {
-        // zip 打包 / git clone 解压后可能丢失可执行权限位，运行时强制赋予 0o755
-        try {
-          fs.chmodSync(candidate, 0o755);
-        } catch (e: any) {
-          console.warn(`[WARN] 无法设置 scc 可执行权限: ${e.message}`);
-        }
-        return candidate;
-      }
-    }
-    // PATH 探测：确认环境本身安装了 scc 才使用裸命令名，
-    // 避免执行注定失败的命令产生误导性报错
     try {
-      require('child_process').execSync('command -v scc', { stdio: 'ignore' });
-      return 'scc';
+      return resolveSccBinary();
     } catch (e: any) {
-      console.warn('[WARN] 未找到可用的 scc（内置 bin 与 PATH 均无）');
-      return null;
+      throw new Error(`duplication 获取 scc 可执行文件失败: ${summarizeError(e)}`);
     }
   }
 

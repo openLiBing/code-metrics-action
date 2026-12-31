@@ -6,6 +6,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const LizardDetector = require('../src/detectors/LizardDetector');
+const { computeLizardTimeoutMs, MIN_LIZARD_TIMEOUT_MS } = require('../src/utils/scanTimeout');
 
 test('isSourceLine 过滤空行与注释行', () => {
   expect(LizardDetector.isSourceLine('')).toBe(false);
@@ -18,20 +19,20 @@ test('isSourceLine 过滤空行与注释行', () => {
   expect(LizardDetector.isSourceLine('const a = 1;')).toBe(true);
 });
 
-test('countDefinitionLines 识别 Python 冒号与 C 风格左花括号', () => {
+test('countDefinitionLinesInLines 识别 Python 冒号与 C 风格左花括号', () => {
   const detector = new LizardDetector();
-  expect(detector.countDefinitionLines('def f():\n    pass\n', 1)).toBe(1);
+  expect(detector.countDefinitionLinesInLines(['def f():', '    pass', ''], 1)).toBe(1);
   // ')' 与下一行 '{' 的分支返回签名起始到 ')' 的行数
-  expect(detector.countDefinitionLines('int f()\n{\n  return 1;\n}\n', 1)).toBe(1);
+  expect(detector.countDefinitionLinesInLines(['int f()', '{', '  return 1;', '}', ''], 1)).toBe(1);
   // 多行签名以 '{' 结束行作为定义行数
-  expect(detector.countDefinitionLines('function f(\n  a,\n  b) {\n}\n', 1)).toBe(3);
-  expect(detector.countDefinitionLines('single line', 1)).toBe(1);
+  expect(detector.countDefinitionLinesInLines(['function f(', '  a,', '  b) {', '}', ''], 1)).toBe(3);
+  expect(detector.countDefinitionLinesInLines(['single line'], 1)).toBe(1);
 });
 
-test('calculateBodyNloc 仅统计函数体有效代码行', () => {
+test('calculateBodyNlocInLines 仅统计函数体有效代码行', () => {
   const detector = new LizardDetector();
   const content = ['def f():', '    a = 1', '    # comment', '    b = 2', ''].join('\n');
-  expect(detector.calculateBodyNloc(content, 1, 4, 1)).toBe(2);
+  expect(detector.calculateBodyNlocInLines(content.split('\n'), 1, 4, 1)).toBe(2);
 });
 
 test('aggregateFileDetails 按文件聚合函数数与平均指标', () => {
@@ -50,6 +51,108 @@ test('aggregateFileDetails 按文件聚合函数数与平均指标', () => {
   expect(details[0].avgFunctionLoc).toBe(5);
   expect(details[0].avgCyclomaticComplexity).toBe(3);
   expect(details[0].functionDetails.map((f: any) => f.functionName)).toEqual(['a', 'b']);
+});
+
+test('calculateMetricsFromLizard 同一文件的多个函数只读取一次源文件', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lizard-cache-'));
+  try {
+    const file = path.join(dir, 'a.py');
+    fs.writeFileSync(file, [
+      'def f():',
+      '    a = 1',
+      '    b = 2',
+      'def g():',
+      '    c = 3',
+      '    d = 4',
+      '    e = 5'
+    ].join('\n'));
+    const originalReadFileSync = fs.readFileSync;
+    let reads = 0;
+    const spy = jestRef.spyOn(fs, 'readFileSync').mockImplementation(((
+      target: any,
+      ...rest: any[]
+    ) => {
+      if (String(target) === file) {
+        reads++;
+      }
+      return (originalReadFileSync as any)(target, ...rest);
+    }) as any);
+    try {
+      const detector = new LizardDetector();
+      const result = detector.calculateMetricsFromLizard({
+        functions: [
+          { name: 'f', cyclomatic_complexity: 1, nloc: 3, start_line: 1, end_line: 3, filename: file },
+          { name: 'g', cyclomatic_complexity: 1, nloc: 4, start_line: 4, end_line: 7, filename: file }
+        ]
+      });
+      expect(result.totalFunctions).toBe(2);
+      expect(result.totalNloc).toBe(5);
+      expect(result.functions.map((f: any) => f.name)).toEqual(['f', 'g']);
+      expect(result.functions.map((f: any) => f.nloc)).toEqual([2, 3]);
+      expect(reads).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('calculateMetricsFromLizard 多文件交错函数按原顺序回填且每个文件只读一次', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lizard-interleave-'));
+  try {
+    const fileA = path.join(dir, 'a.py');
+    const fileB = path.join(dir, 'b.py');
+    fs.writeFileSync(fileA, ['def f():', '    a = 1', 'def h():', '    b = 2', '    c = 3'].join('\n'));
+    fs.writeFileSync(fileB, ['def g():', '    d = 1', '    e = 2'].join('\n'));
+    const originalReadFileSync = fs.readFileSync;
+    const reads: string[] = [];
+    const spy = jestRef.spyOn(fs, 'readFileSync').mockImplementation(((
+      target: any,
+      ...rest: any[]
+    ) => {
+      reads.push(String(target));
+      return (originalReadFileSync as any)(target, ...rest);
+    }) as any);
+    try {
+      const detector = new LizardDetector();
+      const result = detector.calculateMetricsFromLizard({
+        functions: [
+          { name: 'f', cyclomatic_complexity: 1, nloc: 2, start_line: 1, end_line: 2, filename: fileA },
+          { name: 'g', cyclomatic_complexity: 1, nloc: 3, start_line: 1, end_line: 3, filename: fileB },
+          { name: 'h', cyclomatic_complexity: 1, nloc: 3, start_line: 3, end_line: 5, filename: fileA }
+        ]
+      });
+      expect(result.totalFunctions).toBe(3);
+      expect(result.totalNloc).toBe(5);
+      expect(result.functions.map((f: any) => f.name)).toEqual(['f', 'g', 'h']);
+      expect(result.functions.map((f: any) => f.nloc)).toEqual([1, 2, 2]);
+      expect(reads.filter((p) => p === fileA).length).toBe(1);
+      expect(reads.filter((p) => p === fileB).length).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('detect 估算超时的文件数不低于实际收集的文件数', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lizard-timeout-files-'));
+  try {
+    fs.writeFileSync(path.join(tempDir, 'a.js'), 'function f1() {}\n', 'utf8');
+    fs.writeFileSync(path.join(tempDir, 'b.js'), 'function f2() {}\n', 'utf8');
+    const detector = new LizardDetector({});
+    const seenTimeouts: number[] = [];
+    detector.runLizard = (_files: any, timeoutMs: number) => {
+      seenTimeouts.push(timeoutMs);
+      return { totalFunctions: 0, totalNloc: 0, totalCC: 0, functions: [] };
+    };
+    await detector.detect(tempDir, { fileCount: 1, codeLines: 29000000 });
+    expect(seenTimeouts[0]).toBe(computeLizardTimeoutMs({ fileCount: 2, codeLines: 29000000 }));
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
 });
 
 test('calculateMetricsFromLizard 从 lizard JSON 计算函数体有效行', () => {
@@ -87,6 +190,44 @@ test('parseTextOutput 解析 lizard 文本输出', () => {
     expect(result.totalNloc).toBe(1);
     expect(result.functions[0].startLine).toBe(1);
     expect(result.functions[0].endLine).toBe(2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('parseTextOutput 同一文件的多个函数只读取一次源文件', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lizard-text-cache-'));
+  try {
+    const file = path.join(dir, 'a.py');
+    fs.writeFileSync(file, ['def f():', '    a = 1', 'def g():', '    b = 2', '    c = 3'].join('\n'));
+    const originalReadFileSync = fs.readFileSync;
+    let reads = 0;
+    const spy = jestRef.spyOn(fs, 'readFileSync').mockImplementation(((
+      target: any,
+      ...rest: any[]
+    ) => {
+      if (String(target) === file) {
+        reads++;
+      }
+      return (originalReadFileSync as any)(target, ...rest);
+    }) as any);
+    try {
+      const detector = new LizardDetector();
+      const output = [
+        'NLOC CCN token PARAM length name@start-end@file',
+        `   2      3      8      0      12 f@1-2@${file}`,
+        `   3      4      8      0      12 g@3-5@${file}`
+      ].join('\n');
+      const result = detector.parseTextOutput(output);
+
+      expect(result.totalFunctions).toBe(2);
+      expect(result.totalNloc).toBe(3);
+      expect(result.functions.map((f: any) => f.name)).toEqual(['f', 'g']);
+      expect(result.functions.map((f: any) => f.nloc)).toEqual([1, 2]);
+      expect(reads).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -179,6 +320,34 @@ test('detect 汇总 runLizard 结果为函数级明细与均值', async () => {
     // 同一文件的函数聚合为一条文件级明细
     expect(result.fileDetails.length).toBe(1);
     expect(result.fileDetails[0].functionCount).toBe(2);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('detect 按传入仓库规模计算 lizard 超时并传给 runLizard', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lizard-timeout-'));
+  try {
+    fs.writeFileSync(path.join(tempDir, 'a.js'), 'function f1() {}\n', 'utf8');
+    const detector = new LizardDetector({});
+    const seenTimeouts: number[] = [];
+    detector.runLizard = (_files: any, timeoutMs: number) => {
+      seenTimeouts.push(timeoutMs);
+      return {
+        totalFunctions: 1,
+        totalNloc: 2,
+        totalCC: 1,
+        functions: [
+          { name: 'f1', nloc: 2, cc: 1, startLine: 1, endLine: 2, filename: path.join(tempDir, 'a.js') }
+        ]
+      };
+    };
+    const largeScale = { fileCount: 81000, codeLines: 29000000 };
+    await detector.detect(tempDir, largeScale);
+    await detector.detect(tempDir);
+    expect(seenTimeouts[0]).toBe(computeLizardTimeoutMs(largeScale));
+    expect(seenTimeouts[0]).toBeGreaterThan(MIN_LIZARD_TIMEOUT_MS);
+    expect(seenTimeouts[1]).toBe(MIN_LIZARD_TIMEOUT_MS);
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
