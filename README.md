@@ -4,34 +4,44 @@
 
 ## 功能
 
-| 指标             | 说明                               | 支持语言             |
-| ---------------- | ---------------------------------- | -------------------- |
-| 代码规模         | 有效代码行数                       | 200+ 种（scc 驱动）  |
-| 平均函数代码行数 | 函数体有效代码行的算术平均值       | 26 种（lizard 驱动） |
-| 平均圈复杂度     | 函数级圈复杂度的算术平均值         | 同上（lizard 驱动）  |
-| 代码重复率       | 重复代码行占有效代码行的百分比     | 语言无关             |
-| 文件重复率       | 内容完全一致文件占总文件数的百分比 | 语言无关             |
+| 指标             | 说明                                     | 支持语言                 |
+| ---------------- | ---------------------------------------- | ------------------------ |
+| 代码规模         | 有效代码行数                             | 360+ 种（scc 驱动）      |
+| 平均函数代码行数 | 函数体有效代码行的算术平均值（scc 计数） | 27 种（lizard 识别函数） |
+| 平均圈复杂度     | 函数级圈复杂度的算术平均值               | 同上（lizard 驱动）      |
+| 代码重复率       | 重复代码行占有效代码行的百分比           | 语言无关                 |
+| 文件重复率       | 内容完全一致文件占总文件数的百分比       | 语言无关                 |
 
-> 💡 **语言支持交集说明**：插件的 5 项指标由不同能力驱动——代码规模走 `scc`（200+ 语言），平均函数代码行数 / 平均圈复杂度走 `lizard`，两项重复率走内置文本比对（语言无关）。因此**能完整产出全部 5 项指标的语言**即 `scc 与 lizard` 的支持交集。`lizard` 未覆盖的语言仍可统计代码规模与两项重复率，但无法产出函数级指标。
+> 💡 **统计口径说明**：参与统计的文件集与所有代码量均以 `scc` 为唯一来源——代码规模、函数代码行、重复率的分子与分母全部取 `scc` 的计数结果；函数的识别与起止行由 `lizard` 提供，两项重复率由内置文本比对定位。因此**能完整产出全部 5 项指标的语言**即 `scc 与 lizard` 的支持交集。`lizard` 未覆盖的语言仍可统计代码规模与两项重复率，但无法产出函数级指标。
 
-`lizard` 支持（可完整扫描 5 项指标）的 26 种语言：
+`lizard` 支持（可完整扫描 5 项指标）的 27 种语言（`scc 4.1.0` 与 `lizard 1.26.2` 支持语言的交集）：
 
 ```text
 C/C++  C#  Java  JavaScript/JSX  TypeScript/TSX  Python  Ruby  PHP  Go  Rust
 Kotlin  Scala  Swift  Objective-C  Lua  Perl  R  PL/SQL  Vue.js  Erlang
-Fortran  GDScript  Solidity  Structured Text  TTCN-3  Zig
+Fortran  GDScript  Solidity  Structured Text  TTCN-3  Zig  Groovy
 ```
 
-> 上述 26 种语言是缺省扩展名白名单（50+，见「扫描范围」）中能完整产出 5 项指标的子集；白名单中的其他语言（Shell、JSON/XML/YAML 等）仅统计代码规模与重复率。
+> 上述 27 种语言是 `scc` 文件集中能完整产出 5 项指标的子集；文件集中的其他语言（Shell、JSON/XML/YAML、Markdown 等）仅统计代码规模与重复率。
 
 ## 指标说明
 
-- **有效代码行**：非空非注释代码行。C/C++ 预处理指令（`#include`/`#define` 等）计入代码行。
-- **函数体有效代码行**：不包含函数名和函数参数在内的有效代码行。
+- **有效代码行**：`scc` 判定的非空非注释代码行。C/C++ 预处理指令（`#include`/`#define` 等）计入代码行。
+- **函数体有效代码行**：不包含函数名和函数参数在内由 `scc` 计数的有效代码行。
 - **重复代码**：非空非注释源代码行连续 10 行相同的代码片段即为重复代码（import 行也计入）。
 - **代码重复率**：重复代码行占有效代码行的百分比。
 - **文件级代码重复率**：将该文件的代码与代码仓中所有文件的代码进行比对，重复代码行数占该文件有效代码行数的百分比。
-- **总文件重复率**：内容完全一致的文件数 ÷ 仓库总文件数 × 100%。若文件 A 与文件 B 内容完全一致，则 A 和 B 均计入分子（共 2 个文件），源文件本身也计入比率。
+- **总文件重复率**：内容完全一致的文件数 ÷ 仓库总文件数 × 100%。若文件 A 与文件 B 内容完全一致，则 A 和 B 均计入分子（共 2 个文件），源文件本身也计入比率。scc 有效代码行为 0 的空文件/纯注释文件不参与分子统计。
+
+### 统计口径
+
+所有涉及代码量的指标统一采用 `scc` 口径，保证各项指标之间可以相互校验：
+
+- **文件集**：参与统计的文件 = `scc --by-file --no-gitignore` 识别出的文件，经内置默认排除目录与 `exclude-dirs` 过滤后的集合；`allowed-extensions` 配置时通过 scc `--include-ext` 交给 scc 过滤候选文件。`scc` 不识别的文件（例如 `.prelds`）不参与任何指标。函数级指标与重复率只在该文件集上计算。scc 默认排除的锁文件（如 `package-lock.json`、`pnpm-lock.yaml`、`yarn.lock`、`Cargo.lock`、`Podfile.lock`、`pubspec.lock`）不会被识别，不计入任何指标。
+- **代码规模**：文件集内各文件 `scc` 有效代码行之和；代码总行数（含注释与空行）同样只统计文件集内文件。
+- **函数代码行**：以 `lizard` 识别出的每个函数的起止行为边界，截取函数体（不含定义行）后交由 `scc` 按原文件类型计数，所得有效代码行即为该函数的函数代码行；平均函数代码行数为全部函数的算术平均值。
+- **代码重复率**：重复块由内置文本比对定位，分子为各文件重复物理行经 `scc` 计数的有效代码行之和，分母为代码规模。
+- **总文件重复率**：分子为内容完全一致的文件数（scc 有效代码行为 0 的空文件/纯注释文件不参与分子），分母为文件集大小。
 
 ### 重复代码计数规则
 
@@ -73,11 +83,11 @@ jobs:
         uses: actions/checkout@v4
 
       - name: code-metrics-scan
-        uses: openlibing/code-metrics-action@v1.1.1
+        uses: openlibing/code-metrics-action@v1.1.2
         with:
           # 可选：排除指定目录/文件，不传 exclude-dirs 时除内置排除目录外默认全量扫描
           # exclude-dirs: "node_modules,target,dist,.git,.github,.mvn"
-          # 可选：指定扫描的文件扩展名（覆盖式：只扫指定扩展名 + 文件名特例，如 CMakeLists.txt / Makefile 始终放行）
+          # 可选：指定扫描的文件扩展名（覆盖式：透传 scc --include-ext，只扫指定扩展名）
           # allowed-extensions: ".c,.cpp,.h"
 ```
 
@@ -112,13 +122,12 @@ jobs:
         uses: checkout
 
       - name: code-metrics-scan
-        uses: openlibing/code-metrics-action@v1.1.1
+        uses: openlibing/code-metrics-action@v1.1.2
         with:
           # 可选：排除指定目录/文件，不传 exclude-dirs 时除内置排除目录外默认全量扫描
           # exclude-dirs: "node_modules,target,dist,.git,.gitcode,.mvn,.trae,vendor"
-          # 可选：指定扫描的文件扩展名（覆盖式：只扫指定扩展名 + 文件名特例，
-          # 如 CMakeLists.txt / Makefile 等构建文件始终放行）；
-          # 不传时按内置"常见代码扩展名白名单 + 文件名特例"扫描
+          # 可选：指定扫描的文件扩展名（覆盖式：透传 scc --include-ext，只扫指定扩展名）；
+          # 不传时不做扩展名过滤，以 scc 识别出的文件集为准
           # allowed-extensions: ".c,.cpp,.h"
 ```
 
@@ -164,7 +173,7 @@ jobs:
             repository: ${{ matrix.repository }}
             ref: ${{ matrix.ref }}
         - name: code-metrics-scan
-          uses: openlibing/code-metrics-action@v1.1.1
+          uses: openlibing/code-metrics-action@v1.1.2
           # 插件输入全缺省：gitUrl / branchName / commitId 从扫描根 git 元数据推断即目标仓
   ```
 
@@ -198,7 +207,7 @@ jobs:
             repository: ${{ matrix.repository }}
             ref: ${{ matrix.ref }}
         - name: code-metrics-scan
-          uses: openlibing/code-metrics-action@v1.1.1
+          uses: openlibing/code-metrics-action@v1.1.2
           # 插件输入全缺省：gitUrl / branchName / commitId 从扫描根 git 元数据推断即目标仓
   ```
 
@@ -244,7 +253,7 @@ jobs:
             ref: ${{ matrix.ref }}
             # path 不写 → 落工作区根 ./
         - name: code-metrics-scan
-          uses: openlibing/code-metrics-action@v1.1.1
+          uses: openlibing/code-metrics-action@v1.1.2
           # 插件输入全缺省：gitUrl / branchName / commitId 从扫描根 git 元数据推断即目标仓（与 GitCode 版一致）
   ```
 
@@ -287,19 +296,18 @@ jobs:
 
 ## 输入参数
 
-| 参数               | 必填 | 默认值                                      | 说明                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| ------------------ | ---- | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| min-lines          | 否   | 10                                          | 重复代码检测阈值：连续代码块至少多少行才算一次重复（默认 10）                                                                                                                                                                                                                                                                                                                                                                                |
-| exclude-dirs       | 否   | -                                           | 排除目录/文件列表，逗号分隔，支持通配符，不填时除内置排除目录外默认全量扫描                                                                                                                                                                                                                                                                                                                                                                  |
-| allowed-extensions | 否   | 50+ 常见代码扩展名，<br/>详情见「扫描范围」 | 允许的文件扩展名，逗号分隔。                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| output             | 否   | metrics.json                                | 结果输出文件路径                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| repository         | 否   | -（推断）                                   | 目标仓标识（多仓模式，与 checkout 参数同名）。完整 `.git` URL 或 `owner/name` 短写（其他形态入口即报错，残缺 URL 如 `https://gitcode.com/` 亦判非法）；非空时作为上报 gitUrl（短写按扫描根 remote host 拼完整 URL）；缺省从扫描根 git remote 推断                                                                                                                                                                                            |
-| ref                | 否   | -（推断）                                   | 目标仓引用（多仓模式，与 checkout 参数同名）。**只支持分支名**：分支名原样上报；传 tag / commitId 时仍会检出并扫描，但日志告警「无法上传到 openLiBing 平台」并**跳过上报**（平台按分支登记记录）；本地查不到对应分支时同样告警并跳过上报，避免错误归因。缺省推断链：分支名 → 平台分支兜底（单仓 PR 事件回落平台目标分支）；未传 ref 但检出的是 tag / 短 sha 时同样告警并跳过上报。扫描根没有 `.git`（无法本地探测）时按分支 best effort 处理 |
-| path               | 否   | ./                                          | 源码扫描根目录，相对 workspace 路径（与 checkout 参数同名，'./' 与 '.' 视同未提供）。目录不存在即报错；解析（含符号链接）后必须位于工作区内，越界即报错                                                                                                                                                                                                                                                                                      |
-| apig-app-key       | 否   | -                                           | **已废弃**：APIG 网关 AppKey（AK）。请使用新的 OIDC 认证方式（见下方「上传认证」），无需任何凭证                                                                                                                                                                                                                                                                                                                                             |
-| apig-app-secret    | 否   | -                                           | **已废弃**：APIG 网关 AppSecret（SK），与 apig-app-key 配套。请使用新的 OIDC 认证方式，无需任何凭证                                                                                                                                                                                                                                                                                                                                          |
-| obs-ak             | 否   | -                                           | **已废弃**：OBS 访问密钥 AK。请使用新的 OIDC 认证方式，无需任何凭证                                                                                                                                                                                                                                                                                                                                                                          |
-| obs-sk             | 否   | -                                           | **已废弃**：OBS 访问密钥 SK，与 obs-ak 配套。请使用新的 OIDC 认证方式，无需任何凭证                                                                                                                                                                                                                                                                                                                                                          |
+| 参数               | 必填 | 默认值       | 说明                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ------------------ | ---- | ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| exclude-dirs       | 否   | -            | 排除目录/文件列表，逗号分隔，支持通配符，不填时除内置排除目录外默认全量扫描                                                                                                                                                                                                                                                                                                                                                                  |
+| allowed-extensions | 否   | -（不限制）  | 允许的文件扩展名列表，逗号分隔；直接透传 scc `--include-ext` 由 scc 过滤候选文件，留空时以 scc 文件集为准                                                                                                                                                                                                                                                                                                                                    |
+| output             | 否   | metrics.json | 结果输出文件路径                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| repository         | 否   | -（推断）    | 目标仓标识（多仓模式，与 checkout 参数同名）。完整 `.git` URL 或 `owner/name` 短写（其他形态入口即报错，残缺 URL 如 `https://gitcode.com/` 亦判非法）；非空时作为上报 gitUrl（短写按扫描根 remote host 拼完整 URL）；缺省从扫描根 git remote 推断                                                                                                                                                                                            |
+| ref                | 否   | -（推断）    | 目标仓引用（多仓模式，与 checkout 参数同名）。**只支持分支名**：分支名原样上报；传 tag / commitId 时仍会检出并扫描，但日志告警「无法上传到 openLiBing 平台」并**跳过上报**（平台按分支登记记录）；本地查不到对应分支时同样告警并跳过上报，避免错误归因。缺省推断链：分支名 → 平台分支兜底（单仓 PR 事件回落平台目标分支）；未传 ref 但检出的是 tag / 短 sha 时同样告警并跳过上报。扫描根没有 `.git`（无法本地探测）时按分支 best effort 处理 |
+| path               | 否   | ./           | 源码扫描根目录，相对 workspace 路径（与 checkout 参数同名，'./' 与 '.' 视同未提供）。目录不存在即报错；解析（含符号链接）后必须位于工作区内，越界即报错                                                                                                                                                                                                                                                                                      |
+| apig-app-key       | 否   | -            | **已废弃**：APIG 网关 AppKey（AK）。请使用新的 OIDC 认证方式（见下方「上传认证」），无需任何凭证                                                                                                                                                                                                                                                                                                                                             |
+| apig-app-secret    | 否   | -            | **已废弃**：APIG 网关 AppSecret（SK），与 apig-app-key 配套。请使用新的 OIDC 认证方式，无需任何凭证                                                                                                                                                                                                                                                                                                                                          |
+| obs-ak             | 否   | -            | **已废弃**：OBS 访问密钥 AK。请使用新的 OIDC 认证方式，无需任何凭证                                                                                                                                                                                                                                                                                                                                                                          |
+| obs-sk             | 否   | -            | **已废弃**：OBS 访问密钥 SK，与 obs-ak 配套。请使用新的 OIDC 认证方式，无需任何凭证                                                                                                                                                                                                                                                                                                                                                          |
 
 上传功能默认开启：全量上报文件（元数据 + 总体指标 + fileDetails + identicalFileDetails + duplicationOccurrences）先上传到 OBS，再通过 APIG 接口上报元数据与 OBS 下载链接。
 
@@ -316,13 +324,11 @@ permissions:
 
 ### 扫描范围（文件过滤规则）
 
-文件按"三段式"规则决定是否参与扫描，优先级从高到低：
+文件集以 `scc` 为唯一来源，按以下顺序过滤：
 
-1. **文件名特例（始终放行）**：`CMakeLists.txt`、`Makefile`、`GNUMakefile`、`Dockerfile`、`Jenkinsfile`、`Rakefile`、`Gemfile`、`build`、`build.bazel`、`WORKSPACE` 等按文件名识别的构建/入口文件，不受扩展名白名单限制。
-2. **`allowed-extensions` 显式指定（覆盖式）**：用户指定扩展名后，扫描范围 = 指定扩展名 + 文件名特例，**不再叠加缺省白名单**。例如指定 `.h,.cpp`，则只扫描这两类扩展名的文件（外加 CMakeLists.txt 等特例文件）。
-3. **缺省代码扩展名白名单（未配置 `allowed-extensions` 时生效）**：内置 50+ 常见代码扩展名（C/C++、Java、Python、JS/TS、Go、Rust、Shell、JSON/XML/YAML 等数据配置，以及 `.gn`/`.gni`/`.prelds` 等 OHOS 构建体系脚本），避免二进制、文档等非代码文件干扰度量。
-
-**目录剪枝**：上述规则只针对文件；目录层面默认自动排除版本控制与 IDE 私有目录（`.git`、`.svn`、`.hg`、`.idea`、`.vscode`），其下文件不参与任何指标计算；其余隐藏目录（如平台流水线的 `.gitcode`、`.github`）正常参与扫描。需要排除更多目录请使用 `exclude-dirs`。
+1. **`scc` 识别的文件**：`scc --by-file --no-gitignore` 识别出的全部文件进入候选集；`scc` 不识别的文件（例如 `.prelds`）不参与任何指标。Markdown、JSON/YAML、HTML 等 `scc` 识别的文本类型默认也计入代码规模与重复率，如需排除请配置 `allowed-extensions` 或 `exclude-dirs`。
+2. **目录剪枝**：默认自动排除版本控制与 IDE 私有目录（`.git`、`.svn`、`.hg`、`.idea`、`.vscode`），其下文件不参与任何指标计算；其余隐藏目录（如平台流水线的 `.gitcode`、`.github`）正常参与扫描。需要排除更多目录请使用 `exclude-dirs`。
+3. **`allowed-extensions` 显式指定（覆盖式）**：直接透传给 `scc --include-ext`，扫描范围与 `scc --include-ext <扩展名> <扫描源>` 的结果一致，**不叠加任何缺省白名单**，也不额外保留文件名特例。扩展名以逗号分隔（可带或不带前导 `.`），插件统一转小写后传给 scc。例如指定 `.h,.cpp`，只扫描这两类扩展名；`Makefile`、`CMakeLists.txt` 等按文件名识别的文件不会因扩展名列表被额外保留。
 
 **`.gitignore` / `.ignore` / `.sccignore` 不生效**：扫描范围只由上面的文件规则、目录剪枝与 `exclude-dirs` 决定，不读取仓库的 `.gitignore` / `.ignore` / `.sccignore`（scc 统计使用 `--no-gitignore` / `--no-ignore` / `--no-scc-ignore`）。被这些文件命中的代码文件仍会参与代码规模、重复率及函数级指标统计；如需排除，请显式配置 `exclude-dirs`。
 
@@ -412,9 +418,8 @@ GitCode Actions 只写上述中文概览键与下方「扫描结果链接」，�
 
 ## 依赖
 
-- **scc** — 代码行数统计（运行时按 runner 架构从插件 release 的 `scc-bins-*` 发行版下载 `scc-linux-<arch>.tar.gz`，校验同名 `.sha256` 后解压到进程私有临时目录使用；后续升级 scc 只需新建对应版本 release，无需改代码）
-  - 运行前提：Linux x64 / arm64 runner，需可访问 `api.gitcode.com` 与 `gitcode.com`，并预装 `curl`（用于下载 release 列表、校验文件与安装包）；下载与解压不保留共享缓存目录
-  - 版本选择：默认选择 `scc-bins-*` 中版本号最高的发行版（升级 scc 只需新建对应版本 release）；需要可复现时可通过环境变量 `CODE_METRICS_SCC_TAG` 指定具体 tag（如 `scc-bins-4.1.0`），实际使用的 tag 会输出到运行日志
+- **scc** — 文件集识别与代码行数统计（所有代码量指标的唯一口径，运行时按 runner 架构从插件 release 下载 `scc-linux-<arch>.tar.gz`，校验同名 `.sha256` 后解压到进程私有临时目录使用；后续升级 scc 只需新建 release，无需改代码）
+  - 版本选择：默认选择最新发布的、含所需资产与校验文件的 release（升级 scc 只需新建 release）；需要可复现时可通过环境变量 `CODE_METRICS_SCC_TAG` 指定具体 tag（如 `scc-bins-v1`），实际使用的 tag 会输出到运行日志
   - 离线或自备二进制：通过环境变量 `CODE_METRICS_SCC_PATH` 指定本地 scc 可执行文件（需 scc 4.x 及以上，以支持 `--no-config`、`--no-ignore`、`--no-scc-ignore` 参数）
-- **lizard** — 计算函数数、函数代码行数与圈复杂度（Python 包，运行时自动安装）
+- **lizard** — 识别函数、函数起止行与圈复杂度（Python 包，运行时自动安装）；函数代码行由函数体切片交给 scc 计数
 - **重复代码与文件重复检测** — 插件内置实现，无需额外依赖

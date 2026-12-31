@@ -17,7 +17,7 @@ jestRef.mock('child_process', () => ({
 const childProcess = require('child_process');
 const sccBinary = require('../src/utils/sccBinary');
 
-const TAG = 'scc-bins-4.1.0';
+const TAG = 'scc-bins-v1';
 const AMD_ASSET = 'scc-linux-amd64.tar.gz';
 const ARM_ASSET = 'scc-linux-arm64.tar.gz';
 const RELEASE_BASE = 'https://gitcode.com/openlibing/code-metrics-action/releases/download';
@@ -88,19 +88,20 @@ test('selectSccPlatform 仅支持 Linux x64/arm64', () => {
   expect(() => sccBinary.selectSccPlatform('linux', 'ia32')).toThrow('不支持的 CPU 架构 ia32');
 });
 
-test('selectLatestSccRelease 过滤非法项、预发布与缺资产发行版并选择最高版本', () => {
+test('selectLatestSccRelease 过滤预发布与缺资产发行版并选择列表中首个合规发行版', () => {
   expect(() => sccBinary.selectLatestSccRelease(null)).toThrow('scc 发行版列表格式异常');
   expect(sccBinary.selectLatestSccRelease([])).toBeNull();
   expect(sccBinary.selectLatestSccRelease([
     null,
-    { tag_name: 'v1.0.0' },
     { tag_name: 123 },
-    { tag_name: 'scc-bins-4.1' },
-    { tag_name: 'scc-bins-4.1.0', name: 'old' },
-    { tag_name: 'scc-bins-4.1.10', name: 'new' },
-    { tag_name: 'scc-bins-4.1.10', name: 'dup' },
-    { tag_name: 'scc-bins-4.0.9', name: 'old2' }
-  ])).toEqual({ tag_name: 'scc-bins-4.1.10', name: 'new' });
+    releaseObj(AMD_ASSET, 'scc-bins-4.2.0'),
+    releaseObj(AMD_ASSET, 'v1')
+  ], AMD_ASSET)).toEqual(releaseObj(AMD_ASSET, 'scc-bins-4.2.0'));
+  expect(sccBinary.selectLatestSccRelease([
+    { tag_name: 'v1.0.0' },
+    releaseObj(AMD_ASSET, 'scc-bins-4.2.0'),
+    releaseObj(AMD_ASSET, 'v1')
+  ], AMD_ASSET)).toEqual(releaseObj(AMD_ASSET, 'scc-bins-4.2.0'));
 
   const draftRelease = releaseObj(AMD_ASSET, 'scc-bins-4.3.0', { draft: true });
   const preRelease = releaseObj(AMD_ASSET, 'scc-bins-4.2.0', { prerelease: true });
@@ -114,17 +115,18 @@ test('selectLatestSccRelease 过滤非法项、预发布与缺资产发行版并
     [draftRelease, preRelease, missingChecksum, noAssets, complete],
     AMD_ASSET
   )).toEqual(complete);
-  // 不传 assetName 时只按版本选择（含无资产的预发布过滤）
+  // 不传 assetName 时只按列表顺序选择（含 draft/prerelease 过滤）
   expect(sccBinary.selectLatestSccRelease([draftRelease, complete])).toEqual(complete);
+  expect(sccBinary.selectLatestSccRelease([{ tag_name: 'v1.0.0' }, complete])).toEqual({ tag_name: 'v1.0.0' });
 });
 
-test('findSccReleaseByTag 校验 tag 并精确匹配非预发布发行版', () => {
+test('findSccReleaseByTag 精确匹配任意格式 tag 的非预发布发行版', () => {
   const release = releaseObj(AMD_ASSET);
   expect(sccBinary.findSccReleaseByTag([release], TAG)).toEqual(release);
   expect(sccBinary.findSccReleaseByTag([{ tag_name: TAG, draft: true }], TAG)).toBeNull();
   expect(sccBinary.findSccReleaseByTag([{ tag_name: TAG, prerelease: true }], TAG)).toBeNull();
   expect(sccBinary.findSccReleaseByTag([], TAG)).toBeNull();
-  expect(() => sccBinary.findSccReleaseByTag([], 'latest')).toThrow('scc 发行版 tag 格式非法');
+  expect(sccBinary.findSccReleaseByTag([{ tag_name: 'scc-bins-v1' }], TAG)).toEqual({ tag_name: 'scc-bins-v1' });
   expect(() => sccBinary.findSccReleaseByTag(null, TAG)).toThrow('scc 发行版列表格式异常');
 });
 
@@ -360,11 +362,12 @@ test('resolveSccBinary 覆盖发行版列表异常、无可选发行版与 tag �
       downloadText: () => JSON.stringify([releaseObj(AMD_ASSET, 'scc-bins-4.2.0')]),
       downloadFile: jestRef.fn()
     })).toThrow(`scc 发布包未就绪：未找到发行版 ${TAG}`);
+    // tag 不再限制格式，未命中时同样报「未找到发行版」
     expect(() => sccBinary.resolveSccBinary({
-      env: { CODE_METRICS_SCC_TAG: 'latest' }, platform: 'linux', arch: 'x64', tmpRoot: tmp,
+      env: { CODE_METRICS_SCC_TAG: 'not-exist' }, platform: 'linux', arch: 'x64', tmpRoot: tmp,
       downloadText: () => '[]',
       downloadFile: jestRef.fn()
-    })).toThrow('scc 发行版 tag 格式非法');
+    })).toThrow('scc 发布包未就绪：未找到发行版 not-exist');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

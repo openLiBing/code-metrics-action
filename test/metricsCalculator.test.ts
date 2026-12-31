@@ -6,7 +6,10 @@ import { MetricsCalculator } from '../src/calculators/MetricsCalculator';
 
 test('mergeFileDetails 以 sloc 为基础合并 lizard/duplication 文件明细', () => {
   const merged = MetricsCalculator.mergeFileDetails(
-    [{ filePath: 'a.js', language: 'JavaScript', loc: 10, commentLines: 2 }],
+    [
+      { filePath: 'a.js', language: 'JavaScript', loc: 10, commentLines: 2 },
+      { filePath: 'b.js', language: 'JavaScript', loc: 12, commentLines: 0 }
+    ],
     [
       {
         filePath: 'a.js',
@@ -18,7 +21,7 @@ test('mergeFileDetails 以 sloc 为基础合并 lizard/duplication 文件明细'
     ],
     [
       { filePath: 'a.js', duplicationRate: 10, duplicationLineCount: 1, duplicatedFiles: ['b.js'] },
-      { filePath: 'b.prelds', totalLines: 12, duplicationRate: 50, duplicationLineCount: 6 }
+      { filePath: 'b.js', duplicationRate: 50, duplicationLineCount: 6 }
     ]
   );
 
@@ -30,11 +33,29 @@ test('mergeFileDetails 以 sloc 为基础合并 lizard/duplication 文件明细'
   expect(a.duplicationRate).toBe(10);
   expect(a.duplicatedFiles).toEqual(['b.js']);
 
-  // duplication 独有文件：loc 用 totalLines 兜底
-  const b = merged.find((d) => d.filePath === 'b.prelds')!;
+  // 只有 duplication 明细的文件：loc 仍取 sloc 的代码行（scc 是代码量唯一来源）
+  const b = merged.find((d) => d.filePath === 'b.js')!;
   expect(b.loc).toBe(12);
-  expect(b.language).toBe('');
+  expect(b.language).toBe('JavaScript');
+  expect(b.functionCount).toBe(0);
+  expect(b.avgFunctionLoc).toBeNull();
+  expect(b.avgCyclomaticComplexity).toBeNull();
   expect(b.duplicationLineCount).toBe(6);
+});
+
+test('mergeFileDetails 对不在 scc 文件集中的 lizard / duplication 明细直接抛错（不再兜底新增行）', () => {
+  const slocDetails = [{ filePath: 'a.js', language: 'JavaScript', loc: 10, commentLines: 2 }];
+  expect(() => MetricsCalculator.mergeFileDetails(
+    slocDetails,
+    [{ filePath: 'x.js', functionCount: 1, avgFunctionLoc: 5, avgCyclomaticComplexity: 2, functionDetails: [] }],
+    []
+  )).toThrow('lizard 文件不在 scc 文件集中（x.js）');
+
+  expect(() => MetricsCalculator.mergeFileDetails(
+    slocDetails,
+    [],
+    [{ filePath: 'y.prelds', duplicationRate: 50, duplicationLineCount: 6 }]
+  )).toThrow('duplication 文件不在 scc 文件集中（y.prelds）');
 });
 
 test('mergeResults 合并总体指标并保留明细数组', () => {
@@ -80,16 +101,48 @@ test('mergeResults 合并总体指标并保留明细数组', () => {
 
 test('mergeFileDetails 无函数文件的两个均值指标保持 null', () => {
   const merged = MetricsCalculator.mergeFileDetails(
-    [{ filePath: 'readme.yaml', language: 'YAML', loc: 10, commentLines: 0 }],
+    [
+      { filePath: 'readme.yaml', language: 'YAML', loc: 10, commentLines: 0 },
+      { filePath: 'config.json', language: 'JSON', loc: 5, commentLines: 0 }
+    ],
     [],
-    [{ filePath: 'config.json', totalLines: 5, duplicationRate: 0, duplicationLineCount: 0 }]
+    [{ filePath: 'config.json', duplicationRate: 0, duplicationLineCount: 0 }]
   );
 
+  expect(merged.length).toBe(2);
   for (const detail of merged) {
     expect(detail.functionCount).toBe(0);
     expect(detail.avgFunctionLoc).toBeNull();
     expect(detail.avgCyclomaticComplexity).toBeNull();
   }
+  expect(merged.find((d) => d.filePath === 'config.json')!.loc).toBe(5);
+});
+
+test('mergeResults 剥离 sloc 的内部文件集字段，不进入上报结构', () => {
+  const result = MetricsCalculator.mergeResults(
+    {
+      codeScale: 10,
+      files: [{ filePath: 'a.js', absolutePath: '/repo/a.js', language: 'JavaScript', loc: 10, commentLines: 0 }],
+      fileDetails: [{ filePath: 'a.js', language: 'JavaScript', loc: 10, commentLines: 0 }]
+    },
+    { averageFunctionLoc: null, fileDetails: [] },
+    { totalCodeDuplicationRate: 0, fileDetails: [] }
+  );
+  expect(result.codeScale).toBe(10);
+  expect((result as any).files).toBeUndefined();
+  expect(result.fileDetails).toEqual([{
+    filePath: 'a.js',
+    language: 'JavaScript',
+    loc: 10,
+    commentLines: 0,
+    functionCount: 0,
+    avgFunctionLoc: null,
+    avgCyclomaticComplexity: null,
+    functionDetails: [],
+    duplicationRate: 0,
+    duplicationLineCount: 0,
+    duplicatedFiles: []
+  }]);
 });
 
 test('validate 校验 5 项必需指标', () => {

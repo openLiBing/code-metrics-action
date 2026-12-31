@@ -56668,8 +56668,9 @@ Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.MetricsCalculator = void 0;
 class MetricsCalculator {
     static mergeResults(slocResult, lizardResult, duplicationResult) {
-        // 合并总体指标（排除 fileDetails / identicalFileDetails / duplicationOccurrences，单独处理）
-        const { fileDetails: slocFileDetails, ...slocMetrics } = slocResult;
+        // 合并总体指标（排除 fileDetails / files / identicalFileDetails / duplicationOccurrences，单独处理）
+        // files 是 sloc 检测器产出的唯一文件集 S（含绝对路径），仅供 lizard / duplication 消费，不进入上报指标
+        const { fileDetails: slocFileDetails, files: _slocFiles, ...slocMetrics } = slocResult;
         const { fileDetails: lizardFileDetails, ...lizardMetrics } = lizardResult;
         // 显式提取 duplicationOccurrences，避免被 ...duplicationMetrics 散开混入总体指标
         const { fileDetails: duplicationFileDetails, identicalFileDetails, duplicationOccurrences, ...duplicationMetrics } = duplicationResult;
@@ -56714,6 +56715,7 @@ class MetricsCalculator {
             });
         }
         // 合并 lizard 的 fileDetails（按 filePath 匹配）
+        // 文件集以 scc 为唯一来源：lizard / duplication 的明细只会落在 scc 文件集内的文件上
         for (const detail of lizardFileDetails) {
             const existing = fileMap.get(detail.filePath);
             if (existing) {
@@ -56723,19 +56725,7 @@ class MetricsCalculator {
                 existing.functionDetails = detail.functionDetails || [];
             }
             else {
-                fileMap.set(detail.filePath, {
-                    filePath: detail.filePath,
-                    language: '',
-                    loc: 0,
-                    commentLines: 0,
-                    functionCount: detail.functionCount || 0,
-                    avgFunctionLoc: detail.avgFunctionLoc ?? null,
-                    avgCyclomaticComplexity: detail.avgCyclomaticComplexity ?? null,
-                    functionDetails: detail.functionDetails || [],
-                    duplicationRate: 0,
-                    duplicationLineCount: 0,
-                    duplicatedFiles: []
-                });
+                throw new Error(`lizard 文件不在 scc 文件集中（${detail.filePath}）`);
             }
         }
         // 合并 duplication 的 fileDetails（按 filePath 匹配）
@@ -56749,23 +56739,7 @@ class MetricsCalculator {
                 existing.snapshotData = detail.snapshotData || null;
             }
             else {
-                // duplication 独有文件（scc 不识别其扩展名，如 .prelds）：
-                // loc 用 duplication 检测携带的 totalLines 兜底（本地"非空非注释"口径），
-                // 避免 loc=0 但 duplicationLineCount>0 的矛盾展示
-                fileMap.set(detail.filePath, {
-                    filePath: detail.filePath,
-                    language: '',
-                    loc: detail.totalLines || 0,
-                    commentLines: 0,
-                    functionCount: 0,
-                    avgFunctionLoc: null,
-                    avgCyclomaticComplexity: null,
-                    functionDetails: [],
-                    duplicationRate: detail.duplicationRate || 0,
-                    duplicationLineCount: detail.duplicationLineCount || 0,
-                    duplicatedFiles: detail.duplicatedFiles || [],
-                    snapshotData: detail.snapshotData || null
-                });
+                throw new Error(`duplication 文件不在 scc 文件集中（${detail.filePath}）`);
             }
         }
         return [...fileMap.values()];
@@ -56924,56 +56898,54 @@ const path = __nccwpck_require__(6928);
 const crypto = __nccwpck_require__(6982);
 const BaseDetector = __nccwpck_require__(1504);
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
-const fileCollector_1 = __nccwpck_require__(8124);
-const errorSummary_1 = __nccwpck_require__(1307);
-const sccArgs_1 = __nccwpck_require__(7691);
+const sccCodeCounter_1 = __nccwpck_require__(9759);
 const sccBinary_1 = __nccwpck_require__(2419);
+const errorSummary_1 = __nccwpck_require__(1307);
+const sccLineClassifier_1 = __nccwpck_require__(6053);
+/** 逐文件原始字节 MD5 的分块读缓冲大小 */
+const HASH_CHUNK_SIZE = 1024 * 1024;
 class DuplicationDetector extends BaseDetector {
     constructor(config = {}) {
         super(config);
         // 与华为云 cmetrics 官方定义对齐："非空非注释行连续 10 行相同的代码片段是重复代码"
         // - minLines=10：连续源代码行至少 10 行才算一次重复
         this.minLines = config.minLines || 10;
-        this.allowedExtensions = config.allowedExtensions || [];
     }
-    async detect(source, slocResult = null) {
-        // 支持单个路径或多个路径
-        const sources = Array.isArray(source) ? source : [source];
-        const excludeDirs = this.config.excludeDirs || [];
-        // 相对路径基准：优先用 git 仓库根目录，确保返回的是仓库根的相对全路径
-        // （source-dir 可能是子目录，用 sources 做基准会把子目录前缀也剥掉，只剩文件名）
-        const gitRoot = this.findGitRoot(sources[0]);
-        const pathBase = gitRoot ? [gitRoot] : sources;
-        // scc 的总体代码行数（codeScale），作为总重复率的分母
-        const codeScale = slocResult ? slocResult.codeScale : null;
-        // scc 每个文件的 loc 作为该文件重复率的权威分母，保证与上报的 loc 完全一致
+    async detect(slocResult = null) {
+        // 文件集 S：只分析 scc 文件集中的文件，绝对路径 → 上报相对路径 / scc loc 均取自 sloc
+        const sccFiles = (slocResult && Array.isArray(slocResult.files)) ? slocResult.files : [];
+        // key 统一为 '/' 分隔符：行级检测等内部 Map 的 key 均已归一化，Windows 下需一致才能反查
+        const relByAbsolute = new Map();
         const locByRel = new Map();
-        if (slocResult && Array.isArray(slocResult.fileDetails)) {
-            for (const d of slocResult.fileDetails) {
-                if (d && d.filePath)
-                    locByRel.set(d.filePath, Number(d.loc) || 0);
+        const languageByAbsolute = new Map();
+        const uniqueFiles = [];
+        for (const file of sccFiles) {
+            const absolutePath = String(file.absolutePath);
+            if (!relByAbsolute.has(absolutePath.replace(/\\/g, '/'))) {
+                uniqueFiles.push(absolutePath);
             }
+            relByAbsolute.set(absolutePath.replace(/\\/g, '/'), file.filePath);
+            locByRel.set(file.filePath, Number(file.loc) || 0);
+            languageByAbsolute.set(absolutePath.replace(/\\/g, '/'), String(file.language || ''));
         }
-        // 收集所有文件
-        const allFiles = [];
-        for (const src of sources) {
-            const files = fileCollector_1.FileCollector.collectFiles(src, excludeDirs, this.allowedExtensions);
-            allFiles.push(...files);
+        // scc 的总体代码行数（codeScale），作为总重复率的分母（scc 唯一来源，缺失即失败）
+        const codeScale = slocResult ? slocResult.codeScale : null;
+        if (typeof codeScale !== 'number' || Number.isNaN(codeScale)) {
+            throw new Error('duplication 缺少 scc 代码规模（codeScale），无法计算总重复率');
         }
-        const uniqueFiles = [...new Set(allFiles)];
         if (uniqueFiles.length === 0) {
             return this.getEmptyResult();
         }
+        // 绝对路径 → 上报相对路径（与 sloc 的 fileDetails 完全一致；查不到即路径不一致，按失败处理）
+        const toRel = (absolutePath) => DuplicationDetector.toSccRelativePath(relByAbsolute, absolutePath);
         // scc 口径有效行 < minLines 的文件不参与重复检测（第二道防线）：
         // 即使插件注释规则与 scc 口径出现不一致（如历史 bug：CMakeLists.txt 的 #[[ ]]
         // 注释体被当有效行），纯注释撑起的 10 行窗口也会在文件级被拦截，
         // 与 cmetrics "≥10 个有效代码行才算重复"的定义对齐。
-        // 仅当 slocResult 中确有该文件的 loc 记录时过滤（路径不匹配/scc 不识别的文件保守放行）。
         let locFiltered = 0;
         const effectiveFiles = [];
         for (const file of uniqueFiles) {
-            const rel = this.toRelativePath(file, pathBase);
-            const loc = locByRel.get(rel);
+            const loc = locByRel.get(toRel(file));
             if (loc !== undefined && loc < this.minLines) {
                 locFiltered++;
                 continue;
@@ -56986,7 +56958,8 @@ class DuplicationDetector extends BaseDetector {
         const fileContents = new Map();
         const fileSourceLineMaps = new Map();
         const analyzableFiles = [];
-        let totalSourceLines = 0;
+        // 可分析文件读取时顺带计算原始字节 MD5，避免指纹阶段二次整文件读取
+        const fileFingerprints = new Map();
         let binarySkipped = 0;
         for (const file of effectiveFiles) {
             try {
@@ -56997,12 +56970,13 @@ class DuplicationDetector extends BaseDetector {
                     binarySkipped++;
                     continue;
                 }
-                const content = fs.readFileSync(file, 'utf8');
+                const buffer = fs.readFileSync(file);
+                const content = buffer.toString('utf8');
                 fileContents.set(file, content);
-                const sourceLineMap = this.buildSourceLineMap(content, file);
+                fileFingerprints.set(file, crypto.createHash('md5').update(buffer).digest('hex'));
+                const sourceLineMap = this.buildSourceLineMap(content, file, languageByAbsolute.get(file.replace(/\\/g, '/')));
                 fileSourceLineMaps.set(file, sourceLineMap);
                 analyzableFiles.push(file);
-                totalSourceLines += sourceLineMap.sourceCount;
             }
             catch (error) {
                 // 读取文件失败不再跳过：重复率统计缺少任一文件即视为本次扫描失败
@@ -57012,31 +56986,49 @@ class DuplicationDetector extends BaseDetector {
         if (binarySkipped > 0) {
             console.log(`[duplication] Skipped ${binarySkipped} binary files (NUL byte sniffing)`);
         }
+        // 完全一致文件计数（用于总文件重复率），分子与分母必须同属 scc 文件集 S：
+        // 行级检测会跳过二进制与 loc < minLines 的文件，这里为 S 全集统一计算原始字节指纹。
+        // 原始字节口径也用于重复块等价类判定，避免「trim 后内容相同」与「原始字节相同」不一致。
+        // scc Code=0 的空文件 / 纯注释文件不参与分子（空占位文件会虚高文件重复率），分母仍为 |S|。
+        for (const file of uniqueFiles) {
+            if (fileFingerprints.has(file)) {
+                continue;
+            }
+            if ((locByRel.get(toRel(file)) || 0) === 0) {
+                continue;
+            }
+            try {
+                fileFingerprints.set(file, DuplicationDetector.hashFileChunked(file));
+            }
+            catch (error) {
+                throw new Error(`duplication 读取文件失败（${path.basename(file)}）: ${(0, errorSummary_1.summarizeError)(error)}`);
+            }
+        }
         // 行级跨文件匹配（与 cmetrics 官方定义对齐："非空非注释行连续 10 行相同"）；
         // 仅传入已构建源代码行映射的可分析文件，二进制等被跳过文件不参与行级匹配
         const lineResult = this.detectWithLineLevel(analyzableFiles, fileSourceLineMaps);
         // 用 scc 对每个文件的重复行重新计数（分子分母同工具同口径，保证与 loc 完全一致）
-        const sccDupByRel = this.countDuplicatedLinesWithScc(lineResult.fileDuplicatedLines, fileContents, pathBase);
+        const sccDupByRel = this.countDuplicatedLinesWithScc(lineResult.fileDuplicatedLines, fileContents, toRel);
         // 使用 let 声明：buildContextSegments 会返回带 snapshotData 的新 fileDetails
-        let fileDetails = this.calculateFileDetailsFromLines(lineResult.fileDuplicatedLines, fileSourceLineMaps, pathBase, locByRel, sccDupByRel);
+        let fileDetails = this.calculateFileDetailsFromLines(lineResult.fileDuplicatedLines, fileSourceLineMaps, toRel, locByRel, sccDupByRel);
         // 从共享滑动窗口构建重复块出现位置（窗口级 union-find 分组，自动去重）
-        const duplicationOccurrences = this.buildDuplicationOccurrences(lineResult.fileSourceLines, fileContents, pathBase, lineResult.sharedHashWindows);
+        const duplicationOccurrences = this.buildDuplicationOccurrences(lineResult.fileSourceLines, fileContents, toRel, lineResult.sharedHashWindows, fileFingerprints);
         // 为有重复的文件构建上下文片段快照（重复块±5行），挂到 fileDetail.snapshotData
-        fileDetails = this.buildContextSegments(fileDetails, duplicationOccurrences, fileContents, pathBase);
+        fileDetails = this.buildContextSegments(fileDetails, duplicationOccurrences, fileContents, toRel);
         const duplicatedLines = fileDetails.reduce((sum, d) => sum + d.duplicationLineCount, 0);
-        // 分母：优先用传入的 codeScale（与 cmetrics 和华为云保持一致）
-        // 如果没有 codeScale，则用本地统计的源代码行总数
-        const denominator = codeScale || totalSourceLines;
+        // 分母：scc 代码规模（与 cmetrics 和华为云保持一致，scc 唯一来源）
+        const denominator = codeScale;
         const duplicationRate = denominator > 0
             ? parseFloat(((duplicatedLines / denominator) * 100).toFixed(2))
             : 0;
-        // 完全一致文件计数（用于总文件重复率）
-        const identicalFileCount = this.calculateFileDuplication(fileContents);
+        // 完全一致文件计数（用于总文件重复率），分子与分母必须同属 scc 文件集 S：
+        // 指纹已在行级检测前统一按原始字节计算。
+        const identicalFileCount = this.calculateFileDuplication(fileFingerprints);
         const fileDuplicationRate = uniqueFiles.length > 0
             ? parseFloat(((identicalFileCount / uniqueFiles.length) * 100).toFixed(2))
             : 0;
         // 计算完全一致文件的详情（用于总文件重复率下钻）
-        const identicalFileDetails = this.calculateIdenticalFileDetails(fileContents, pathBase);
+        const identicalFileDetails = this.calculateIdenticalFileDetails(fileFingerprints, toRel);
         return {
             totalCodeDuplicationRate: duplicationRate,
             totalFileDuplicationRate: fileDuplicationRate,
@@ -57128,7 +57120,7 @@ class DuplicationDetector extends BaseDetector {
      * - 过滤为源代码行（剔除空行/注释行）
      * - 只含有重复的文件入 fileDetails（无重复文件由 sloc 基础记录覆盖）
      */
-    calculateFileDetailsFromLines(fileDuplicatedLines, fileSourceLineMaps, sources, locByRel, sccDupByRel) {
+    calculateFileDetailsFromLines(fileDuplicatedLines, fileSourceLineMaps, toRel, locByRel, sccDupByRel) {
         const fileDetails = [];
         for (const [file, duplicatedLineSet] of fileDuplicatedLines) {
             // 兼容路径分隔符：detectWithLineLevel 内部统一用 '/'，fileSourceLineMaps 的 key 是原始路径
@@ -57137,27 +57129,24 @@ class DuplicationDetector extends BaseDetector {
             if (!sourceLineMap) {
                 throw new Error(`duplication 缺少文件源代码行映射（${path.basename(file)}）`);
             }
-            // 分母：优先用 scc 每个文件的 loc（与上报的 loc 完全一致），否则回退到本地分类统计
-            const filePath = this.toRelativePath(file, sources);
-            const sccLoc = locByRel ? locByRel.get(filePath) : undefined;
-            const totalFileSourceLines = (sccLoc !== undefined && sccLoc > 0) ? sccLoc : sourceLineMap.sourceCount;
-            // 重复行数：优先用 scc 的重数结果（与分母同工具同口径，保证重复率明细中的
+            // 分母：scc 每个文件的 loc（与上报的 loc 完全一致），scc 唯一来源，缺失即失败
+            const filePath = toRel(file);
+            const sccLoc = locByRel.get(filePath);
+            if (sccLoc === undefined) {
+                throw new Error(`duplication 缺少文件的 scc 代码行数（${path.basename(file)}）`);
+            }
+            const totalFileSourceLines = sccLoc;
+            // 重复行数：scc 的重数结果（与分母同工具同口径，保证重复率明细中的
             // 有效代码行与代码规模文件级明细一致，杜绝 >100%）；整张统计缺失按扫描失败处理，
-            // 单文件缺少 scc 条目（scc 不识别的扩展名，如 .prelds）时回退行级匹配计数，
-            // 与分母回退本地 sourceCount 的口径保持一致，避免重复块存在而文件级重复行记 0。
+            // 单文件缺少条目同样按失败处理（文件集来自 scc，不应出现 scc 无结果的情况）
             if (!sccDupByRel) {
                 throw new Error('duplication 缺少 scc 重复行统计结果');
             }
-            let duplicatedSourceLines;
-            if (sccDupByRel.has(filePath)) {
-                duplicatedSourceLines = sccDupByRel.get(filePath);
-            }
-            else {
-                console.warn(`[duplication] scc 未返回该文件的重复行统计，回退行级匹配计数：${filePath}`);
-                duplicatedSourceLines = duplicatedLineSet.size;
+            if (!sccDupByRel.has(filePath)) {
+                throw new Error(`duplication scc 未返回该文件的重复行统计（${path.basename(file)}）`);
             }
             // 块注释边界等极端情况下抽取行重数可能略超全集，按分母封顶
-            duplicatedSourceLines = Math.min(duplicatedSourceLines, totalFileSourceLines);
+            const duplicatedSourceLines = Math.min(sccDupByRel.get(filePath), totalFileSourceLines);
             if (duplicatedSourceLines === 0)
                 continue; // 全是注释/空行：不入 fileDetails
             const duplicationRate = totalFileSourceLines > 0
@@ -57166,11 +57155,7 @@ class DuplicationDetector extends BaseDetector {
             fileDetails.push({
                 filePath: filePath,
                 duplicationRate,
-                duplicationLineCount: duplicatedSourceLines,
-                // 该文件的有效代码行数（scc loc 优先，无则本地分类统计）。
-                // scc 不识别的扩展名（如 .prelds）不会出现在 sloc fileDetails 中，
-                // 合并时用该值兜底 loc，避免 loc=0 但 duplicationLineCount>0 的矛盾展示
-                totalLines: totalFileSourceLines
+                duplicationLineCount: duplicatedSourceLines
             });
         }
         return fileDetails;
@@ -57184,77 +57169,55 @@ class DuplicationDetector extends BaseDetector {
      *
      * @param {Map<string, Set<number>>} fileDuplicatedLines 文件 → 重复物理行号集合
      * @param {Map<string, string>} fileContents 文件 → 内容
-     * @param {string[]} sources 源目录（用于相对路径对齐）
+     * @param {Function} toRel 绝对路径 → 上报相对路径（scc 文件集 S 的映射）
      * @returns {Map<string, number>} 相对路径 → 重复有效行数（scc 口径）
      */
-    countDuplicatedLinesWithScc(fileDuplicatedLines, fileContents, sources) {
+    countDuplicatedLinesWithScc(fileDuplicatedLines, fileContents, toRel) {
         if (!fileDuplicatedLines || fileDuplicatedLines.size === 0) {
             return new Map();
         }
-        const os = __nccwpck_require__(857);
-        const { execFileSync } = __nccwpck_require__(5317);
         const sccPath = DuplicationDetector.getSccBinPath();
-        // 临时镜像目录：mkdtemp 防并发冲突，finally 统一清理
-        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dup-scc-'));
-        try {
-            for (const [file, lineSet] of fileDuplicatedLines) {
-                // 兼容路径分隔符：fileDuplicatedLines 的 key 是归一化为 '/' 的路径，
-                // Windows 下 fileContents 的 key 为原始反斜杠路径，需双向回退查找
-                const content = fileContents.get(file)
-                    || fileContents.get(file.replace(/\//g, '\\'))
-                    || fileContents.get(file.replace(/\\/g, '/'));
-                if (!content) {
-                    throw new Error(`duplication 缺少文件内容（${path.basename(file)}）`);
-                }
-                const lines = content.replace(/\r\n|\r/g, '\n').split('\n');
-                // 按物理行号升序抽取重复行内容，保持原相对路径与扩展名写入镜像
-                const dupTexts = [...lineSet].sort((a, b) => a - b)
-                    .filter((n) => lines[n - 1] !== undefined)
-                    .map((n) => lines[n - 1]);
-                if (dupTexts.length === 0)
-                    continue;
-                const relPath = this.toRelativePath(file, sources);
-                const dest = path.join(tmpRoot, ...relPath.split('/'));
-                fs.mkdirSync(path.dirname(dest), { recursive: true });
-                fs.writeFileSync(dest, dupTexts.join('\n') + '\n', 'utf8');
+        const entries = [];
+        for (const [file, lineSet] of fileDuplicatedLines) {
+            // 兼容路径分隔符：fileDuplicatedLines 的 key 是归一化为 '/' 的路径，
+            // Windows 下 fileContents 的 key 为原始反斜杠路径，需双向回退查找
+            const content = fileContents.get(file)
+                || fileContents.get(file.replace(/\//g, '\\'))
+                || fileContents.get(file.replace(/\\/g, '/'));
+            if (!content) {
+                throw new Error(`duplication 缺少文件内容（${path.basename(file)}）`);
             }
-            // 公共参数（--no-gitignore / --no-config 等）集中在 utils/sccArgs.ts，与代码规模统计共用
-            const output = execFileSync(sccPath, [...sccArgs_1.SCC_COMMON_ARGS, tmpRoot], {
-                encoding: 'utf8',
-                maxBuffer: 100 * 1024 * 1024,
-                timeout: 300000,
-                stdio: ['pipe', 'pipe', 'pipe']
-            });
-            const sccResult = JSON.parse(output.trim());
-            const dupByRel = new Map();
-            for (const lang of sccResult) {
-                for (const f of (lang.Files || [])) {
-                    const name = f.Location || f.Name || '';
-                    if (!name)
-                        continue;
-                    const rel = path.relative(tmpRoot, name).replace(/\\/g, '/');
-                    dupByRel.set(rel, f.Code || 0);
-                }
-            }
-            console.log(`[duplication] scc recount done for ${dupByRel.size} duplicated files`);
-            return dupByRel;
+            const lines = content.replace(/\r\n|\r/g, '\n').split('\n');
+            const shebang = lines[0]?.startsWith('#!') ? lines[0] : undefined;
+            // 按物理行号升序抽取重复行内容，保持原相对路径与扩展名写入镜像
+            const dupTexts = [...lineSet].sort((a, b) => a - b)
+                .filter((n) => lines[n - 1] !== undefined)
+                .map((n) => lines[n - 1]);
+            if (dupTexts.length === 0)
+                continue;
+            entries.push({ path: toRel(file), lines: dupTexts, shebang });
         }
-        catch (error) {
-            if (error && /^duplication /.test(error.message || '')) {
-                throw error;
-            }
-            throw new Error(`duplication 的 scc 重复行统计失败: ${(0, errorSummary_1.summarizeError)(error)}`);
+        return (0, sccCodeCounter_1.countCodeLinesByFile)(sccPath, entries, 'duplication 的 scc 重复行统计失败');
+    }
+    /**
+     * 绝对路径 → 上报相对路径：只在 scc 文件集 S 的映射（key 已归一化为 '/'）中查找。
+     * 查不到说明内部路径与 scc 文件集不一致，按失败处理，不再用 path.relative 自行推导。
+     *
+     * @param {Map<string, string>} relByAbsolute scc 文件集映射（'/' 归一化绝对路径 → 上报相对路径）
+     * @param {string} absolutePath 待转换的绝对路径（任意分隔符）
+     * @returns {string} 与 sloc 的 fileDetails 一致的上报相对路径
+     */
+    static toSccRelativePath(relByAbsolute, absolutePath) {
+        const rel = relByAbsolute.get(String(absolutePath).replace(/\\/g, '/'));
+        if (rel === undefined) {
+            throw new Error(`duplication 文件不在 scc 文件集中（${path.basename(absolutePath)}）`);
         }
-        finally {
-            try {
-                fs.rmSync(tmpRoot, { recursive: true, force: true });
-            }
-            catch (e) { /* 忽略清理异常 */ }
-        }
+        return rel;
     }
     /**
      * 获取 scc 二进制路径：通过 utils/sccBinary 按 runner 架构从 release 发行版
      * （scc-bins-*）下载、校验、解压；保证重复率分子分母使用同一个 scc。
+     * 保留静态方法形态作为测试 spy 入口。
      *
      * @returns {string} scc 可执行路径；获取失败抛出 Error（按扫描失败处理）
      */
@@ -57266,172 +57229,23 @@ class DuplicationDetector extends BaseDetector {
             throw new Error(`duplication 获取 scc 可执行文件失败: ${(0, errorSummary_1.summarizeError)(e)}`);
         }
     }
-    // 语言 → 注释/多行字符串规则（与 scc 的"有效代码行"语义对齐）
-    // hashIsCode=true：C/C++ 预处理指令（#include/#define 等）计入代码行（scc 计入）
-    // mlStrings：Python 三引号 docstring 按注释处理（scc 不计入代码行）
-    // blockComments：多组块注释标记（如 CMake 的 #[[ ]]），进入后直到对应结束标记出现
-    static getLanguageConfig(ext, fileName) {
-        const e = (ext || '').toLowerCase();
-        // CMake 按文件名/扩展名识别（与 scc 一致）：CMakeLists.txt / *.cmake。
-        // 支持行注释 # 与方括号块注释 #[[ ]]（#[==[ 变体罕见，暂不支持）。
-        // 此前 CMakeLists.txt 按 .txt 走 default 规则，#[[ ]] 注释体被当成有效代码行，
-        // 导致纯 license 注释撑起 10 行窗口被判重复块（scc 口径 loc=2 的矛盾现象）。
-        const base = (fileName || '').toLowerCase();
-        if (base === 'cmakelists.txt' || e === '.cmake') {
-            return { lineComments: ['#'], blockStart: null, blockEnd: null,
-                blockComments: [['#[[', ']]']], mlStrings: [], hashIsCode: false };
-        }
-        switch (e) {
-            case '.c':
-            case '.cpp':
-            case '.cc':
-            case '.cxx':
-            case '.h':
-            case '.hpp':
-            case '.cuh':
-                return { lineComments: ['//'], blockStart: '/*', blockEnd: '*/', mlStrings: [], hashIsCode: true };
-            case '.java':
-            case '.js':
-            case '.mjs':
-            case '.cjs':
-            case '.ts':
-            case '.go':
-            case '.cs':
-            case '.scala':
-            case '.kt':
-            case '.kts':
-            case '.swift':
-            case '.rs':
-                return { lineComments: ['//'], blockStart: '/*', blockEnd: '*/', mlStrings: [], hashIsCode: false };
-            case '.php':
-                return { lineComments: ['//', '#'], blockStart: '/*', blockEnd: '*/', mlStrings: [], hashIsCode: false };
-            case '.py':
-                return { lineComments: ['#'], blockStart: null, blockEnd: null, mlStrings: ['"""', "'''"], hashIsCode: false };
-            case '.rb':
-                // Ruby 块注释：=begin ... =end（必须位于行首），行注释为 #
-                return { lineComments: ['#'], blockStart: '=begin', blockEnd: '=end', mlStrings: [], hashIsCode: false };
-            default:
-                // 未知语言：保守兜底，覆盖 C 风格与 # 注释
-                return { lineComments: ['//', '#'], blockStart: '/*', blockEnd: '*/', mlStrings: [], hashIsCode: false };
-        }
-    }
-    static startsWithAny(text, markers) {
-        for (const m of markers) {
-            if (text.startsWith(m))
-                return true;
-        }
-        return false;
-    }
-    // 判断一行是否以某个多行字符串标记开始；若同一行内已闭合则返回 null（不进入状态）
-    static openMlString(text, markers) {
-        for (const m of markers) {
-            if (text.startsWith(m)) {
-                return text.slice(m.length).includes(m) ? null : m;
-            }
-        }
-        return null;
-    }
-    // 判断一行中（非行首）是否出现三引号字符串标记。
-    // 与 scc 语义对齐：行首的三引号是 docstring（注释），行中的三引号是字符串字面量（计入代码行）。
-    // 返回 { marker, open }：open=true 表示该行打开了未在同行闭合的多行字符串；open=false 表示同行已闭合。
-    static findMidLineMlString(line, markers) {
-        for (const m of markers) {
-            const idx = line.indexOf(m);
-            // 只处理出现在行中的标记；行首由调用方走 docstring 分支
-            if (idx > 0) {
-                const after = line.slice(idx + m.length);
-                return { marker: m, open: !after.includes(m) };
-            }
-        }
-        return null;
-    }
-    // 逐文件构建"有效代码行"分析：与 scc 口径完全一致
-    // - 剔除空行、行注释、块注释、行首三引号 docstring（注释）
-    // - 行中三引号多行字符串（如 x = '''...'''）整块计入代码行（含内部空白行）
-    // - C/C++ 预处理指令（#include/#define 等）计入代码行
-    // 返回 { lineMap: 行号→是否有效代码行, sourceCount, sourceLines: [{lineNum,text}] }
-    buildSourceLineMap(content, filePath) {
+    // 逐文件构建"有效代码行"分析：语言规则来自 scc v4.1.0 languages.json，
+    // 分类状态机逐字节移植 scc countLoopGeneric，保证与 scc 的 Code 行集合一致
+    // 返回 { sourceLines: [{lineNum,text}] }（scc 分类出的代码行）
+    buildSourceLineMap(content, filePath, languageName) {
         const lines = content.split('\n');
-        const lang = DuplicationDetector.getLanguageConfig(filePath ? path.extname(filePath) : '', filePath ? path.basename(filePath) : '');
-        const lineMap = new Map();
+        const classification = (0, sccLineClassifier_1.classifySccLines)(String(content), filePath ? String(filePath) : '', languageName === undefined || languageName === null ? undefined : String(languageName));
         const sourceLines = [];
-        let sourceCount = 0;
-        let inBlock = null; // 块注释结束标记（null=不在块注释中；支持多组标记，如 CMake #[[ ]]）
-        let inDocstring = null; // 行首三引号 docstring（注释）的结束标记
-        let inMlStringCode = null; // 行中三引号多行字符串（代码）的结束标记
         for (let i = 0; i < lines.length; i++) {
-            const trimmed = lines[i].trim();
-            let isCode = false;
-            if (inBlock !== null) {
-                // 块注释中：查找当前组的结束标记
-                if (trimmed.includes(inBlock))
-                    inBlock = null;
-            }
-            else if (inDocstring) {
-                // docstring（注释）中：查找结束标记
-                if (trimmed.includes(inDocstring))
-                    inDocstring = null;
-            }
-            else if (inMlStringCode) {
-                // 行中多行字符串中：整块计入代码行（含空白行），查找结束标记
-                isCode = true;
-                if (trimmed.includes(inMlStringCode))
-                    inMlStringCode = null;
-            }
-            else if (trimmed.length === 0) {
-                // 空行
-            }
-            else if (lang.mlStrings.length > 0 && DuplicationDetector.startsWithAny(trimmed, lang.mlStrings)) {
-                // 行首三引号 → docstring，视为注释不计入代码行；未闭合则进入状态
-                const marker = DuplicationDetector.openMlString(trimmed, lang.mlStrings);
-                if (marker !== null)
-                    inDocstring = marker;
-            }
-            else if (lang.blockComments
-                && DuplicationDetector.startsWithAny(trimmed, lang.blockComments.map((p) => p[0]))) {
-                // 多组块注释开始行（如 CMake #[[ ]]）：进入后直到对应结束标记出现
-                for (const [bs, be] of lang.blockComments) {
-                    if (trimmed.startsWith(bs)) {
-                        if (!trimmed.slice(bs.length).includes(be))
-                            inBlock = be;
-                        break;
-                    }
-                }
-            }
-            else if (lang.blockStart && trimmed.startsWith(lang.blockStart)) {
-                // 块注释开始行
-                if (!trimmed.includes(lang.blockEnd))
-                    inBlock = lang.blockEnd;
-            }
-            else if (DuplicationDetector.startsWithAny(trimmed, lang.lineComments)) {
-                // 纯行注释
-            }
-            else if (lang.hashIsCode && trimmed.startsWith('#')) {
-                // C/C++ 预处理指令：计入代码行
-                isCode = true;
-            }
-            else {
-                // 普通代码行；若行中出现三引号且未同行闭合，则进入"行中多行字符串"状态（仍计入代码行）
-                isCode = true;
-                if (lang.mlStrings.length > 0) {
-                    const mm = DuplicationDetector.findMidLineMlString(trimmed, lang.mlStrings);
-                    if (mm && mm.open)
-                        inMlStringCode = mm.marker;
-                }
-            }
-            lineMap.set(i + 1, isCode);
-            if (isCode) {
-                sourceCount++;
-                sourceLines.push({ lineNum: i + 1, text: trimmed });
+            if (classification.kinds[i] === 'code') {
+                sourceLines.push({ lineNum: i + 1, text: lines[i].trim() });
             }
         }
-        return { lineMap, sourceCount, sourceLines };
+        return { sourceLines };
     }
-    calculateFileDuplication(fileContents) {
+    calculateFileDuplication(fileFingerprints) {
         const hashCount = new Map();
-        for (const content of fileContents.values()) {
-            const normalized = content.trim();
-            const hash = crypto.createHash('md5').update(normalized).digest('hex');
+        for (const hash of fileFingerprints.values()) {
             if (!hashCount.has(hash))
                 hashCount.set(hash, 0);
             hashCount.set(hash, hashCount.get(hash) + 1);
@@ -57443,22 +57257,29 @@ class DuplicationDetector extends BaseDetector {
         }
         return identicalFileCount;
     }
-    // 将绝对路径转为相对路径
-    // 修复前缀匹配问题：/repo 会误匹配 /repo-other/test.py，需确保 src 是路径分隔符边界
-    toRelativePath(absolutePath, sources) {
-        if (!sources || sources.length === 0) {
-            return absolutePath.replace(/\\/g, '/');
-        }
-        const normalizedPath = absolutePath.replace(/\\/g, '/');
-        for (const src of sources) {
-            const normalizedSrc = src.replace(/\\/g, '/').replace(/\/+$/, ''); // 去掉尾部斜杠
-            // 精确前缀匹配：src 后必须跟 / 或恰好等于完整路径
-            if (normalizedPath === normalizedSrc
-                || normalizedPath.startsWith(normalizedSrc + '/')) {
-                return path.relative(src, absolutePath).replace(/\\/g, '/');
+    /**
+     * 分块计算文件原始字节 MD5，避免二进制或大文件整文件读入内存。
+     *
+     * @param {string} file 文件绝对路径
+     * @returns {string} 原始字节 MD5
+     */
+    static hashFileChunked(file) {
+        const hash = crypto.createHash('md5');
+        const fd = fs.openSync(file, 'r');
+        try {
+            // 按文件实际大小分配读缓冲（上限 1 MiB）：小文件不固定占用整块 1 MiB，大文件仍分块流式读取
+            const fileSize = Number(fs.fstatSync(fd).size);
+            const buffer = Buffer.allocUnsafe(Math.min(HASH_CHUNK_SIZE, Math.max(1, fileSize)));
+            let bytesRead = fs.readSync(fd, buffer, 0, buffer.length, null);
+            while (bytesRead > 0) {
+                hash.update(buffer.subarray(0, bytesRead));
+                bytesRead = fs.readSync(fd, buffer, 0, buffer.length, null);
             }
         }
-        return absolutePath.replace(/\\/g, '/');
+        finally {
+            fs.closeSync(fd);
+        }
+        return hash.digest('hex');
     }
     /**
      * 判断文件是否为二进制文件：读取前 8KB，包含 \x00（NUL）字节即判定为二进制。
@@ -57490,35 +57311,14 @@ class DuplicationDetector extends BaseDetector {
             }
         }
     }
-    /**
-     * 从起始目录向上查找 git 仓库根目录（包含 .git 的目录）
-     * .git 既可能是目录（普通仓库）也可能是文件（worktree/submodule）
-     * @param {string} startDir 起始目录
-     * @returns {string|null} 仓库根目录绝对路径，找不到返回 null
-     */
-    findGitRoot(startDir) {
-        let cur = path.resolve(startDir);
-        const root = path.parse(cur).root;
-        for (let i = 0; i < 8 && cur && cur !== root; i++) {
-            if (fs.existsSync(path.join(cur, '.git')))
-                return cur;
-            const parent = path.dirname(cur);
-            if (parent === cur)
-                break;
-            cur = parent;
-        }
-        return null;
-    }
     // 计算完全一致文件的详情（用于总文件重复率下钻）
     // 只在文件内容完全一致（MD5相同）时才认为是重复文件
     // 对于一组重复文件 A、B、C，只生成一条记录，duplicatedFiles 包含组内所有文件（含原始文件）
     // 前端将同一组的所有文件展示在一起，无需区分"原始文件"和"重复副本"
-    calculateIdenticalFileDetails(fileContents, sources) {
-        // 按内容哈希分组
+    calculateIdenticalFileDetails(fileFingerprints, toRel) {
+        // 按原始字节指纹分组（与 calculateFileDuplication 同一口径）
         const hashGroups = new Map();
-        for (const [file, content] of fileContents) {
-            const normalized = content.trim();
-            const hash = crypto.createHash('md5').update(normalized).digest('hex');
+        for (const [file, hash] of fileFingerprints) {
             if (!hashGroups.has(hash)) {
                 hashGroups.set(hash, []);
             }
@@ -57531,7 +57331,7 @@ class DuplicationDetector extends BaseDetector {
                 continue;
             // 每组只生成一条记录，duplicatedFiles 包含组内所有文件（含原始文件）
             // 前端展示时将同一组的所有文件列在一起，不再双向展示
-            const duplicatedFiles = files.map((f) => this.toRelativePath(f, sources));
+            const duplicatedFiles = files.map((f) => toRel(f));
             details.push({
                 duplicatedFiles: duplicatedFiles
             });
@@ -57541,41 +57341,37 @@ class DuplicationDetector extends BaseDetector {
     /**
      * 从行级检测的共享滑动窗口构建重复块出现位置列表（主路径）
      *
-     * 分组策略（基于「精确文件集合分桶」+「完全一致文件去重」+「跨组去重」）：
-     * - 每个共享 hash（10 行连续窗口内容）都有一个「出现文件集合」F(hash)，即共同出现该内容的所有文件
-     * - 内容完全一致的文件（trim 后 MD5 相同）视为同一「等价类」，每个等价类选一个代表；
-     *   每个窗口的「代表集合」F' = { rep(f) | f ∈ F(hash) }
-     * - 按 F' 精确分桶：同一 F' 的窗口归入同一「重复关系」，不再做超集匹配
-     *   ——这保证同一代码块只属于一个精确文件集合组，不会被多个子集组重复包含
-     * - 同一 F' 桶内 |F'| ≥ 2 才算重复关系；桶内按代表合并连续索引为出现区间，每个区间一条 occurrence
-     * - 完全一致文件组单独输出：同一等价类 ≥2 个文件时整块成一组
-     * - 跨组去重保险：最终对同一 (file, startLine, endLine) 出现在多个组的情形，
-     *   只保留行覆盖最大的那个组，从其余组删除该 occurrence（不足 2 条的组整组丢弃）
-     *
-     * 最终分组示例（all_dup_cfile.cpp=A, test-codeql-cpp.cpp=T 完全一致，dup_cfile.cpp=D 为 A 的子集）：
-     * - 完全一致组：{A, T}（整块 1-46 行）
-     * - 部分重复组：{A, D}（L14-46 共同部分），T 因与 A 完全一致被折叠为 A，不再单独出现
-     * - apig 三文件完全共同代码 L4-16：F'={anti, codecheck, sca} 精确成一组，
-     *   不会在 {anti,codecheck}、{codecheck,sca} 等子集组重复出现
+     * 分组策略（代表文件 + 对角线 run 扩展 + union-find 连通分量）：
+     * - 内容完全一致的文件（原始字节 MD5 相同）视为同一「等价类」，每个等价类选一个代表；
+     *   只纳入参与行级检测的文件，被跳过的 S 文件不参与行级重复块分组
+     * - 每个代表文件计算 10 行窗口哈希数组；两两代表文件枚举最大连续相同 run，
+     *   每个 run 在「文件 + 索引区间」节点上做 union，多文件共享同一段内容的出现位置合并成一组
+     * - A-B(1-45) 与 A-B-C(14-45) 作为两条独立关系同时保留，互不截断
+     * - 同文件内自重复按「对角线 run 扩展」合并长重复，并用连续性剪枝避免组合爆炸
      *
      * 重复代码行数/重复率仍由行级检测（fileDuplicatedLines）取并集计算，与分组无关，不受影响。
      *
      * @param {Map} fileSourceLines file → [{lineNum, text}]（key 为 '/' 归一化路径）
      * @param {Map} fileContents file(原始路径) → 内容
-     * @param {string[]} sources 源目录列表
+     * @param {Function} toRel 绝对路径 → 上报相对路径（scc 文件集 S 的映射）
      * @param {Map} sharedHashWindows hash → [{file, startIdx, endIdx}]（仅跨 2+ 窗口的共享 hash）
+     * @param {Map} fileFingerprints 文件(原始路径) → 原始字节 MD5（与总文件重复率同口径）
      * @returns {Array} duplicationOccurrences 列表
      */
-    buildDuplicationOccurrences(fileSourceLines, fileContents, sources, sharedHashWindows) {
+    buildDuplicationOccurrences(fileSourceLines, fileContents, toRel, sharedHashWindows, fileFingerprints) {
         if (!sharedHashWindows || sharedHashWindows.size === 0)
             return [];
-        // 1) 计算「完全一致文件」的等价类：内容(trim 后)哈希相同的文件归为一类
+        // 1) 计算「完全一致文件」的等价类：原始字节 MD5 相同的文件归为一类
         //    （如 all_dup_cfile.cpp 与 test-codeql-cpp.cpp 完全相同）
+        //    只把参与行级检测的文件（可分析文件）纳入重复块分组；被 loc < minLines 或二进制
+        //    过滤掉的 S 文件仍计入总文件重复率，但不参与行级重复块分组。
         const contentHashToFiles = new Map(); // hash -> [归一化路径]
         const fileToRep = new Map(); // 归一化路径 -> 该类代表
-        for (const [file, content] of fileContents) {
+        for (const [file, hash] of fileFingerprints) {
             const norm = file.replace(/\\/g, '/');
-            const hash = crypto.createHash('md5').update(content.trim()).digest('hex');
+            const participates = fileSourceLines.has(norm) || fileContents.has(file);
+            if (!participates)
+                continue;
             if (!contentHashToFiles.has(hash))
                 contentHashToFiles.set(hash, []);
             contentHashToFiles.get(hash).push(norm);
@@ -57767,7 +57563,7 @@ class DuplicationDetector extends BaseDetector {
             }
             if (fileOccs.length < 2)
                 continue; // 少于 2 个出现位置不算重复
-            this.pushGroup(occurrences, fileOccs, sources, fileContents);
+            this.pushGroup(occurrences, fileOccs, toRel, fileContents);
         }
         // 4) 处理「完全一致文件」组：同一内容哈希的 ≥2 个文件单独成一组，
         //    每个成员各占一条出现记录（整文件为重复块）
@@ -57791,7 +57587,7 @@ class DuplicationDetector extends BaseDetector {
             }
             if (fileOccs.length < 2)
                 continue;
-            this.pushGroup(occurrences, fileOccs, sources, fileContents);
+            this.pushGroup(occurrences, fileOccs, toRel, fileContents);
         }
         // 5) 跨组去重保险：同一 (file, startLine, endLine) 若出现在多个组，
         //    只保留行覆盖最大的那个组中的出现位置，从其余组删除。
@@ -57865,11 +57661,11 @@ class DuplicationDetector extends BaseDetector {
         }
     }
     // 把一组出现位置(重复块)统一排序、生成 groupId 并写入 occurrences
-    pushGroup(occurrences, fileOccs, sources, fileContents) {
+    pushGroup(occurrences, fileOccs, toRel, fileContents) {
         // 按 (filePath, startLine) 排序，occurrenceIndex 从 0 递增
         fileOccs.sort((a, b) => {
-            const relA = this.toRelativePath(a.file, sources);
-            const relB = this.toRelativePath(b.file, sources);
+            const relA = toRel(a.file);
+            const relB = toRel(b.file);
             if (relA !== relB)
                 return relA.localeCompare(relB);
             return a.startLine - b.startLine;
@@ -57879,7 +57675,7 @@ class DuplicationDetector extends BaseDetector {
         // 因此不能再用「单一内容哈希」作为组 ID，否则不同关系可能因首块内容相同而碰撞。
         const groupId = crypto.createHash('sha256')
             .update(fileOccs
-            .map((o) => `${this.toRelativePath(o.file, sources)}:${o.startLine}-${o.endLine}`)
+            .map((o) => `${toRel(o.file)}:${o.startLine}-${o.endLine}`)
             .sort()
             .join('\u0001'))
             .digest('hex');
@@ -57889,7 +57685,7 @@ class DuplicationDetector extends BaseDetector {
                 groupId: groupId,
                 contentHash: groupId,
                 occurrenceIndex: i,
-                filePath: this.toRelativePath(occ.file, sources),
+                filePath: toRel(occ.file),
                 startLine: occ.startLine,
                 endLine: occ.endLine,
                 content: content
@@ -57969,11 +57765,11 @@ class DuplicationDetector extends BaseDetector {
      * @param {Array} fileDetails 文件明细列表
      * @param {Array} duplicationOccurrences 重复块出现位置列表
      * @param {Map} fileContents file(原始路径) → 内容
-     * @param {string[]} sources 源目录列表
+     * @param {Function} toRel 绝对路径 → 上报相对路径（scc 文件集 S 的映射）
      * @param {number} contextLines 上下文行数，默认 5
      * @returns {Array} 更新后的 fileDetails（每个有重复的 fileDetail 增加 snapshotData 字段）
      */
-    buildContextSegments(fileDetails, duplicationOccurrences, fileContents, sources, contextLines = 5) {
+    buildContextSegments(fileDetails, duplicationOccurrences, fileContents, toRel, contextLines = 5) {
         if (!duplicationOccurrences || duplicationOccurrences.length === 0) {
             return fileDetails;
         }
@@ -57987,7 +57783,7 @@ class DuplicationDetector extends BaseDetector {
         // 构建 relativePath → content 的映射，便于按 fileDetail.filePath 查找
         const relativeToContent = new Map();
         for (const [absPath, content] of fileContents) {
-            relativeToContent.set(this.toRelativePath(absPath, sources), content);
+            relativeToContent.set(toRel(absPath), content);
         }
         for (const fileDetail of fileDetails) {
             // 只有有重复的文件才生成快照
@@ -58092,51 +57888,93 @@ const fs = __nccwpck_require__(9896);
 const os = __nccwpck_require__(857);
 const BaseDetector = __nccwpck_require__(1504);
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
-const fileCollector_1 = __nccwpck_require__(8124);
 const errorSummary_1 = __nccwpck_require__(1307);
 const scanTimeout_1 = __nccwpck_require__(853);
+const sccBinary_1 = __nccwpck_require__(2419);
+const sccCodeCounter_1 = __nccwpck_require__(9759);
+// 函数代码行统计失败的错误前缀（区别于 lizard 执行失败）
+const FUNCTION_LOC_ERROR_PREFIX = 'lizard 函数代码行统计失败';
+// JS/TS 私有方法定义行：`#名字(` 之前只允许出现空白、合法修饰符（async/static/get/set/accessor）
+// 与生成器 `*`（含 `async*` 连写）；其余如 `def f():  #foo()`、`x = 1 # foo()` 仍按注释剥离
+const JS_PRIVATE_METHOD_MODIFIERS = new Set(['async', 'static', 'get', 'set', 'accessor', '*']);
+function isPrivateMethodPrefix(out) {
+    const before = out.trim();
+    if (before === '')
+        return true;
+    for (const token of before.split(/\s+/)) {
+        // `async*` 等修饰符与 `*` 连写时去掉末尾 `*` 再判定
+        const base = token.replace(/\*+$/, '');
+        if (base === '')
+            continue;
+        if (!JS_PRIVATE_METHOD_MODIFIERS.has(base))
+            return false;
+    }
+    return true;
+}
 class LizardDetector extends BaseDetector {
+    static normalizePath(value) {
+        return String(value).replace(/\\/g, '/');
+    }
+    static isLizardSupportedFile(filename) {
+        const extension = path.extname(String(filename || '')).slice(1).toLowerCase();
+        return extension !== '' && LizardDetector.LIZARD_SUPPORTED_EXTENSIONS.has(extension);
+    }
+    // 函数体切片计数用的 scc（与代码规模 / 重复率同一个二进制）
     constructor(config = {}) {
         super(config);
-        this.allowedExtensions = config.allowedExtensions || [];
+        this.sccPath = config.sccPath || null;
     }
-    async detect(source, scale = {}) {
-        // 支持单个路径或多个路径
-        const sources = Array.isArray(source) ? source : [source];
-        const excludeDirs = this.config.excludeDirs || [];
-        // 收集所有文件
-        const allFiles = [];
-        for (const src of sources) {
-            const files = fileCollector_1.FileCollector.collectFiles(src, excludeDirs, this.allowedExtensions);
-            allFiles.push(...files);
+    /**
+     * 只分析 scc 文件集 S（slocResult.files）中的文件：
+     * lizard 提供函数数、起止行与圈复杂度；函数代码行由函数体切片经 scc 计数（scc 口径）。
+     */
+    async detect(slocResult = null, scale = {}) {
+        const files = (slocResult && Array.isArray(slocResult.files)) ? slocResult.files : [];
+        // 绝对路径 → 上报用相对路径（与 sloc 的 fileDetails 完全一致）；
+        // key 统一为 '/' 分隔符，避免 Windows 下 lizard 输出分隔符与 scc 不一致时查不到
+        const relPathByAbsolute = new Map();
+        for (const file of files) {
+            relPathByAbsolute.set(LizardDetector.normalizePath(file.absolutePath), file.filePath);
         }
-        // 去重
-        const uniqueFiles = [...new Set(allFiles)];
-        if (uniqueFiles.length === 0) {
+        if (relPathByAbsolute.size === 0) {
             return this.getEmptyResult();
         }
-        // Lizard 处理所有文件，统一获取函数数、函数代码行数和圈复杂度
-        // 优先使用 scc 已统计的文件数与代码行数估算超时；规模信息缺失或为 0 时退回本次收集的文件数；
-        // 取二者较大值，避免 scc 未支持扩展名的文件被低估
-        const sccFileCount = (0, scanTimeout_1.toPositiveNumber)(scale.fileCount);
-        const lizardFileCount = Math.max(sccFileCount, uniqueFiles.length);
-        const lizardTimeoutMs = (0, scanTimeout_1.computeLizardTimeoutMs)({ fileCount: lizardFileCount, codeLines: scale.codeLines });
+        // Lizard 处理 S 中支持的文件，统一获取函数数、起止行与圈复杂度
         let lizardResult;
         try {
-            lizardResult = this.runLizard(uniqueFiles, lizardTimeoutMs);
+            // 先按 lizard 真正支持的扩展名预过滤，避免对 JSON/YAML/Markdown 等文件做无效解析
+            // （lizard 会把未知格式按 CLike 回退解析并产出伪函数）
+            const lizardFiles = Array.from(new Set(files
+                .map((file) => file.absolutePath)
+                .filter((absolutePath) => LizardDetector.isLizardSupportedFile(absolutePath))));
+            if (lizardFiles.length === 0) {
+                return this.getEmptyResult();
+            }
+            if (!this.sccPath) {
+                this.sccPath = (0, sccBinary_1.resolveSccBinary)();
+            }
+            const lizardTimeoutMs = (0, scanTimeout_1.computeLizardTimeoutMs)({
+                fileCount: Math.max((0, scanTimeout_1.toPositiveNumber)(scale.fileCount ?? files.length), lizardFiles.length),
+                codeLines: scale.codeLines ?? (slocResult && slocResult.codeScale)
+            });
+            lizardResult = this.runLizard(lizardFiles, lizardTimeoutMs);
         }
         catch (error) {
             // lizard 运行失败（未安装、执行超时、输出不可解析等）：直接抛出并说明原因，整个插件失败
             throw new Error(`lizard 扫描失败: ${(0, errorSummary_1.summarizeError)(error)}`);
         }
-        const totalFunctions = lizardResult.totalFunctions;
-        const totalNloc = lizardResult.totalNloc;
-        const totalCC = lizardResult.totalCC;
+        // 过滤 lizard 对不支持格式产生的伪函数（如 Markdown 代码块、JSON 被按 CLike 回退解析）；
+        // 仅保留 lizard 真正支持的语言扩展名，函数数与圈复杂度都基于过滤后的函数重算。
+        const functions = (lizardResult.functions || []).filter((func) => LizardDetector.isLizardSupportedFile(func.filename));
+        const totalFunctions = functions.length;
         if (totalFunctions === 0) {
             return this.getEmptyResult();
         }
+        // 函数代码行：函数体切片（不含定义行）经 scc 计数，失败即整个插件失败
+        const totalNloc = this.assignFunctionLoc(functions);
+        const totalCC = functions.reduce((sum, func) => sum + (Number(func.cc) || 0), 0);
         // 按文件聚合函数数据，计算文件级指标
-        const fileDetails = this.aggregateFileDetails(lizardResult.functions, sources);
+        const fileDetails = this.aggregateFileDetails(functions, relPathByAbsolute);
         // 到达此处 totalFunctions 必然大于 0（为 0 时已提前返回 getEmptyResult）
         return {
             totalFunctions,
@@ -58207,21 +58045,10 @@ class LizardDetector extends BaseDetector {
             }
         }
     }
-    // 把函数条目登记到按文件分组的结果中（parseTextOutput 与 calculateMetricsFromLizard 共用）
-    addFunctionToFileMap(functionsByFile, filename, entry, index) {
-        const entries = functionsByFile.get(filename);
-        if (entries) {
-            entries.push({ entry, index });
-        }
-        else {
-            functionsByFile.set(filename, [{ entry, index }]);
-        }
-    }
     parseTextOutput(content) {
         let totalFunctions = 0;
         let totalCC = 0;
         const functions = [];
-        const functionsByFile = new Map();
         const lines = content.split('\n');
         const functionLinePattern = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+?)@(\d+)-(\d+)@(.+)$/;
         for (const line of lines) {
@@ -58238,53 +58065,19 @@ class LizardDetector extends BaseDetector {
                 totalFunctions++;
                 const cc = parseInt(match[2], 10);
                 totalCC += cc;
-                const startLine = parseInt(match[7], 10);
-                const endLine = parseInt(match[8], 10);
-                const filePath = match[9].trim();
-                const index = functions.length;
-                const entry = {
+                // 保留位置信息供函数体切片计数（函数代码行不取 lizard 的 NLOC，统一 scc 口径）
+                functions.push({
                     // match[6] 是正则捕获的函数名（如 MyClass.myMethod）
                     name: match[6] || '',
                     cc: cc,
-                    startLine: startLine,
-                    endLine: endLine,
-                    filename: filePath
-                };
-                functions.push(entry);
-                this.addFunctionToFileMap(functionsByFile, filePath, entry, index);
+                    startLine: parseInt(match[7], 10),
+                    endLine: parseInt(match[8], 10),
+                    filename: match[9].trim()
+                });
             }
         }
-        const totalNloc = this.fillFunctionLocByFile(functionsByFile, functions);
-        return { totalFunctions, totalNloc, totalCC, functions };
-    }
-    // 按文件分组回填每个函数的有效代码行：同一文件的函数共享一次读盘与一次按行拆分，
-    // 处理完一个文件即释放其内容，避免把全仓源码常驻内存；functions 按原始顺序回填
-    fillFunctionLocByFile(functionsByFile, functions) {
-        let totalNloc = 0;
-        for (const [filePath, entries] of functionsByFile) {
-            let fileLines;
-            try {
-                fileLines = fs.readFileSync(filePath, 'utf8').split('\n');
-            }
-            catch (e) {
-                const fileName = filePath ? path.basename(filePath) : '(unknown)';
-                throw new Error(`lizard 读取源文件失败（${fileName}）: ${(0, errorSummary_1.summarizeError)(e)}`);
-            }
-            for (const { entry, index } of entries) {
-                const defLines = this.countDefinitionLinesInLines(fileLines, entry.startLine);
-                const bodyNloc = this.calculateBodyNlocInLines(fileLines, entry.startLine, entry.endLine, defLines);
-                totalNloc += bodyNloc;
-                functions[index] = {
-                    name: entry.name,
-                    nloc: bodyNloc,
-                    cc: entry.cc,
-                    startLine: entry.startLine,
-                    endLine: entry.endLine,
-                    filename: entry.filename
-                };
-            }
-        }
-        return totalNloc;
+        // 占位值：调用方不读取本函数的 totalNloc，真实值由 detect 中 assignFunctionLoc 计算
+        return { totalFunctions, totalNloc: 0, totalCC, functions };
     }
     getEmptyResult() {
         // 函数总数为 0（lizard 不支持的语言、纯配置/文本仓等）时两个均值指标不适用，
@@ -58299,83 +58092,167 @@ class LizardDetector extends BaseDetector {
             fileDetails: []
         };
     }
-    // 根据已按行拆分的源文件内容，计算函数定义占用的行数
-    countDefinitionLinesInLines(lines, startLine) {
+    // 剥离行尾注释（//、# 与行内块注释 /* ... */），避免 `def f():  # noqa` 这类定义行被误判为未结束
+    static stripTrailingLineComment(line) {
+        let out = '';
+        let quote = null;
+        for (let i = 0; i < line.length; i++) {
+            const ch = line[i];
+            if (quote) {
+                out += ch;
+                if (ch === '\\') {
+                    if (i + 1 < line.length)
+                        out += line[i + 1];
+                    i++;
+                    continue;
+                }
+                if (ch === quote)
+                    quote = null;
+                continue;
+            }
+            if (ch === '"' || ch === "'" || ch === '`') {
+                quote = ch;
+                out += ch;
+                continue;
+            }
+            if (ch === '/' && line[i + 1] === '/')
+                return out;
+            if (ch === '/' && line[i + 1] === '*') {
+                const end = line.indexOf('*/', i + 2);
+                if (end === -1)
+                    return out;
+                i = end + 1;
+                continue;
+            }
+            // `#` 只有在行首或空白之后才按注释处理，避免误伤 JS 私有方法定义（`#foo() {`）
+            if (ch === '#' && (i === 0 || /\s/.test(line[i - 1]))) {
+                // `#` 前只有空白或 JS 修饰符（async/static/get/set 等）且 `#` 后紧跟 `名字(`，
+                // 视为 JS/TS 私有方法定义保留；其余如 `def f():  #foo()`、`x = 1 # foo()` 按注释剥离
+                if (isPrivateMethodPrefix(out) && /^[\w$]+\s*\(/.test(line.slice(i + 1))) {
+                    out += ch;
+                    continue;
+                }
+                return out;
+            }
+            out += ch;
+        }
+        return out;
+    }
+    // 按已拆分的物理行计算函数定义占用的行数（避免逐函数重复拆分大文件）
+    // endLine 存在时只在该函数范围内查找，避免跨入后续函数把函数体误当定义行
+    static countDefinitionLinesInLines(lines, startLine, endLine) {
         const startIndex = startLine - 1;
         if (startIndex < 0 || startIndex >= lines.length)
             return 1;
-        for (let i = startIndex; i < lines.length; i++) {
-            const line = lines[i].trim();
-            if (line.endsWith(':')) {
+        const endIndex = endLine === undefined ? lines.length - 1 : Math.min(lines.length - 1, endLine - 1);
+        if (endIndex < startIndex)
+            return 1;
+        for (let i = startIndex; i <= endIndex; i++) {
+            const line = LizardDetector.stripTrailingLineComment(lines[i]).trim();
+            if (line.endsWith(':') || line.endsWith('{')) {
                 return i - startIndex + 1;
             }
-            if (line.endsWith('{')) {
-                return i - startIndex + 1;
-            }
-            if (line.endsWith(')') && i + 1 < lines.length && lines[i + 1].trim() === '{') {
-                return i - startIndex + 1;
+            if (line.endsWith(')') &&
+                i + 1 <= endIndex &&
+                LizardDetector.stripTrailingLineComment(lines[i + 1]).trim() === '{') {
+                // 独占一行的 `{` 属于定义行，必须计入，否则会被当作函数体多计 1 行代码
+                return i - startIndex + 2;
             }
         }
         return 1;
     }
-    // 判断一行是否为有效代码行（非空行、非纯注释行）
-    static isSourceLine(line) {
-        const trimmed = line.trim();
-        if (trimmed.length === 0)
-            return false;
-        if (trimmed.startsWith('#'))
-            return false;
-        if (trimmed.startsWith('//'))
-            return false;
-        if (trimmed.startsWith('/*') || trimmed.startsWith('*') || trimmed.startsWith('*/'))
-            return false;
-        return true;
-    }
-    // 从已按行拆分的源文件中精确计算函数体的有效代码行数（排除定义行）
-    calculateBodyNlocInLines(lines, startLine, endLine, defLines) {
-        let bodyNloc = 0;
-        const bodyStart = startLine - 1 + defLines;
-        const bodyEnd = endLine;
-        for (let i = bodyStart; i < bodyEnd && i < lines.length; i++) {
-            if (LizardDetector.isSourceLine(lines[i])) {
-                bodyNloc++;
+    /**
+     * 为每个函数回填 scc 口径的函数代码行（nloc），并返回总和。
+     *
+     * 函数体切片 = 物理行 [startLine + defLines, endLine]（1-based 闭区间，不含定义行），
+     * 每个切片写入独立子目录 <tmp>/f<序号>/<原文件名>（保留扩展名让 scc 按原语言解析），
+     * 一次 scc --by-file 取每个切片的 Code 即 functionLoc。空切片（如单行函数）记 0；
+     * 切片读取 / 写入 / scc 执行 / 输出缺条目均抛错，不回退本地计数。
+     *
+     * @param {Array} functions lizard 函数列表（name/cc/startLine/endLine/filename，就地回填 nloc）
+     * @returns {number} 函数代码行总和
+     */
+    assignFunctionLoc(functions) {
+        // 分批交给 scc：单批函数体切片常驻内存，避免大仓全部函数体同时驻留
+        const FUNCTION_LOC_BATCH_SIZE = 1000;
+        let totalNloc = 0;
+        for (let batchStart = 0; batchStart < functions.length; batchStart += FUNCTION_LOC_BATCH_SIZE) {
+            const batch = functions.slice(batchStart, batchStart + FUNCTION_LOC_BATCH_SIZE);
+            const entries = [];
+            const entryPathByFunction = [];
+            // 只缓存当前文件的物理行：lizard 按文件分组输出，避免大仓一次性把所有文件行数组留在内存
+            let currentFilename = null;
+            let currentShebang;
+            let lines = [];
+            for (let i = 0; i < batch.length; i++) {
+                const func = batch[i];
+                if (currentFilename !== func.filename) {
+                    try {
+                        lines = fs.readFileSync(func.filename, 'utf8').split('\n');
+                    }
+                    catch (e) {
+                        throw new Error(`${FUNCTION_LOC_ERROR_PREFIX}: 读取源文件失败（${path.basename(func.filename)}）: ${(0, errorSummary_1.summarizeError)(e)}`);
+                    }
+                    currentFilename = func.filename;
+                    currentShebang = lines[0]?.startsWith('#!') ? lines[0] : undefined;
+                }
+                const defLines = LizardDetector.countDefinitionLinesInLines(lines, func.startLine, func.endLine);
+                // 函数体切片：不含定义行；切片为空（单行函数等）时 functionLoc 记 0
+                const bodyLines = lines.slice(func.startLine - 1 + defLines, func.endLine);
+                if (bodyLines.length === 0) {
+                    entryPathByFunction.push(null);
+                    continue;
+                }
+                const entryPath = `f${batchStart + i}/${path.basename(func.filename)}`;
+                entryPathByFunction.push(entryPath);
+                entries.push({ path: entryPath, lines: bodyLines, shebang: currentShebang });
             }
+            const codeByPath = (0, sccCodeCounter_1.countCodeLinesByFile)(this.sccPath, entries, FUNCTION_LOC_ERROR_PREFIX);
+            batch.forEach((func, i) => {
+                const entryPath = entryPathByFunction[i];
+                if (entryPath === null) {
+                    func.nloc = 0;
+                    return;
+                }
+                const code = codeByPath.get(entryPath);
+                if (code === undefined) {
+                    throw new Error(`${FUNCTION_LOC_ERROR_PREFIX}: scc 未返回函数体切片的计数（${path.basename(func.filename)}）`);
+                }
+                func.nloc = code;
+                totalNloc += code;
+            });
         }
-        return bodyNloc;
+        return totalNloc;
     }
     calculateMetricsFromLizard(results) {
         let totalFunctions = 0;
         let totalCC = 0;
+        const functions = [];
         if (!results || !Array.isArray(results.functions)) {
             throw new Error('lizard 输出缺少 functions 字段，无法统计数据');
         }
-        const functions = new Array(results.functions.length);
-        // 按文件名分组：同一文件的函数共享一次读盘与一次按行拆分；处理完一个文件即释放其内容，
-        // 避免把全仓源码常驻内存；functions 按原始顺序回填
-        const functionsByFile = new Map();
-        results.functions.forEach((func, index) => {
+        for (const func of results.functions) {
             totalFunctions++;
-            const cc = func.cyclomatic_complexity || 1;
-            totalCC += cc;
-            // 缺少函数位置信息时无法从源文件精确计算函数体有效代码行，
-            // 不能退回 nloc-1 估算（会静默产出错误指标），直接按扫描失败处理
+            totalCC += func.cyclomatic_complexity || 1;
+            // 缺少函数位置信息时无法定位函数体切片，直接按扫描失败处理
             if (!func.start_line || !func.end_line || !func.filename) {
                 throw new Error(`lizard 输出缺少函数位置信息（${func.name || '(unknown)'}）`);
             }
-            const entry = {
+            functions.push({
                 name: func.name,
-                cc: cc,
+                cc: func.cyclomatic_complexity || 1,
                 startLine: func.start_line,
                 endLine: func.end_line,
                 filename: func.filename
-            };
-            this.addFunctionToFileMap(functionsByFile, func.filename, entry, index);
-        });
-        const totalNloc = this.fillFunctionLocByFile(functionsByFile, functions);
-        return { totalFunctions, totalNloc, totalCC, functions };
+            });
+        }
+        // 占位值：调用方不读取本函数的 totalNloc，真实值由 detect 中 assignFunctionLoc 计算
+        return { totalFunctions, totalNloc: 0, totalCC, functions };
     }
     // 按文件聚合函数数据，保留每个函数的明细（函数名、行数、开始行、结束行）
-    aggregateFileDetails(functions, sources) {
+    // relPathByAbsolute：scc 文件集 S 的「绝对路径 → 上报相对路径」映射，
+    // lizard 返回的 filename 即传入的绝对路径，直接查表得到与 sloc 一致的 filePath
+    aggregateFileDetails(functions, relPathByAbsolute) {
         if (!functions || functions.length === 0)
             return [];
         // 按文件名分组
@@ -58385,29 +58262,24 @@ class LizardDetector extends BaseDetector {
             if (!filename) {
                 throw new Error(`lizard 输出缺少函数所属文件（${func.name || '(unknown)'}），无法聚合文件级指标`);
             }
-            if (!fileMap.has(filename)) {
-                fileMap.set(filename, []);
+            const group = fileMap.get(filename);
+            if (group) {
+                group.push(func);
             }
-            fileMap.get(filename).push(func);
+            else {
+                fileMap.set(filename, [func]);
+            }
         }
         const fileDetails = [];
         for (const [filename, funcs] of fileMap) {
             const functionCount = funcs.length;
             const totalNloc = funcs.reduce((sum, f) => sum + (f.nloc || 0), 0);
             const totalCC = funcs.reduce((sum, f) => sum + (f.cc || 0), 0);
-            // 将绝对路径转为相对路径
-            let filePath = filename;
-            if (sources && sources.length > 0) {
-                for (const src of sources) {
-                    const normalizedSrc = src.replace(/\\/g, '/');
-                    const normalizedPath = filePath.replace(/\\/g, '/');
-                    if (normalizedPath.startsWith(normalizedSrc)) {
-                        filePath = path.relative(src, filename);
-                        break;
-                    }
-                }
+            // 上报路径必须与 sloc 的 fileDetails 一致：lizard 只分析 S 中的文件，查不到即路径不一致，按失败处理
+            const filePath = relPathByAbsolute.get(LizardDetector.normalizePath(filename));
+            if (filePath === undefined) {
+                throw new Error(`lizard 输出的函数文件不在 scc 文件集中（${path.basename(filename)}）`);
             }
-            filePath = filePath.replace(/\\/g, '/');
             // 保留每个函数的明细信息
             const functionDetails = funcs.map((f) => ({
                 functionName: f.name || '',
@@ -58429,6 +58301,44 @@ class LizardDetector extends BaseDetector {
         return 'lizard';
     }
 }
+// lizard 支持的语言扩展名。
+// 对 S 中 Markdown / JSON 等 lizard 不支持的格式，lizard 会把未知文件按 CLike 回退解析，
+// 可能产出伪函数；函数统计只接受这些真正支持的语言，避免污染函数数与圈复杂度。
+// 与 lizard 1.26.x 语言表对齐（python3 -c "import lizard; print(lizard.languages())"）。
+LizardDetector.LIZARD_SUPPORTED_EXTENSIONS = new Set([
+    'c', 'cpp', 'cc', 'cxx', 'h', 'hpp',
+    'java',
+    'cs',
+    'js', 'cjs', 'mjs',
+    'py',
+    'm', 'mm',
+    'ttcn', 'ttcnpp',
+    'rb',
+    'php',
+    'swift',
+    'scala',
+    'gd',
+    'go',
+    'lua',
+    'rs',
+    'ts',
+    'f70', 'f90', 'f95', 'f03', 'f08', 'f', 'for', 'ftn', 'fpp',
+    'kt', 'kts',
+    'sol',
+    'erl', 'hrl', 'es', 'escript',
+    'zig',
+    'tsx', 'jsx',
+    'vue',
+    'pl', 'pm',
+    'st',
+    'r',
+    'sql', 'pks', 'pkb', 'pls', 'plb', 'pck',
+    // lizard 1.26.x 新增语言（与 scc 4.1.0 语言表存在交集的扩展名）
+    'groovy', 'gradle', 'gvy',
+    'dart',
+    'fs', 'fsx',
+    'svelte'
+]);
 module.exports = LizardDetector;
 
 
@@ -58442,6 +58352,7 @@ module.exports = LizardDetector;
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 const { execFileSync } = __nccwpck_require__(5317);
 const path = __nccwpck_require__(6928);
+const fs = __nccwpck_require__(9896);
 const BaseDetector = __nccwpck_require__(1504);
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 const fileCollector_1 = __nccwpck_require__(8124);
@@ -58455,34 +58366,80 @@ class SlocDetector extends BaseDetector {
         this.sccPath = config.sccPath || null;
     }
     async detect(source) {
-        const sources = Array.isArray(source) ? source : [source];
-        const excludeDirs = this.config.excludeDirs || [];
-        const sccArgs = this.buildSccArgs(sources, excludeDirs);
+        const sources = SlocDetector.normalizeSources(Array.isArray(source) ? source : [source]);
         try {
             if (!this.sccPath) {
                 this.sccPath = (0, sccBinary_1.resolveSccBinary)();
             }
-            const result = this.runScc(sccArgs, sources);
-            return result;
+            const sccResult = this.runScc(this.buildSccArgs(sources));
+            return this.buildFileSet(sccResult, sources);
         }
         catch (error) {
             throw new Error(`scc 扫描失败: ${(0, errorSummary_1.summarizeError)(error)}`);
         }
     }
-    // 构建 scc 命令行参数
-    buildSccArgs(sources, excludeDirs) {
-        // 公共参数（--no-gitignore / --no-config 等）集中在 utils/sccArgs.ts，与重复率统计共用
-        const args = [...sccArgs_1.SCC_COMMON_ARGS];
-        // 不再向 scc 传 --exclude-dir：scc 自身的排除规则不支持 ** 等 glob 通配符，
-        // 无法与 FileCollector 的 exclude-dirs 语义对齐。改为扫描全量后，在 runScc 里
-        // 用 FileCollector.isPathExcluded 对每个文件做后置过滤，保证与其余指标完全一致。
-        // 限制文件扩展名
-        if (this.allowedExtensions.length > 0) {
-            const exts = this.allowedExtensions
-                .map((e) => e.replace(/^\./, ''))
-                .join(',');
-            args.push('--include-ext', exts);
+    // 多源扫描去重：同一路径只保留一次；被其他源目录包含的嵌套源（如 [repo, repo/sub]）
+    // 直接从 scc 入参中去掉，避免同一文件被重复统计；文件源若已被其所在目录源覆盖也一并去掉。
+    static normalizeSources(sources) {
+        const resolved = [];
+        for (const src of sources) {
+            const abs = path.resolve(String(src));
+            if (!resolved.includes(abs)) {
+                resolved.push(abs);
+            }
         }
+        const roots = [];
+        const isDir = [];
+        for (const abs of resolved) {
+            let dir = true;
+            try {
+                if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+                    dir = false;
+                }
+            }
+            catch {
+                // 路径不可读时按目录处理，交由 scc 报错
+            }
+            isDir.push(dir);
+            roots.push(dir ? abs : path.dirname(abs));
+        }
+        const kept = [];
+        for (let i = 0; i < resolved.length; i++) {
+            let covered = false;
+            for (let j = 0; j < resolved.length; j++) {
+                if (i === j || !isDir[j])
+                    continue;
+                const rel = path.relative(roots[j], resolved[i]);
+                const isInside = rel !== '' && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+                if (isInside) {
+                    covered = true;
+                    break;
+                }
+            }
+            if (!covered) {
+                kept.push(resolved[i]);
+            }
+        }
+        if (kept.length !== resolved.length) {
+            console.log(`[sloc] 多源扫描去重：${resolved.length} 个扫描源中 ${resolved.length - kept.length} 个被其他源包含，已跳过`);
+        }
+        return kept;
+    }
+    // 构建 scc 命令行参数
+    buildSccArgs(sources) {
+        // 隔离参数与片段切片计数共用同一份定义（SCC_COMMON_ARGS），避免两处口径漂移
+        const args = [...sccArgs_1.SCC_COMMON_ARGS];
+        // allowed-extensions 直接透传给 scc 的 --include-ext，由 scc 负责扩展名过滤：
+        // 插件不再维护扩展名白名单与文件名特例（Issue #374 验收口径）。
+        const includeExtensions = (this.allowedExtensions || [])
+            .map((ext) => String(ext).trim().replace(/^\.+/, '').toLowerCase())
+            .filter((ext) => ext.length > 0);
+        if (includeExtensions.length > 0) {
+            args.push('--include-ext', Array.from(new Set(includeExtensions)).join(','));
+        }
+        // 不向 scc 传 --exclude-dir：scc 自身的排除规则不支持 ** 等 glob 通配符，
+        // 统一扫描全量后，在 buildFileSet 里按 exclude-dirs 对每个文件做后置过滤，
+        // 保证所有指标共用同一文件集。
         // 源目录
         for (const src of sources) {
             args.push(src);
@@ -58491,94 +58448,186 @@ class SlocDetector extends BaseDetector {
     }
     // 执行 scc 并解析 JSON 输出。
     // execFileSync 参数数组直传，不经 shell 解析（Ref #49 #57 #29，与 pre-commit-action #26 同款）：
-    // 消除 sources / --include-ext（来自 allowed-extensions input）等外部输入包含
-    // shell 特殊字符（; ` $() 等）时的命令注入面
-    runScc(args, sources) {
+    // 消除 sources 等外部输入包含 shell 特殊字符（; ` $() 等）时的命令注入面
+    runScc(args) {
         const output = execFileSync(this.sccPath, args, {
             encoding: 'utf8',
             maxBuffer: 100 * 1024 * 1024,
             timeout: 300000,
             stdio: ['pipe', 'pipe', 'pipe']
         });
-        const sccResult = JSON.parse(output.trim());
-        // scc JSON 输出格式: 按语言分组
-        // [{ Name, Code, Comment, Blank, Lines, Complexity, Count, Bytes, Files:[...] }]
-        const excludeDirs = this.config.excludeDirs || [];
-        let totalCode = 0;
-        let totalComment = 0;
-        let totalBlank = 0;
-        let totalLines = 0;
-        let totalComplexity = 0;
-        let totalFiles = 0;
-        // 收集文件级指标
-        const fileDetails = [];
+        return JSON.parse(output.trim());
+    }
+    /**
+     * 把 scc --by-file 的输出整理为插件唯一文件集 S，并对 S 累加总体指标。
+     * scc JSON 输出格式（按语言分组）：
+     * [{ Name, Code, Comment, Blank, Lines, Complexity, Count, Bytes, Files:[...] }]
+     *
+     * 后置过滤（全部满足才进入 S）：
+     * 1. 内置默认排除目录（.git/.svn/.hg/.idea/.vscode）任一层级命中即排除；
+     * 2. exclude-dirs（FileCollector.isPathExcluded 语义：裸名称仅顶层、含 / 路径锚定扫描根、支持通配符）。
+     *
+     * allowed-extensions 不在此过滤：配置时已透传为 scc --include-ext，由 scc 决定候选文件。
+     */
+    buildFileSet(sccResult, sources) {
+        SlocDetector.assertSccResult(sccResult);
+        const context = {
+            excludeDirs: this.config.excludeDirs || [],
+            sourceRoots: SlocDetector.resolveSourceRoots(sources),
+            pathBases: [],
+            seenAbsolutePaths: new Set(),
+            reportPathToAbsolute: new Map()
+        };
+        context.pathBases = context.sourceRoots.map((root) => this.resolvePathBase(root));
+        const totals = { code: 0, comment: 0, blank: 0, lines: 0, complexity: 0 };
+        const files = [];
         for (const lang of sccResult) {
-            // 注意：不再累加语言级汇总（含被 exclude-dirs 排除的文件），改为逐文件统计并
-            // 过滤后累加，保证 codeScale 等与 FileCollector 收集的文件范围口径一致。
-            const langFiles = lang.Files;
-            if (!langFiles || !Array.isArray(langFiles)) {
-                throw new Error(`scc 输出缺少文件级明细（语言 ${lang.Name || '(unknown)'}），无法统计代码规模`);
-            }
-            if (langFiles.length === 0) {
-                // 语言计数为 0 表示没有可分析文件（例如扩展名不在 scc 语言表内），属于合法空结果；
-                // 计数大于 0 却没有任何文件明细，说明 scc 输出不完整，按扫描失败处理
-                if ((lang.Count || 0) > 0) {
-                    throw new Error(`scc 输出缺少文件级明细（语言 ${lang.Name || '(unknown)'}），无法统计代码规模`);
-                }
-                continue;
-            }
-            for (const file of langFiles) {
-                // scc 不同版本的 --by-file JSON 输出字段名可能不同：
-                //   - 旧版：Name 是完整路径
-                //   - 新版（3.x+）：Name 是文件名，Location 是完整路径
-                // 优先取完整路径字段（Location），其次 Name（可能是文件名或完整路径）
-                const fileName = file.Location || file.Name || file.Path || file.File || '';
-                // 过滤掉语言汇总行（字段为空或不含路径分隔符/扩展名的语言名）
-                if (!fileName || !this.isFilePath(fileName)) {
-                    console.log(`[DEBUG] 跳过非文件条目: Name="${fileName}", Code=${file.Code || 0}, keys=${Object.keys(file).join(',')}`);
+            // 注意：不累加语言级汇总（含被过滤掉的文件），改为逐文件过滤后累加，
+            // 保证 codeScale 等与 lizard / duplication 使用的文件集口径一致。
+            for (const file of SlocDetector.getLanguageFiles(lang)) {
+                const processed = this.processSccFile(lang, file, context);
+                if (!processed)
                     continue;
-                }
-                // 将绝对路径转为相对路径
-                const filePath = this.toRelativePath(fileName, sources);
-                // 后置过滤：用 FileCollector 的目录剪枝语义排除命中 exclude-dirs 的文件，
-                // 保证与 FileCollector / lizard / duplication 收集的文件范围完全一致
-                if (excludeDirs.length > 0 && fileCollector_1.FileCollector.isPathExcluded(filePath, excludeDirs)) {
-                    continue;
-                }
-                const code = file.Code || 0;
-                const comment = file.Comment || 0;
-                const blank = file.Blank || 0;
-                totalCode += code;
-                totalComment += comment;
-                totalBlank += blank;
-                totalLines += (file.Lines || (code + comment + blank));
-                totalComplexity += (file.Complexity || 0);
-                totalFiles++;
-                fileDetails.push({
-                    filePath: filePath,
-                    language: lang.Name || '',
-                    loc: code,
-                    commentLines: comment
-                });
+                files.push(processed.entry);
+                totals.code += processed.entry.loc;
+                totals.comment += processed.entry.commentLines;
+                totals.blank += processed.blank;
+                totals.lines += processed.lines;
+                totals.complexity += processed.complexity;
             }
         }
-        console.log(`  - Total files: ${totalFiles}`);
-        console.log(`  - Code lines (codeScale): ${totalCode}`);
-        console.log(`  - Comment lines: ${totalComment}`);
-        console.log(`  - Blank lines: ${totalBlank}`);
-        console.log(`  - Total lines: ${totalLines}`);
-        console.log(`  - Complexity: ${totalComplexity}`);
+        // files 与 fileDetails 由同一 entry 派生，避免两处字段双写漂移
+        const fileDetails = files.map((file) => ({
+            filePath: file.filePath,
+            language: file.language,
+            loc: file.loc,
+            commentLines: file.commentLines
+        }));
+        console.log(`  - Total files: ${files.length}`);
+        console.log(`  - Code lines (codeScale): ${totals.code}`);
+        console.log(`  - Comment lines: ${totals.comment}`);
+        console.log(`  - Blank lines: ${totals.blank}`);
+        console.log(`  - Total lines: ${totals.lines}`);
+        console.log(`  - Complexity: ${totals.complexity}`);
         console.log(`  - File details count: ${fileDetails.length}`);
-        // scc --by-file 未产出任何文件明细时：若仓内文件均不在 scc 支持的语言表内，
-        // 属于「没有可分析文件」的合法空结果；scc 报告语言计数但缺少 Files 明细的情况已在上面抛错。
+        // scc --by-file 未产出任何文件明细时：若仓内文件均不在 scc 支持的语言表内或均被过滤，
+        // 属于「没有可分析文件」的合法空结果；scc 报告语言计数但缺少 Files 明细的情况已抛错。
+        // 配置了 allowed-extensions 却零文件时给出告警，避免扩展名误配静默产出全零指标。
+        if (files.length === 0) {
+            if ((this.allowedExtensions || []).length > 0) {
+                console.warn(`[WARN] scc 未返回任何可分析文件：allowed-extensions=${this.allowedExtensions.join(',')}，请确认扩展名可被 scc 识别且仓内存在匹配文件`);
+            }
+            else {
+                console.warn('[WARN] scc 未返回任何可分析文件：仓内可能没有 scc 支持的语言文件，或文件均被默认/exclude-dirs 规则过滤');
+            }
+        }
         return {
-            codeScale: totalCode,
-            rawLines: totalLines,
-            commentLines: totalComment,
-            blankLines: totalBlank,
-            sourceLines: totalCode,
-            complexity: totalComplexity,
-            fileDetails: fileDetails
+            codeScale: totals.code,
+            rawLines: totals.lines,
+            commentLines: totals.comment,
+            blankLines: totals.blank,
+            sourceLines: totals.code,
+            complexity: totals.complexity,
+            fileDetails: fileDetails,
+            // 唯一文件集 S（内部传递给 lizard / duplication，不进入上报指标）
+            files: files
+        };
+    }
+    // 校验 scc 输出形态：按语言分组的数组
+    static assertSccResult(sccResult) {
+        if (!Array.isArray(sccResult)) {
+            throw new Error('scc 输出不是按语言分组的数组，无法统计代码规模');
+        }
+    }
+    // 每个扫描源只解析一次根目录（上报路径基准），避免逐文件向上探测。
+    // 扫描源可能是单个文件（path 输入指向文件）：此时以所在目录作为源根，上报相对路径取文件名。
+    static resolveSourceRoots(sources) {
+        return sources.map((src) => {
+            const resolved = path.resolve(src);
+            try {
+                if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+                    return path.dirname(resolved);
+                }
+            }
+            catch {
+                // 路径不可读时按目录处理（此时 scc 已执行完毕，后续由路径匹配与过滤处理）
+            }
+            return resolved;
+        });
+    }
+    // 取语言条目的文件明细；Files 缺失，或计数大于 0 却无明细，均视为 scc 输出不完整
+    static getLanguageFiles(lang) {
+        const langFiles = lang.Files;
+        if (!langFiles || !Array.isArray(langFiles)) {
+            throw new Error(`scc 输出缺少文件级明细（语言 ${lang.Name || '(unknown)'}），无法统计代码规模`);
+        }
+        if (langFiles.length === 0 && (lang.Count || 0) > 0) {
+            // 语言计数为 0 表示没有可分析文件（例如扩展名不在 scc 语言表内），属于合法空结果；
+            // 计数大于 0 却没有任何文件明细，说明 scc 输出不完整，按扫描失败处理
+            throw new Error(`scc 输出缺少文件级明细（语言 ${lang.Name || '(unknown)'}），无法统计代码规模`);
+        }
+        return langFiles;
+    }
+    /**
+     * 处理单个 scc 文件记录：范围匹配、默认排除目录与 exclude-dirs 过滤、上报路径计算、
+     * 重复绝对路径与上报相对路径冲突检测；被过滤掉返回 null。
+     */
+    processSccFile(lang, file, context) {
+        // scc 不同版本的 --by-file JSON 输出字段名可能不同：
+        //   - 旧版：Name 是完整路径
+        //   - 新版（3.x+）：Name 是文件名，Location 是完整路径
+        // 优先取完整路径字段（Location），其次 Name（可能是文件名或完整路径）
+        const fileName = file.Location || file.Name || file.Path || file.File || '';
+        // 过滤掉语言汇总行（字段为空或不含路径分隔符/扩展名的语言名）
+        if (!fileName || !this.isFilePath(fileName)) {
+            return null;
+        }
+        const absolutePath = path.resolve(fileName);
+        const sourceIndex = SlocDetector.matchingSource(absolutePath, context.sourceRoots);
+        if (sourceIndex < 0) {
+            console.warn(`[WARN] 跳过不在扫描源范围内的 scc 文件: ${path.basename(fileName)}`);
+            return null;
+        }
+        // 相对扫描源目录的路径：用于目录排除规则匹配（规则锚定扫描根）
+        const relToSource = path.relative(context.sourceRoots[sourceIndex], absolutePath).replace(/\\/g, '/');
+        // 1. 内置默认排除目录（版本控制 / IDE 私有目录）下文件不参与任何指标
+        if (SlocDetector.isUnderDefaultExcludedDir(relToSource)) {
+            return null;
+        }
+        // 2. exclude-dirs 后置过滤：与 lizard / duplication 共用同一文件范围
+        if (context.excludeDirs.length > 0 && fileCollector_1.FileCollector.isPathExcluded(relToSource, context.excludeDirs)) {
+            return null;
+        }
+        // 上报路径：源目录位于 git 仓内时相对 git 根（path 子目录模式下平台可按仓根定位），否则相对源目录
+        const filePath = SlocDetector.toReportPath(absolutePath, relToSource, context.pathBases[sourceIndex]);
+        // 同一绝对路径只计一次（scc 对嵌套源可能重复输出同一文件）
+        const normalizedAbsolute = absolutePath.replace(/\\/g, '/');
+        if (context.seenAbsolutePaths.has(normalizedAbsolute)) {
+            console.log(`[sloc] 跳过重复的 scc 文件条目: ${path.basename(fileName)}`);
+            return null;
+        }
+        // 多源扫描下不同绝对路径映射到同一上报相对路径会导致下游 Map 静默覆盖、指标错配
+        const existingAbsolute = context.reportPathToAbsolute.get(filePath);
+        if (existingAbsolute !== undefined && existingAbsolute !== normalizedAbsolute) {
+            throw new Error(`多源扫描下上报相对路径冲突（${filePath}）：${existingAbsolute} 与 ${normalizedAbsolute} 无法区分，` +
+                '请避免多个扫描源使用相同的相对目录结构');
+        }
+        context.seenAbsolutePaths.add(normalizedAbsolute);
+        context.reportPathToAbsolute.set(filePath, normalizedAbsolute);
+        const code = file.Code || 0;
+        const comment = file.Comment || 0;
+        const blank = file.Blank || 0;
+        return {
+            entry: {
+                filePath: filePath,
+                absolutePath: absolutePath,
+                language: lang.Name || '',
+                loc: code,
+                commentLines: comment
+            },
+            lines: file.Lines || (code + comment + blank),
+            blank: blank,
+            complexity: file.Complexity || 0
         };
     }
     // 判断 Name 是否为文件路径（而非语言名）
@@ -58588,19 +58637,61 @@ class SlocDetector extends BaseDetector {
         // 文件路径应包含扩展名（含点号）或路径分隔符
         return name.includes('.') || name.includes('/') || name.includes('\\');
     }
-    // 将绝对路径转为相对路径（统一使用 / 分隔符）
-    toRelativePath(filePath, sources) {
-        if (sources && sources.length > 0) {
-            for (const src of sources) {
-                const normalizedSrc = src.replace(/\\/g, '/');
-                const normalizedPath = filePath.replace(/\\/g, '/');
-                if (normalizedPath.startsWith(normalizedSrc)) {
-                    filePath = path.relative(src, filePath);
-                    break;
-                }
+    // 找到 absolutePath 所属的扫描源目录（路径分隔符边界匹配，不匹配 /repo-other）；
+    // 无匹配返回 -1
+    static matchingSource(absolutePath, sources) {
+        for (let i = 0; i < sources.length; i++) {
+            const rel = path.relative(path.resolve(sources[i]), absolutePath);
+            // rel 为空表示路径就是源目录本身；.. 开头或绝对路径表示不在该源目录下
+            if (rel !== '' && (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel))) {
+                continue;
+            }
+            return i;
+        }
+        return -1;
+    }
+    // 相对路径任一层级目录名命中内置默认排除目录（.git/.svn/.hg/.idea/.vscode）即排除
+    static isUnderDefaultExcludedDir(relPath) {
+        const parts = String(relPath || '').split('/');
+        // 最后一段是文件名，目录只看前面的层级
+        for (let i = 0; i < parts.length - 1; i++) {
+            if (fileCollector_1.FileCollector.isDefaultExcludedDir(parts[i])) {
+                return true;
             }
         }
-        return filePath.replace(/\\/g, '/');
+        return false;
+    }
+    // 上报路径：git 根非空且文件位于其下 → 相对 git 根；否则相对扫描源目录（统一 / 分隔符）
+    static toReportPath(absolutePath, relToSource, gitRoot) {
+        if (gitRoot) {
+            const rel = path.relative(gitRoot, absolutePath).replace(/\\/g, '/');
+            if (rel !== '' && rel !== '..' && !rel.startsWith('../')) {
+                return rel;
+            }
+        }
+        return relToSource;
+    }
+    // 从扫描源目录向上查找 git 仓库根目录（.git 目录或文件），找不到返回 null
+    resolvePathBase(src) {
+        let cur = path.resolve(src);
+        try {
+            if (fs.existsSync(cur) && fs.statSync(cur).isFile()) {
+                cur = path.dirname(cur);
+            }
+        }
+        catch {
+            // 路径不可读时按目录处理
+        }
+        const root = path.parse(cur).root;
+        while (cur && cur !== root) {
+            if (fs.existsSync(path.join(cur, '.git')))
+                return cur;
+            const parent = path.dirname(cur);
+            if (parent === cur)
+                break;
+            cur = parent;
+        }
+        return null;
     }
     getName() {
         return 'sloc';
@@ -59104,15 +59195,8 @@ class MetricsScanner {
             excludeDirs: config.excludeDirs,
             allowedExtensions: allowedExtensions
         });
-        this.lizardDetector = new LizardDetector({
-            excludeDirs: config.excludeDirs,
-            allowedExtensions: allowedExtensions,
-            lizardPath: config.detectors?.lizard?.path || 'lizard',
-            workingDir: this.workingDir
-        });
+        this.lizardDetector = new LizardDetector();
         this.duplicationDetector = new DuplicationDetector({
-            excludeDirs: config.excludeDirs,
-            allowedExtensions: allowedExtensions,
             // 与华为云 cmetrics 官方定义对齐："连续超过 10 行代码块在其他地方重复记为一次重复"
             // - minLines=10：连续代码块至少 10 行才算一次重复
             minLines: config.detectors?.duplication?.minLines || 10
@@ -59141,23 +59225,38 @@ class MetricsScanner {
         try {
             // 数据扫描视为一个整体：任一指标探测器失败（抛错）都直接终止整个插件执行，
             // 不再继续扫描后上报部分结果，也不吞掉失败原因
-            if (this.config.detectors?.sloc?.enabled !== false) {
-                this.logger.info('Running scc detector (code size)...');
-                slocResult = await this.slocDetector.detect(resolvedSources);
+            // scc 是唯一文件集与代码量来源：关闭 sloc 后 lizard / duplication 没有同口径数据可用，
+            // codeScale / 总代码重复率 / 总文件重复率等必填指标也必然缺失，直接给出明确错误
+            if (this.config.detectors?.sloc?.enabled === false) {
+                throw new Error('sloc 探测器不可关闭：scc 是 lizard / duplication 文件集与代码量的唯一来源，' +
+                    '请移除 config.detectors.sloc.enabled=false（或设为 true）');
             }
-            if (this.config.detectors?.lizard?.enabled !== false) {
+            this.logger.info('Running scc detector (code size)...');
+            slocResult = await this.slocDetector.detect(resolvedSources);
+            // 实际执行的探测器状态
+            const lizardRan = this.config.detectors?.lizard?.enabled !== false;
+            const duplicationRan = this.config.detectors?.duplication?.enabled !== false;
+            if (lizardRan) {
                 this.logger.info('Running lizard detector (function complexity)...');
-                // 把 scc 已统计的仓库规模传给 lizard，用于按规模动态计算扫描超时
-                const slocFileDetails = Array.isArray(slocResult.fileDetails) ? slocResult.fileDetails : [];
-                lizardResult = await this.lizardDetector.detect(resolvedSources, {
-                    fileCount: slocFileDetails.length,
+                // 传入 slocResult：lizard 只分析 scc 文件集中的文件，函数代码行也由 scc 计数；
+                // 同时传入 scc 统计的仓库规模，用于动态计算 lizard 超时
+                lizardResult = await this.lizardDetector.detect(slocResult, {
+                    fileCount: Array.isArray(slocResult.fileDetails) ? slocResult.fileDetails.length : 0,
                     codeLines: slocResult.codeScale
                 });
             }
-            if (this.config.detectors?.duplication?.enabled !== false) {
+            else {
+                // 未执行 lizard 时提供空结果（函数均值 null），保证指标契约完整且 detectionInfo 反映未执行
+                lizardResult = this.lizardDetector.getEmptyResult();
+            }
+            if (duplicationRan) {
                 this.logger.info('Running duplication detector (code duplication)...');
-                // 传入 slocResult：既提供 codeScale（总重复率分母），也提供每个文件的 scc loc（文件重复率分母）
-                duplicationResult = await this.duplicationDetector.detect(resolvedSources, slocResult);
+                // 传入 slocResult：既提供文件集与 codeScale（总重复率分母），也提供每个文件的 scc loc（文件重复率分母）
+                duplicationResult = await this.duplicationDetector.detect(slocResult);
+            }
+            else {
+                // 未执行 duplication 时复用探测器的空结果契约，避免字段漂移
+                duplicationResult = this.duplicationDetector.getEmptyResult();
             }
             const mergedMetrics = MetricsCalculator_1.MetricsCalculator.mergeResults(slocResult, lizardResult, duplicationResult);
             MetricsCalculator_1.MetricsCalculator.validate(mergedMetrics);
@@ -59176,9 +59275,9 @@ class MetricsScanner {
                     durationMs: durationMs,
                     sources: resolvedSources,
                     tools: {
-                        sloc: this.config.detectors?.sloc?.enabled !== false,
-                        lizard: this.config.detectors?.lizard?.enabled !== false,
-                        duplication: this.config.detectors?.duplication?.enabled !== false
+                        sloc: true,
+                        lizard: lizardRan,
+                        duplication: duplicationRan
                     }
                 }
             };
@@ -60169,18 +60268,12 @@ exports.summarizeError = summarizeError;
 /***/ }),
 
 /***/ 8124:
-/***/ (function(__unused_webpack_module, exports, __nccwpck_require__) {
+/***/ ((__unused_webpack_module, exports) => {
 
 "use strict";
 
-var __importDefault = (this && this.__importDefault) || function (mod) {
-    return (mod && mod.__esModule) ? mod : { "default": mod };
-};
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.FileCollector = void 0;
-const fs_1 = __importDefault(__nccwpck_require__(9896));
-const path_1 = __importDefault(__nccwpck_require__(6928));
-const errorSummary_1 = __nccwpck_require__(1307);
 class FileCollector {
     /**
      * 判断目录是否属于默认跳过的隐藏目录（版本控制/IDE 私有目录）
@@ -60190,22 +60283,6 @@ class FileCollector {
      */
     static isDefaultExcludedDir(dirName) {
         return FileCollector.DEFAULT_EXCLUDED_DIRS.includes(String(dirName || '').toLowerCase());
-    }
-    /**
-     * 判断文件是否放行：文件名特例 > 显式 allowed-extensions > 缺省白名单。
-     * 扩展名统一小写比较；显式配置为覆盖式语义——用户指定扩展名后，
-     * 扫描范围 = 用户指定的扩展名 + 文件名特例（如指定 .h,.cpp 则只扫这两类 + CMakeLists.txt 等），
-     * 不再叠加缺省白名单。
-     */
-    static isAllowedFile(fileName, allowedExtensions) {
-        const lower = (fileName || '').toLowerCase();
-        if (FileCollector.SPECIAL_FILE_NAMES.includes(lower)) {
-            return true;
-        }
-        const normalized = (allowedExtensions || []).map((e) => String(e).toLowerCase());
-        const list = normalized.length > 0 ? normalized : FileCollector.DEFAULT_CODE_EXTENSIONS;
-        const ext = path_1.default.extname(lower);
-        return list.includes(ext);
     }
     /**
      * 判断目录/文件是否被 excludeDirs 命中（大小写敏感）。匹配目标为条目相对扫描根的路径（正斜杠）。
@@ -60263,9 +60340,9 @@ class FileCollector {
     }
     /**
      * 判断某条相对路径（文件或目录）是否被 excludeDirs 整棵剪枝命中（大小写敏感）。
-     * 与 _walkDir 的目录剪枝语义一致：逐层考察「文件自身 + 所有祖先目录」，
-     * 任一层级被 isExcluded 命中即判定排除。用于对 scc 等外部扫描器的输出做后置过滤，
-     * 保证与 FileCollector 收集的文件范围完全一致。
+     * 目录剪枝语义：逐层考察「文件自身 + 所有祖先目录」，
+     * 任一层级被 isExcluded 命中即判定排除。用于对 scc 扫描器的输出做后置过滤，
+     * 保证 scc 文件集 S 的范围与 exclude-dirs 配置一致。
      * 例：excludeDirs=['go/','cpp/**'] 时，
      *   - go/test-codeql.go：祖先目录 go 命中顶层规则 → 排除
      *   - cpp/part_dup1.cpp：自身命中 cpp/** → 排除
@@ -60374,113 +60451,10 @@ class FileCollector {
             return null;
         }
     }
-    /**
-     * 收集文件列表
-     * @param {string|string[]} source - 源代码目录或文件路径（可以是字符串或数组）
-     * @param {string[]} excludeDirs - 排除列表（目录名 / 相对路径 / 文件名，逗号分隔）
-     * @param {string[]} allowedExtensions - 允许的文件扩展名列表（配置后完全覆盖缺省白名单）
-     * @returns {string[]} 文件路径列表
-     */
-    static collectFiles(source, excludeDirs = [], allowedExtensions = []) {
-        const files = [];
-        // 支持传入单个路径或路径数组
-        const sources = Array.isArray(source) ? source : [source];
-        for (const src of sources) {
-            const absolutePath = path_1.default.resolve(src);
-            if (!fs_1.default.existsSync(absolutePath)) {
-                throw new Error(`扫描路径不存在: ${path_1.default.basename(absolutePath)}`);
-            }
-            const stat = fs_1.default.statSync(absolutePath);
-            if (stat.isDirectory()) {
-                // 如果是目录，递归遍历
-                FileCollector._walkDir(absolutePath, '', excludeDirs, allowedExtensions, files);
-            }
-            else if (stat.isFile()) {
-                // 单文件输入：文件级排除 + 扩展名白名单双重过滤
-                const name = path_1.default.basename(absolutePath);
-                // 相对扫描根的路径取调用方传入路径（正斜杠、剥离前导 ./ 与 /），
-                // 使含斜杠的路径式规则（如 src/opensource/*）在传入相对路径时同样生效；
-                // 两种形态叠加判断，保持与目录扫描的 isExcluded 语义一致。
-                const relInput = String(src).replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\//, '');
-                if (FileCollector.isPathExcluded(name, excludeDirs) || FileCollector.isPathExcluded(relInput, excludeDirs)) {
-                    continue;
-                }
-                if (!FileCollector.isAllowedFile(name, allowedExtensions)) {
-                    console.warn(`[WARN] 文件扩展名不在允许列表中: ${path_1.default.basename(absolutePath)}`);
-                    continue;
-                }
-                files.push(absolutePath);
-            }
-        }
-        return files;
-    }
-    // 递归遍历目录，根据排除规则和扩展名过滤文件。
-    // relPrefix：当前目录相对扫描根的路径（用于路径式排除匹配），根目录本身为 ''
-    static _walkDir(dir, relPrefix, excludeDirs, allowedExtensions, files) {
-        // readdirSync 失败（如权限不足/符号链接断裂）时直接失败，不再静默跳过该目录
-        let entries;
-        try {
-            entries = fs_1.default.readdirSync(dir, { withFileTypes: true });
-        }
-        catch (error) {
-            throw new Error(`读取目录失败（${path_1.default.basename(dir)}）: ${(0, errorSummary_1.summarizeError)(error)}`);
-        }
-        for (const entry of entries) {
-            const fullPath = path_1.default.join(dir, entry.name);
-            // 当前条目相对扫描根的路径（正斜杠），用于路径式排除匹配
-            const relPath = relPrefix ? relPrefix + '/' + entry.name : entry.name;
-            if (entry.isDirectory()) {
-                // 跳过默认隐藏目录（版本控制/IDE 私有目录）和 excludeDirs 命中的目录
-                // （纯目录名任意层级生效；相对路径如 src/opensource/grapesjs 命中即整棵子树剪枝）
-                if (FileCollector.isDefaultExcludedDir(entry.name)
-                    || FileCollector.isExcluded(entry.name, relPath, excludeDirs)) {
-                    continue;
-                }
-                FileCollector._walkDir(fullPath, relPath, excludeDirs, allowedExtensions, files);
-            }
-            else if (entry.isFile()) {
-                // 文件级排除（文件名/相对路径命中 excludeDirs 即跳过）
-                if (FileCollector.isExcluded(entry.name, relPath, excludeDirs)) {
-                    continue;
-                }
-                // 白名单三段式过滤：文件名特例 > 显式扩展名 > 缺省白名单
-                if (!FileCollector.isAllowedFile(entry.name, allowedExtensions)) {
-                    continue;
-                }
-                files.push(fullPath);
-            }
-        }
-    }
 }
 exports.FileCollector = FileCollector;
-// 缺省代码扩展名白名单（allowed-extensions 未配置时生效，业界惯例为白名单制，
-// 对齐 scc/cloc 内置语言的常见子集；.gn/.gni/.prelds 为 OHOS 构建体系特有脚本）
-FileCollector.DEFAULT_CODE_EXTENSIONS = [
-    // C/C++ 家族
-    '.c', '.h', '.cpp', '.hpp', '.cc', '.cxx', '.hxx', '.inl', '.cu', '.cuh',
-    // 主流通用语言
-    '.java', '.cs', '.go', '.rs', '.swift', '.kt', '.kts', '.scala', '.groovy',
-    '.py', '.rb', '.php', '.pl', '.pm', '.lua', '.r', '.jl', '.dart', '.m', '.mm',
-    '.tcl', '.asm', '.s',
-    // 前端
-    '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.vue', '.svelte',
-    '.html', '.htm', '.css', '.scss', '.less',
-    // 脚本
-    '.sh', '.bash', '.ps1', '.bat', '.cmd', '.gradle',
-    // 数据/配置（scc 亦将这些计入统计）
-    '.json', '.xml', '.yml', '.yaml', '.toml', '.ini', '.cfg', '.conf', '.properties',
-    '.sql', '.proto',
-    // 构建脚本
-    '.cmake', '.mk',
-    // OHOS 构建体系
-    '.gn', '.gni', '.prelds'
-];
-// 文件名特例：无扩展名或需按文件名识别的构建/入口文件（对齐 scc/cloc 的文件名识别规则），
-// 不受扩展名白名单限制，始终放行
-FileCollector.SPECIAL_FILE_NAMES = [
-    'cmakelists.txt', 'makefile', 'gnumakefile', 'dockerfile', 'jenkinsfile',
-    'rakefile', 'gemfile', 'build', 'build.bazel', 'workspace'
-];
+// 文件集由 scc 识别（见 SlocDetector），本类只保留对 scc 输出做后置过滤时用到的目录排除规则；
+// allowed-extensions 由 scc --include-ext 处理，插件不再维护扩展名白名单与文件名特例。
 // 默认跳过的隐藏目录（定向黑名单）：只排版本控制与 IDE 的私有目录，
 // 不再按「. 开头」一刀切——否则 .gitcode 这类承载流水线配置的正式源码目录会被连带剪枝，
 // 使本地收集范围（重复率分子）小于 scc 全量扫描范围（分母），重复率被系统性低估。
@@ -61850,8 +61824,9 @@ var __importStar = (this && this.__importStar) || function (mod) {
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.resolveSccBinary = exports.extractSccFromTarGz = exports.parseSha256 = exports.findAttachAssetUrl = exports.validateSccUrl = exports.findSccReleaseByTag = exports.selectLatestSccRelease = exports.selectSccPlatform = exports.assertSccOverrideMode = exports.cleanupResolvedSccDirs = exports.SCC_RELEASES_API = void 0;
 /**
- * 运行时按 runner 架构从插件 release 的 scc-bins-* 发行版获取 scc 可执行文件。
- * 资产约定：scc-linux-<arch>.tar.gz + 同名 .sha256；新 scc 版本只需新建 release，无需改代码。
+ * 运行时按 runner 架构从插件 release 的 scc 二进制发行版获取 scc 可执行文件。
+ * 资产约定：scc-linux-<arch>.tar.gz + 同名 .sha256；发行版只按资产识别，不校验 release 标题/tag 格式，
+ * 新 scc 版本只需新建含上述资产的 release，无需改代码。
  * 下载、校验、解压均在进程私有临时目录完成，失败清理，避免共享目录预置与并发竞态。
  */
 const crypto = __importStar(__nccwpck_require__(6982));
@@ -61865,7 +61840,6 @@ const SCC_RELEASES_API_BASE = 'https://api.gitcode.com/api/v5/repos/openlibing/c
 exports.SCC_RELEASES_API = `${SCC_RELEASES_API_BASE}?per_page=100`;
 const RELEASE_PAGE_SIZE = 100;
 const MAX_RELEASE_PAGES = 10;
-const SCC_TAG_RE = /^scc-bins-(\d+(?:\.\d+){0,3})$/;
 const ALLOWED_DOWNLOAD_HOSTS = new Set(['gitcode.com', 'api.gitcode.com', 'file-cdn.gitcode.com']);
 const DOWNLOAD_TEXT_MAX_TIME = 60;
 const DOWNLOAD_FILE_MAX_TIME = 600;
@@ -61929,21 +61903,6 @@ function selectSccPlatform(platform = process.platform, arch = process.arch) {
     throw new Error(`不支持的 CPU 架构 ${arch}：scc 发布包仅支持 x64/arm64，可通过 CODE_METRICS_SCC_PATH 指定本地 scc`);
 }
 exports.selectSccPlatform = selectSccPlatform;
-function parseTagVersion(tag) {
-    const match = SCC_TAG_RE.exec(tag);
-    if (!match)
-        return null;
-    return match[1].split('.').map((part) => Number(part));
-}
-function compareVersions(a, b) {
-    const length = Math.max(a.length, b.length);
-    for (let i = 0; i < length; i++) {
-        const diff = (a[i] || 0) - (b[i] || 0);
-        if (diff !== 0)
-            return diff;
-    }
-    return 0;
-}
 function hasAsset(release, name) {
     const assets = Array.isArray(release && release.assets) ? release.assets : [];
     return assets.some((asset) => asset && asset.name === name);
@@ -61955,30 +61914,19 @@ function selectLatestSccRelease(releases, assetName) {
     if (!Array.isArray(releases)) {
         throw new Error('scc 发行版列表格式异常：期望数组');
     }
-    let latest = null;
-    let latestVersion = null;
     for (const release of releases) {
         if (!release || typeof release.tag_name !== 'string')
             continue;
         if (release.draft === true || release.prerelease === true)
             continue;
-        const version = parseTagVersion(release.tag_name);
-        if (!version)
-            continue;
         if (assetName && !hasRequiredAssets(release, assetName))
             continue;
-        if (!latestVersion || compareVersions(version, latestVersion) > 0) {
-            latest = release;
-            latestVersion = version;
-        }
+        return release;
     }
-    return latest;
+    return null;
 }
 exports.selectLatestSccRelease = selectLatestSccRelease;
 function findSccReleaseByTag(releases, tag) {
-    if (!SCC_TAG_RE.test(tag)) {
-        throw new Error(`scc 发行版 tag 格式非法: ${tag}（应为 scc-bins-<version>）`);
-    }
     if (!Array.isArray(releases)) {
         throw new Error('scc 发行版列表格式异常：期望数组');
     }
@@ -62207,7 +62155,7 @@ function resolveSccBinary(deps = {}) {
     if (!release) {
         throw new Error(requestedTag
             ? `scc 发布包未就绪：未找到发行版 ${requestedTag}`
-            : `scc 发布包未就绪：未找到包含 ${info.assetName} 与校验文件的 scc-bins-* 发行版`);
+            : `scc 发布包未就绪：未找到包含 ${info.assetName} 与校验文件的发行版`);
     }
     const archiveUrl = findAttachAssetUrl(release, info.assetName);
     const checksumUrl = findAttachAssetUrl(release, `${info.assetName}.sha256`);
@@ -62240,6 +62188,1860 @@ function resolveSccBinary(deps = {}) {
     }
 }
 exports.resolveSccBinary = resolveSccBinary;
+
+
+/***/ }),
+
+/***/ 9759:
+/***/ ((__unused_webpack_module, exports, __nccwpck_require__) => {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.countCodeLinesByFile = void 0;
+const fs = __nccwpck_require__(9896);
+const os = __nccwpck_require__(857);
+const path = __nccwpck_require__(6928);
+const { execFileSync } = __nccwpck_require__(5317);
+// 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
+const errorSummary_1 = __nccwpck_require__(1307);
+const sccArgs_1 = __nccwpck_require__(7691);
+const sccLanguageRules_1 = __nccwpck_require__(4661);
+/**
+ * 合成 shebang 会被 scc 计为 Code 的语言集合：
+ * 由 scc v4.1.0 语言表推导（支持 shebang 识别且 `#` 不是其行注释前缀），
+ * 不再硬编码语言名列表，随语言表更新自动同步。
+ */
+function getShebangAsCodeLanguages() {
+    const result = new Set();
+    for (const name of new Set(Object.values(sccLanguageRules_1.SCC_SHEBANG_LANGUAGES))) {
+        const rule = sccLanguageRules_1.SCC_LANGUAGE_RULES[name];
+        if (!rule)
+            continue;
+        if (rule.lineComments.some((c) => c.startsWith('#')))
+            continue;
+        result.add(name);
+    }
+    return result;
+}
+/**
+ * 用 scc 对「抽取出的物理行片段」按文件重新计数有效代码行（分子分母同工具同口径）。
+ *
+ * <p>实现方式：把每个条目的行片段写入临时镜像目录（保持调用方给定的相对路径与扩展名，
+ * 让 scc 用与全量扫描完全相同的语言规则解析），单次 scc 扫描取每文件 Code 即为该片段的有效行数。
+ * 任何异常直接抛出（由调用方按扫描失败处理，不回退本地口径）。
+ *
+ * @param {string|null} sccPath scc 可执行路径（null 表示无可用 scc，直接抛错）
+ * @param {LineSegmentEntry[]} entries 待计数片段列表（为空时返回空 Map，不执行 scc）
+ * @param {string} errorPrefix 抛错消息前缀（区分调用环节，如 lizard 函数代码行统计失败）
+ * @returns {Map<string, number>} entry.path → 有效代码行数（scc 口径）
+ */
+function countCodeLinesByFile(sccPath, entries, errorPrefix) {
+    if (!entries || entries.length === 0) {
+        return new Map();
+    }
+    // 未找到可用 scc：片段统计失败，直接抛出
+    if (!sccPath) {
+        throw new Error(`${errorPrefix}: 未找到可用的 scc 可执行文件`);
+    }
+    // 临时镜像目录：mkdtemp 防并发冲突，finally 统一清理
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'scc-segments-'));
+    console.log(`[scc] 片段计数开始：${entries.length} 个条目`);
+    // 合成 shebang 仅用于让 scc 识别无扩展名脚本；对 JavaScript 等 #! 不是注释的语言，
+    // scc 会把合成行计入 Code，需要在结果中扣掉这一行（真实切片首行自带的 shebang 不扣）。
+    const syntheticShebangPaths = new Set();
+    const shebangAsCodeLanguages = getShebangAsCodeLanguages();
+    try {
+        for (const entry of entries) {
+            if (entry.lines.length === 0)
+                continue;
+            const relPath = entry.path.replace(/\\/g, '/');
+            const dest = path.resolve(tmpRoot, ...entry.path.split('/'));
+            // 防御条目路径越出临时镜像目录（正常调用方不会构造 .. 路径）
+            if (dest !== path.resolve(tmpRoot) && !dest.startsWith(path.resolve(tmpRoot) + path.sep)) {
+                throw new Error(`${errorPrefix}: 非法的切片路径（${entry.path}）`);
+            }
+            fs.mkdirSync(path.dirname(dest), { recursive: true });
+            // 仅无扩展名文件需要 shebang 识别语言；有扩展名的文件按扩展名识别，补 shebang 会被
+            // JavaScript 等语言当成代码行，导致每个切片多计 1 行。
+            const firstLine = entry.lines[0] || '';
+            const shouldPrefix = entry.shebang && !firstLine.startsWith('#!') && path.extname(relPath) === '';
+            if (shouldPrefix)
+                syntheticShebangPaths.add(relPath);
+            const prefix = shouldPrefix ? [entry.shebang] : [];
+            fs.writeFileSync(dest, [...prefix, ...entry.lines].join('\n') + '\n', 'utf8');
+        }
+        // 隔离仓库可控配置：不读 .sccconfig / .ignore / .sccignore / .gitignore，
+        // 与全量扫描口径一致（避免仓库内 scc 配置改变片段计数结果）
+        const output = execFileSync(sccPath, [...sccArgs_1.SCC_COMMON_ARGS, tmpRoot], {
+            encoding: 'utf8',
+            maxBuffer: 100 * 1024 * 1024,
+            timeout: 300000,
+            stdio: ['pipe', 'pipe', 'pipe']
+        });
+        const sccResult = JSON.parse(output.trim());
+        const codeByPath = new Map();
+        for (const lang of sccResult) {
+            for (const file of (lang.Files || [])) {
+                const name = String(file.Location || file.Name || '');
+                if (!name)
+                    continue;
+                // Location 为绝对路径（相对镜像根还原）；旧版 scc 仅给相对 Name 时直接使用
+                const rel = (path.isAbsolute(name) ? path.relative(tmpRoot, name) : name).replace(/\\/g, '/');
+                let code = file.Code || 0;
+                if (syntheticShebangPaths.has(rel) && shebangAsCodeLanguages.has(String(lang.Name || ''))) {
+                    code = Math.max(0, code - 1);
+                }
+                codeByPath.set(rel, code);
+            }
+        }
+        console.log(`[scc] 片段计数完成：${entries.length} 个条目`);
+        return codeByPath;
+    }
+    catch (error) {
+        if (error && String(error.message || '').startsWith(errorPrefix)) {
+            throw error;
+        }
+        throw new Error(`${errorPrefix}: ${(0, errorSummary_1.summarizeError)(error)}`);
+    }
+    finally {
+        try {
+            fs.rmSync(tmpRoot, { recursive: true, force: true });
+        }
+        catch { /* 忽略清理异常 */ }
+    }
+}
+exports.countCodeLinesByFile = countCodeLinesByFile;
+
+
+/***/ }),
+
+/***/ 4661:
+/***/ ((__unused_webpack_module, exports) => {
+
+"use strict";
+
+// scc 语言规则数据表与解析器（手工维护，无自动生成脚本）。
+// 数据表按 scc v4.1.0 的 processor/languages.json 与 processor/detector.go 对齐；
+// 升级 scc 时需手工同步更新 SCC_RAW_RULES 及文件名 / 扩展名 / shebang 映射表。
+// Source: https://github.com/boyter/scc (v4.1.0)
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.resolveSccLanguage = exports.SCC_LANGUAGE_RULES = exports.SCC_SHEBANG_LANGUAGES = exports.SCC_EXTENSION_LANGUAGES = exports.SCC_FILENAME_LANGUAGES = exports.SCC_RAW_RULES = void 0;
+/** SccRawRule 引号规则标志位 */
+const SCC_QUOTE_DOCSTRING = 1;
+const SCC_QUOTE_IGNORE_ESCAPE = 2;
+const SCC_QUOTE_DELIMITED = 4;
+/** SccRawRule 语言标志位 */
+const SCC_FLAG_NESTED = 1;
+const SCC_FLAG_LINE_SPLICE = 2;
+const SCC_FLAG_CASE_INSENSITIVE = 4;
+const SCC_FLAG_COMMENT_IS_WORD = 8;
+const SCC_FLAG_PRIMARY = 16;
+exports.SCC_RAW_RULES = {
+    "ABAP": [["*", "\\\""], [], [], 16, "\\"],
+    "ABNF": [[";"], [], [], 16, "\\"],
+    "AL": [["//"], [["/*", "*/"]], [["'", "'", 0]], 16, "\\"],
+    "APL": [["\u235d"], [], [["'", "'", 0]], 16, "\\"],
+    "ASP": [["'", "REM"], [], [], 20, "\\"],
+    "ASP.NET": [[], [["<!--", "-->"], ["<%--", "--%>"]], [], 16, "\\"],
+    "ATS": [["//"], [["/*", "*/"], ["(*", "*)"], ["////", "THISSHOULDNEVERAPPEARWEHOPE"]], [["\"", "\"", 0]], 16, "\\"],
+    "AWK": [["#"], [], [["\"", "\"", 0]], 16, "\\"],
+    "ActionScript": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Ada": [["--"], [], [], 16, "\\"],
+    "Agda": [["--"], [["{-", "-}"]], [], 17, "\\"],
+    "Alchemist": [["#"], [], [], 16, "\\"],
+    "Alex": [[], [], [], 16, "\\"],
+    "Algol 68": [[], [["#", "#"], ["CO", "CO"], ["COMMENT", "COMMENT"]], [["\"", "\"", 2]], 16, "\\"],
+    "Alloy": [["//", "--"], [["/*", "*/"]], [], 16, "\\"],
+    "Amber": [["//"], [], [["\"", "\"", 0]], 16, "\\"],
+    "Android Interface Definition Language": [["//"], [["/**", "*/"], ["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Apex": [["//"], [["/*", "*/"]], [["'", "'", 0]], 16, "\\"],
+    "AppleScript": [["#", "--"], [["(*", "*)"]], [["\"", "\"", 0]], 16, "\\"],
+    "ArkTs": [["//"], [["/*", "*/"]], [["\"", "\"", 0], ["'", "'", 0], ["`", "`", 0]], 16, "\\"],
+    "Arturo": [[";"], [], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "AsciiDoc": [[], [], [], 16, "\\"],
+    "Assembly": [[";"], [["/*", "*/"]], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "Astro": [["//"], [["<!--", "-->"], ["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "AutoHotKey": [[";"], [["/*", "*/"]], [], 16, "\\"],
+    "Autoconf": [["#", "dnl"], [], [], 16, "\\"],
+    "Avro": [[], [], [], 16, "\\"],
+    "BASH": [["#"], [], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "Basic": [["'"], [], [["\"", "\"", 0]], 16, "\\"],
+    "Batch": [["REM", "::"], [], [], 20, "\\"],
+    "Bazel": [["#"], [], [["\"", "\"", 0]], 16, "\\"],
+    "Bean": [[";"], [], [["\"", "\"", 0]], 16, "\\"],
+    "Bicep": [["//"], [["/*", "*/"]], [["'", "'", 0]], 16, "\\"],
+    "Bitbake": [["#"], [], [["\"", "\"", 0]], 16, "\\"],
+    "Bitbucket Pipeline": [["#"], [], [], 16, "\\"],
+    "Blade template": [[], [["{{--", "--}}"], ["<!--", "-->"]], [], 16, "\\"],
+    "Blueprint": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Boo": [["//"], [["/*", "*/"]], [["\"", "\"", 0], ["'", "'", 0], ["\"\"\"", "\"\"\"", 0]], 16, "\\"],
+    "Bosque": [["//"], [], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "Brainfuck": [[], [], [], 16, "\\"],
+    "Bru": [[], [], [["\"", "\"", 0]], 16, "\\"],
+    "BuildStream": [["#"], [], [], 16, "\\"],
+    "C": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 18, "\\"],
+    "C Header": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 18, "\\"],
+    "C Shell": [["#"], [], [], 16, "\\"],
+    "C#": [["//"], [["/*", "*/"]], [["@\"", "\"", 2], ["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "C++": [["//"], [["/*", "*/"]], [["R\"", ")\"", 6], ["u8R\"", ")\"", 6], ["uR\"", ")\"", 6], ["UR\"", ")\"", 6], ["LR\"", ")\"", 6], ["\"", "\"", 0]], 18, "\\"],
+    "C++ Header": [["//"], [["/*", "*/"]], [["R\"", ")\"", 6], ["u8R\"", ")\"", 6], ["uR\"", ")\"", 6], ["UR\"", ")\"", 6], ["LR\"", ")\"", 6], ["\"", "\"", 0]], 2, "\\"],
+    "C3": [["//"], [["/*", "*/"], ["<*", "*>"]], [["\"", "\"", 0], ["`", "`", 2]], 16, "\\"],
+    "CMake": [["#"], [["#[[", "]]"], ["#[=[", "]=]"], ["#[==[", "]==]"], ["#[===[", "]===]"], ["#[====[", "]====]"], ["#[=====[", "]=====]"], ["#[======[", "]======]"], ["#[=======[", "]=======]"], ["#[========[", "]========]"]], [["[[", "]]", 2], ["[=[", "]=]", 2], ["[==[", "]==]", 2], ["[===[", "]===]", 2], ["[====[", "]====]", 2], ["[=====[", "]=====]", 2], ["[======[", "]======]", 2], ["[=======[", "]=======]", 2], ["[========[", "]========]", 2], ["\"", "\"", 0]], 16, "\\"],
+    "COBOL": [["*"], [], [], 16, "\\"],
+    "CSS": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "CSV": [[], [], [], 16, "\\"],
+    "Cabal": [["--"], [["{-", "-}"]], [], 16, "\\"],
+    "Cairo": [["//"], [], [["'", "'", 0]], 16, "\\"],
+    "Cangjie": [["//"], [["/*", "*/"]], [["'", "'", 0], ["\"", "\"", 0], ["\"\"\"", "\"\"\"", 0], ["'''", "'''", 0]], 16, "\\"],
+    "Cap'n Proto": [["#"], [], [], 16, "\\"],
+    "Cassius": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Ceylon": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Chapel": [["//"], [["/*", "*/"]], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "Circom": [["//"], [["/*", "*/"]], [], 16, "\\"],
+    "Clipper": [["//", "&&"], [["/*", "*/"]], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "Clojure": [[";"], [], [], 16, "\\"],
+    "ClojureScript": [[";"], [], [], 16, "\\"],
+    "Closure Template": [["//"], [["/**", "*/"], ["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "CloudFormation (JSON)": [[], [], [], 0, "\\"],
+    "CloudFormation (YAML)": [["#"], [], [], 0, "\\"],
+    "CodeQL": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "CoffeeScript": [["#"], [["###", "###"]], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "Cogent": [["--"], [], [], 16, "\\"],
+    "ColdFusion": [[], [["<!---", "--->"]], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "ColdFusion CFScript": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Coq": [[], [["(*", "*)"]], [["\"", "\"", 0]], 1, "\\"],
+    "Creole": [[], [], [], 16, "\\"],
+    "Crystal": [["#"], [], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "Cuda": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 18, "\\"],
+    "Cypher": [["//"], [["/*", "*/"]], [["'", "'", 0], ["\"", "\"", 0]], 16, "\\"],
+    "Cython": [["#"], [], [["\"", "\"", 0], ["'", "'", 0], ["\"\"\"", "\"\"\"", 0], ["'''", "'''", 0]], 16, "\\"],
+    "D": [["//"], [["/*", "*/"], ["/+", "+/"]], [["\"", "\"", 0], ["'", "'", 0]], 17, "\\"],
+    "D2": [["#"], [], [], 16, "\\"],
+    "DAML": [["--"], [["{-", "-}"]], [], 16, "\\"],
+    "DM": [["//"], [["/*", "*/"]], [["\"", "\"", 0], ["'", "'", 0]], 17, "\\"],
+    "DOT": [["//", "#"], [["/*", "*/"]], [], 16, "\\"],
+    "Dart": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 17, "\\"],
+    "Device Tree": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Dhall": [["--"], [["{-", "-}"]], [["\"", "\"", 0]], 16, "\\"],
+    "Docker ignore": [["#", "//"], [], [], 16, "\\"],
+    "Dockerfile": [["#"], [], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "Document Type Definition": [[], [], [], 16, "\\"],
+    "Elixir": [["#"], [], [["\"\"\"", "\"\"\"", 0], ["\"", "\"", 0], ["'''", "'''", 0], ["'", "'", 0]], 16, "\\"],
+    "Elixir Template": [["#"], [["<!--", "-->"]], [["\"\"\"", "\"\"\"", 0], ["\"", "\"", 0], ["'''", "'''", 0], ["'", "'", 0]], 16, "\\"],
+    "Elm": [["--"], [["{-", "-}"]], [["\"", "\"", 0]], 17, "\\"],
+    "Emacs Dev Env": [[";"], [], [], 16, "\\"],
+    "Emacs Lisp": [[";"], [], [], 16, "\\"],
+    "EmiT": [["//"], [], [["\"", "\"", 0]], 16, "\\"],
+    "Erlang": [["%"], [], [], 16, "\\"],
+    "Expect": [["#"], [], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "Extensible Stylesheet Language Transformations": [[], [], [], 16, "\\"],
+    "F#": [["//"], [["(*", "*)"]], [["\"", "\"", 0], ["@\"", "\"", 2], ["\"\"\"", "\"\"\"", 2]], 17, "\\"],
+    "F*": [[], [["(*", "*)"]], [["\"", "\"", 0]], 16, "\\"],
+    "FIDL": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "FORTRAN Legacy": [["c", "C", "!", "*"], [], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "FSL": [["//"], [], [], 16, "\\"],
+    "FXML": [[], [["<!--", "-->"]], [["\"", "\"", 0]], 16, "\\"],
+    "Factor": [["!"], [["![[", "]]"], ["![=[", "]=]"], ["![==[", "]==]"], ["![===[", "]===]"], ["![====[", "]====]"], ["![=====[", "]=====]"], ["![======[", "]======]"], ["/*", "*/"], ["((", "))"]], [["\"", "\"", 0], ["STRING:", ";", 0], ["[======[", "]======]", 0], ["[=====[", "]====]", 0], ["[====[", "]====]", 0], ["[===[", "]===]", 0], ["[==[", "]==]", 0], ["[=[", "]=]", 0], ["[[", "]]", 0]], 16, "\\"],
+    "Fennel": [[";"], [], [["\"", "\"", 0], [",", "'", 0]], 16, "\\"],
+    "Fish": [["#"], [], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "Flow9": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Forth": [["\\"], [["( ", ")"]], [], 24, "\\"],
+    "Fortran Modern": [["!"], [], [["\"", "\"", 0]], 16, "\\"],
+    "Fragment Shader File": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Freemarker Template": [[], [["<#--", "-->"]], [], 16, "\\"],
+    "Futhark": [["--"], [], [], 16, "\\"],
+    "GDScript": [["#"], [], [["\"", "\"", 0], ["'", "'", 0], ["\"\"\"", "\"\"\"", 0]], 16, "\\"],
+    "GLSL": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 18, "\\"],
+    "GN": [["#"], [], [["\"", "\"", 0]], 16, "\\"],
+    "Game Maker Language": [["//", "///"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Game Maker Project": [[], [], [], 16, "\\"],
+    "Gemfile": [["#"], [], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "Gherkin Specification": [["#"], [], [], 16, "\\"],
+    "Gleam": [["//", "///", "////"], [], [["\"", "\"", 0]], 16, "\\"],
+    "Go": [["//"], [["/*", "*/"]], [["\"", "\"", 0], ["`", "`", 2], ["'", "'", 0]], 16, "\\"],
+    "Go Template": [[], [["{{/*", "*/}}"]], [], 16, "\\"],
+    "Go+": [["//", "#"], [["/*", "*/"]], [["\"", "\"", 0], ["`", "`", 2]], 16, "\\"],
+    "Godot Scene": [[], [], [], 16, "\\"],
+    "Gradle": [["//"], [["/*", "*/"]], [["\"\"\"", "\"\"\"", 0], ["'''", "'''", 0], ["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "GraphQL": [["#"], [["\"\"\"", "\"\"\""]], [["\"", "\"", 0], ["\"\"\"", "\"\"\"", 1]], 16, "\\"],
+    "Gremlin": [["//"], [], [["'", "'", 0], ["\"", "\"", 0]], 16, "\\"],
+    "Groovy": [["//"], [["/*", "*/"]], [["\"\"\"", "\"\"\"", 0], ["'''", "'''", 0], ["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "Gwion": [["#!"], [], [["\"", "\"", 0]], 16, "\\"],
+    "HAML": [["-#"], [], [], 16, "\\"],
+    "HCL": [["#"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "HEEx": [[], [["<!--", "-->"], ["<%!--", "--%>"]], [["\"", "\"", 0]], 16, "\\"],
+    "HEX": [[], [], [], 16, "\\"],
+    "HTML": [[], [["<!--", "-->"]], [["\"", "\"", 0]], 16, "\\"],
+    "Hamlet": [[], [["<!--", "-->"]], [["\"", "\"", 0]], 16, "\\"],
+    "Handlebars": [[], [["<!--", "-->"], ["{{!", "}}"]], [["\"", "\"", 0]], 16, "\\"],
+    "Happy": [[], [], [], 16, "\\"],
+    "Hare": [["//"], [], [["\"", "\"", 0], ["`", "`", 0]], 16, "\\"],
+    "Haskell": [["--"], [["{-", "-}"]], [], 17, "\\"],
+    "Haxe": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "IDL": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "IEC61131-3": [["//"], [["(*", "*)"], ["/*", "*/"]], [["'", "'", 0], ["\"", "\"", 0]], 0, "\\"],
+    "INI": [["#", ";"], [], [], 16, "\\"],
+    "Idris": [["--"], [["{-", "-}"]], [["\"", "\"", 0], ["\"\"\"", "\"\"\"", 0]], 17, "\\"],
+    "Intel HEX": [[], [], [], 16, "\\"],
+    "Isabelle": [["--"], [["{*", "*}"], ["(*", "*)"], ["\u2039", "\u203a"], ["\\\\<open>", "\\\\<close>"]], [["''", "''", 0]], 16, "\\"],
+    "JAI": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 17, "\\"],
+    "JCL": [["//*"], [], [["'", "'", 0]], 16, "\\"],
+    "JSON": [[], [], [], 16, "\\"],
+    "JSON5": [["//"], [], [], 16, "\\"],
+    "JSONC": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "JSONL": [[], [], [], 16, "\\"],
+    "JSX": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Jade": [["//-"], [], [], 16, "\\"],
+    "Janet": [["#"], [], [["\"", "\"", 0], ["``", "``", 0], ["@\"", "\"", 0]], 16, "\\"],
+    "Java": [["//"], [["/*", "*/"]], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "JavaScript": [["//"], [["/*", "*/"]], [["\"", "\"", 0], ["'", "'", 0], ["`", "`", 0]], 16, "\\"],
+    "JavaServer Pages": [["//"], [["/*", "*/"]], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "Jenkins Buildfile": [[], [], [], 16, "\\"],
+    "Jinja": [[], [["{#", "#}"]], [], 16, "\\"],
+    "Jsonnet": [["#", "//"], [["/*", "*/"]], [["\"", "\"", 0], ["'", "'", 0], ["|||", "|||", 0], ["@\"", "\"", 0], ["@'", "'", 0]], 16, "\\"],
+    "Julia": [["#"], [["#=", "=#"]], [["\"", "\"", 0], ["\"\"\"", "\"\"\"", 0]], 17, "\\"],
+    "Julius": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Jupyter": [[], [], [], 16, "\\"],
+    "Just": [["#"], [], [["\"", "\"", 0]], 16, "\\"],
+    "K": [["/"], [], [["\"", "\"", 0]], 16, "\\"],
+    "Korn Shell": [["#"], [], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "Kotlin": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 17, "\\"],
+    "Koto": [["#"], [["#-", "-#"]], [["\"", "\"", 0], ["'", "'", 0]], 17, "\\"],
+    "LALRPOP": [["//"], [["/*", "*/"]], [["r\"", "\"", 2], ["r#\"", "\"#", 2], ["r##\"", "\"##", 2], ["\"", "\"", 0]], 17, "\\"],
+    "LD Script": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "LESS": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "LEX": [[], [["/*", "*/"]], [], 16, "\\"],
+    "LLVM IR": [[";"], [], [["\"", "\"", 0]], 16, "\\"],
+    "LOLCODE": [["BTW"], [["OBTW", "TLDR"]], [["\"", "\"", 0]], 16, "\\"],
+    "LaTeX": [["%"], [], [], 16, "\\"],
+    "Lean": [["--"], [["/-", "-/"]], [], 17, "\\"],
+    "License": [[], [], [], 16, "\\"],
+    "Lisp": [[";"], [["#|", "|#"]], [], 17, "\\"],
+    "LiveScript": [["#"], [["/*", "*/"]], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "Lua": [["--"], [["--[[", "]]"], ["--[=[", "]=]"], ["--[==[", "]==]"], ["--[===[", "]===]"], ["--[====[", "]====]"], ["--[=====[", "]=====]"]], [["\"", "\"", 0], ["'", "'", 0], ["[[", "]]", 2]], 16, "\\"],
+    "Luau": [["--"], [["--[[", "]]"], ["--[=[", "]=]"], ["--[==[", "]==]"], ["--[===[", "]===]"], ["--[====[", "]====]"], ["--[=====[", "]=====]"]], [["\"", "\"", 0], ["'", "'", 0], ["`", "`", 0], ["[[", "]]", 2]], 16, "\\"],
+    "Lucius": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Luna": [["#"], [], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "MATLAB": [["%"], [["%{", "%}"]], [["'", "'", 0]], 0, "\\"],
+    "MDX": [[], [], [], 16, "\\"],
+    "MLIR": [["//"], [], [["\"", "\"", 0]], 16, "\\"],
+    "MQL Header": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "MQL4": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "MQL5": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "MSBuild": [[], [["<!--", "-->"]], [["\"", "\"", 0]], 16, "\\"],
+    "MUMPS": [[";"], [], [["\"", "\"", 0]], 16, "\\"],
+    "Macromedia eXtensible Markup Language": [[], [], [], 16, "\\"],
+    "Madlang": [["#"], [["{#", "#}"]], [], 16, "\\"],
+    "Makefile": [["#"], [], [], 16, "\\"],
+    "Mako": [["##"], [["<%doc>", "</%doc>"]], [], 16, "\\"],
+    "Markdown": [[], [], [], 16, "\\"],
+    "Max": [[], [], [], 16, "\\"],
+    "Meson": [["#"], [], [["'", "'", 0], ["'''", "'''", 0]], 16, "\\"],
+    "Metal": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 18, "\\"],
+    "Modula3": [["#"], [["(*", "*)"]], [["\"", "\"", 0]], 16, "\\"],
+    "Module-Definition": [[";"], [], [], 16, "\\"],
+    "Mog": [["//"], [], [["\"", "\"", 0]], 16, "\\"],
+    "Mojo": [["#"], [], [["\"", "\"", 0], ["'", "'", 0], ["r'", "'", 2], ["r\"", "\"", 2], ["R'", "'", 2], ["R\"", "\"", 2], ["t\"", "\"", 0], ["rt\"", "\"", 2], ["tr\"", "\"", 2], ["rT\"", "\"", 2], ["tR\"", "\"", 2], ["\"\"\"", "\"\"\"", 1], ["'''", "'''", 1], ["r\"\"\"", "\"\"\"", 3], ["r'''", "'''", 3], ["R\"\"\"", "\"\"\"", 3], ["R'''", "'''", 3], ["t\"\"\"", "\"\"\"", 1], ["rt\"\"\"", "\"\"\"", 3], ["tr\"\"\"", "\"\"\"", 3], ["rT\"\"\"", "\"\"\"", 3], ["tR\"\"\"", "\"\"\"", 3]], 16, "\\"],
+    "Monkey C": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Moonbit": [["//"], [], [["\"", "\"", 0]], 16, "\\"],
+    "Move": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 17, "\\"],
+    "Mustache": [[], [["{{!", "}}"]], [["\"", "\"", 0]], 16, "\\"],
+    "Nature": [["//"], [["/*", "*/"]], [["'", "'", 0], ["\"", "\"", 0], ["`", "`", 2]], 16, "\\"],
+    "Nial": [["%"], [], [["'", "'", 0]], 16, "\\"],
+    "Nim": [["#"], [], [["\"", "\"", 0], ["\"\"\"", "\"\"\"", 0]], 16, "\\"],
+    "Nix": [["#"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Nushell": [["#"], [], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "OCaml": [[], [["(*", "*)"]], [["\"", "\"", 0]], 17, "\\"],
+    "Objective C": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 2, "\\"],
+    "Objective C++": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 18, "\\"],
+    "Odin": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 17, "\\"],
+    "Opalang": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "OpenQASM": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "OpenTofu": [["#", "//"], [["/*", "*/"]], [], 16, "\\"],
+    "Org": [["# "], [], [], 16, "\\"],
+    "Oz": [["%"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "PHP": [["#", "//"], [["/*", "*/"]], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "PKGBUILD": [[], [], [], 16, "\\"],
+    "PL/SQL": [["--"], [["/*", "*/"]], [["'", "'", 2]], 16, "\\"],
+    "POML": [[], [["<!--", "-->"]], [["\"", "\"", 0]], 16, "\\"],
+    "PRQL": [["#"], [], [["\"", "\"", 0], ["'", "'", 0], ["\"\"\"", "\"\"\"", 1], ["'''", "'''", 1], ["r\"\"\"", "\"\"\"", 1], ["r'''", "'''", 1]], 16, "\\"],
+    "PSL Assertion": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Pascal": [["//"], [["{", "}"], ["(*", "*)"]], [["'", "'", 0]], 16, "\\"],
+    "Patch": [[], [], [], 16, "\\"],
+    "Perl": [["#"], [["=pod", "=cut"]], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "Picat": [["%"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Pkl": [["//"], [["/*", "*/"]], [["\"", "\"", 0], ["\"#", "#\"", 0], ["\"##", "##\"", 0], ["\"\"\"", "\"\"\"", 2]], 16, "\\"],
+    "Plain Text": [[], [], [], 16, "\\"],
+    "Polly": [[], [["<!--", "-->"]], [["\"", "\"", 0]], 16, "\\"],
+    "Pony": [["//"], [["/*", "*/"]], [["\"", "\"", 0], ["\"\"\"", "\"\"\"", 0]], 16, "\\"],
+    "PostScript": [["%"], [], [["(", ")", 0], ["<", ">", 0], ["<~", "~>", 0]], 16, "\\"],
+    "Powershell": [["#"], [["<#", "#>"]], [["\"", "\"", 0]], 16, "`"],
+    "Processing": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Prolog": [["%"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Properties File": [["#"], [], [], 16, "\\"],
+    "Protocol Buffers": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Puppet": [["#"], [["=begin", "=end"]], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "PureScript": [["--"], [["{-", "-}"]], [], 17, "\\"],
+    "Python": [["#"], [], [["\"", "\"", 0], ["'", "'", 0], ["r'", "'", 2], ["r\"", "\"", 2], ["\"\"\"", "\"\"\"", 1], ["'''", "'''", 1], ["r\"\"\"", "\"\"\"", 3], ["r'''", "'''", 3], ["f\"\"\"", "\"\"\"", 1], ["f'''", "'''", 1]], 16, "\\"],
+    "Q#": [["//"], [], [["\"", "\"", 0]], 16, "\\"],
+    "QCL": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "QML": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Qt Translation Source": [[], [["<!--", "-->"]], [["\"", "\"", 0]], 0, "\\"],
+    "R": [["#"], [], [], 16, "\\"],
+    "RAML": [["#"], [], [], 16, "\\"],
+    "Racket": [[";"], [["#|", "|#"]], [["\"", "\"", 0]], 17, "\\"],
+    "Rakefile": [["#"], [["=begin", "=end"]], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "Raku": [["#"], [["=begin", "=end"], ["#`(", ")"], ["#`[", "]"], ["#`{", "}"], ["#`\uff62", "\uff63"]], [["\"", "\"", 0], ["'", "'", 0], ["\u201e", "\u201c", 0], ["\u00ab", "\u00bb", 0], ["<<", ">>", 0], ["\u201c", "\u201d", 0], ["\u2019", "\u2018", 0], ["\uff62", "\uff63", 0]], 16, "\\"],
+    "Razor": [[], [["<!--", "-->"], ["@*", "*@"]], [], 16, "\\"],
+    "ReScript": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "ReStructuredText": [[], [], [], 16, "\\"],
+    "ReasonML": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Rebol": [[";"], [["{", "}"]], [["\"", "\"", 0]], 16, "\\"],
+    "Redscript": [["//", "///"], [["/*", "*/"]], [["\"", "\"", 0]], 17, "\\"],
+    "Report Definition Language": [[], [["<!--", "-->"]], [["\"", "\"", 0]], 16, "\\"],
+    "Rich Text Format": [[], [], [], 16, "\\"],
+    "Robot Framework": [[], [], [], 16, "\\"],
+    "Ruby": [["#"], [["=begin", "=end"]], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "Ruby HTML": [[], [["<!--", "-->"]], [["\"", "\"", 0]], 16, "\\"],
+    "Rust": [["//"], [["/*", "*/"]], [["r\"", "\"", 2], ["r#\"", "\"#", 2], ["r##\"", "\"##", 2], ["r###\"", "\"###", 2], ["r####\"", "\"####", 2], ["r#####\"", "\"#####", 2], ["r######\"", "\"######", 2], ["r#######\"", "\"#######", 2], ["r########\"", "\"########", 2], ["br\"", "\"", 2], ["br#\"", "\"#", 2], ["br##\"", "\"##", 2], ["br###\"", "\"###", 2], ["br####\"", "\"####", 2], ["br#####\"", "\"#####", 2], ["br######\"", "\"######", 2], ["br#######\"", "\"#######", 2], ["br########\"", "\"########", 2], ["b'", "'", 0], ["\"", "\"", 0]], 17, "\\"],
+    "SAS": [["*"], [["/*", "*/"]], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "SKILL": [[";"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "SNOBOL": [["*"], [], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "SPDX": [[], [], [], 16, "\\"],
+    "SPL": [[], [["\"", "\";"]], [["\"", "\"", 0], ["^", " ", 0], ["^", ">", 0], ["^", ":", 0]], 16, "\\"],
+    "SQL": [["--"], [["/*", "*/"]], [["'", "'", 2]], 16, "\\"],
+    "SRecode Template": [[";;"], [], [], 16, "\\"],
+    "SVG": [[], [["<!--", "-->"]], [["\"", "\"", 0]], 16, "\\"],
+    "Sass": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Scala": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 17, "\\"],
+    "Scallop": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 0, "\\"],
+    "Scheme": [[";"], [["#|", "|#"]], [], 17, "\\"],
+    "Scons": [["#"], [], [["\"", "\"", 0], ["'", "'", 0], ["\"\"\"", "\"\"\"", 0], ["'''", "'''", 0]], 16, "\\"],
+    "Seed7": [["#"], [["(*", "*)"]], [["\"", "\"", 0]], 16, "\\"],
+    "Shell": [["#"], [], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "Sieve": [["#"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Slang": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Slint": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Smalltalk": [[], [["\"", "\""]], [["'", "'", 0]], 16, "\\"],
+    "Smarty Template": [[], [["{*", "*}"]], [], 16, "\\"],
+    "Snakemake": [["#"], [], [["\"", "\"", 0], ["'", "'", 0], ["\"\"\"", "\"\"\"", 1], ["'''", "'''", 1], ["r\"\"\"", "\"\"\"", 1], ["r'''", "'''", 1]], 16, "\\"],
+    "Softbridge Basic": [["'"], [], [["\"", "\"", 0]], 16, "\\"],
+    "Solidity": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Specman e": [["--", "//"], [["'>", "<'"]], [], 16, "\\"],
+    "Spice Netlist": [["*"], [], [], 16, "\\"],
+    "Stan": [["#", "//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Standard ML (SML)": [[], [["(*", "*)"]], [["\"", "\"", 0]], 16, "\\"],
+    "Stata": [["//", "*"], [["/*", "*/"]], [["\"", "\"", 0], ["`\"", "\"'", 0]], 16, "\\"],
+    "Stylus": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Svelte": [["//"], [["<!--", "-->"], ["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Swift": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 17, "\\"],
+    "Swig": [[], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "SystemVerilog": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 0, "\\"],
+    "Systemd": [["#"], [], [], 16, "\\"],
+    "TCL": [["#"], [], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "TL": [["//", "///"], [["/*", "*/"]], [], 16, "\\"],
+    "TOML": [["#"], [], [["\"", "\"", 0], ["'", "'", 0], ["\"\"\"", "\"\"\"", 0], ["'''", "'''", 0]], 16, "\\"],
+    "TOON": [[], [], [["\"", "\"", 0]], 16, "\\"],
+    "TTCN-3": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Tact": [["//", "///"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "TaskPaper": [[], [], [], 16, "\\"],
+    "TeX": [["%"], [], [], 16, "\\"],
+    "Teal": [["//"], [], [], 16, "\\"],
+    "Templ": [["//"], [["/*", "*/"]], [["\"", "\"", 0], ["`", "`", 2]], 16, "\\"],
+    "TemplateToolkit": [[], [["[%#", "%]"]], [], 16, "\\"],
+    "Tera": [[], [["<!--", "-->"], ["{#", "#}"]], [], 16, "\\"],
+    "Terraform": [["#", "//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Textile": [["###. "], [["###.. ", "p. "]], [], 16, "\\"],
+    "Thrift": [["//", "#"], [["/*", "*/"]], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "Treetop": [["#"], [], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "Twig Template": [[], [], [], 16, "\\"],
+    "TypeScript": [["//"], [["/*", "*/"]], [["\"", "\"", 0], ["'", "'", 0], ["`", "`", 0]], 16, "\\"],
+    "TypeScript Typings": [["//"], [["/*", "*/"]], [["\"", "\"", 0], ["'", "'", 0], ["`", "`", 0]], 16, "\\"],
+    "TypeSpec": [["//"], [["/*", "*/"]], [["\"", "\"", 0], ["\"\"\"", "\"\"\"", 2]], 16, "\\"],
+    "Typst": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 17, "\\"],
+    "Unreal Script": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Up": [["//"], [], [["\"", "\"", 0], ["`", "`", 0]], 16, "\\"],
+    "Ur/Web": [[], [["(*", "*)"]], [["\"", "\"", 0]], 16, "\\"],
+    "Ur/Web Project": [["#"], [], [], 16, "\\"],
+    "V": [["//"], [], [["\"", "\"", 0], ["`", "`", 0]], 0, "\\"],
+    "VHDL": [["--"], [], [], 0, "\\"],
+    "Vala": [["//"], [["/*", "*/"]], [["\"", "\"", 0], ["@\"", "\"", 0], ["\"\"\"", "\"\"\"", 2]], 16, "\\"],
+    "Varnish Configuration": [["#", "//"], [["/*", "*/"]], [], 16, "\\"],
+    "Verilog": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 0, "\\"],
+    "Verilog Args File": [[], [], [], 16, "\\"],
+    "Vertex Shader File": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "Vim Script": [["\"", "#"], [], [["'", "'", 0]], 16, "\\"],
+    "Visual Basic": [["'"], [], [["\"", "\"", 0]], 16, "\\"],
+    "Visual Basic for Applications": [["'"], [], [["\"", "\"", 0]], 16, "\\"],
+    "Vue": [["//"], [["<!--", "-->"], ["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "W.I.S.E. Jobfile": [[], [], [], 16, "\\"],
+    "Web Services Description Language": [[], [["<!--", "-->"]], [["\"", "\"", 0]], 16, "\\"],
+    "WebGPU Enhanced Shading Language": [["//"], [["/*", "*/"]], [], 17, "\\"],
+    "WebGPU Shading Language": [["//"], [["/*", "*/"]], [], 17, "\\"],
+    "Windows Resource-Definition Script": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 0, "\\"],
+    "Wolfram": [[], [["(*", "*)"]], [["\"", "\"", 0]], 16, "\\"],
+    "Wren": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 17, "\\"],
+    "XAML": [[], [["<!--", "-->"]], [["\"", "\"", 0]], 16, "\\"],
+    "XHTML": [[], [["<!--", "-->"]], [["\"", "\"", 0]], 16, "\\"],
+    "XML": [[], [["<!--", "-->"]], [["\"", "\"", 0]], 16, "\\"],
+    "XML Schema": [[], [], [], 16, "\\"],
+    "XMake": [["--"], [["--[[", "]]"], ["--[=[", "]=]"], ["--[==[", "]==]"], ["--[===[", "]===]"], ["--[====[", "]====]"], ["--[=====[", "]=====]"]], [["\"", "\"", 0], ["[[", "]]", 2]], 16, "\\"],
+    "Xcode Config": [["//"], [], [], 16, "\\"],
+    "Xtend": [["//"], [["/*", "*/"]], [["\"", "\"", 0]], 16, "\\"],
+    "YAML": [["#"], [], [], 16, "\\"],
+    "Yarn": [[], [], [], 16, "\\"],
+    "Zen C": [["//"], [["/*", "*/"]], [["\"", "\"", 0], ["r\"\"\"", "\"\"\"", 2]], 16, "\\"],
+    "Zig": [["//"], [], [["\"", "\"", 0], ["\\\\", "\n", 0]], 16, "\\"],
+    "ZoKrates": [["//"], [["/*", "*/"]], [], 16, "\\"],
+    "Zsh": [["#"], [], [["\"", "\"", 0], ["'", "'", 0]], 16, "\\"],
+    "bait": [["//"], [["/*", "*/"]], [["'", "'", 0], ["\"", "\"", 0], ["`", "`", 0]], 1, "\\"],
+    "gitignore": [["#"], [], [], 16, "\\"],
+    "hoon": [["::"], [], [["\"", "\"", 0], ["'", "'", 0], ["```", "```", 0]], 16, "\\"],
+    "ignore": [["#"], [], [], 16, "\\"],
+    "jq": [["#"], [], [["\"", "\"", 0]], 16, "\\"],
+    "m4": [["#"], [], [], 16, "\\"],
+    "nuspec": [[], [["<!--", "-->"]], [["\"", "\"", 0]], 16, "\\"],
+    "sed": [["#"], [], [], 16, "\\"],
+    "wenyan": [["\u6279\u66f0", "\u6ce8\u66f0", "\u758f\u66f0"], [], [["\u300c\u300c", "\u300d\u300d", 0]], 16, "\\"],
+};
+exports.SCC_FILENAME_LANGUAGES = {
+    ".bash_login": "BASH",
+    ".bash_logout": "BASH",
+    ".bash_profile": "BASH",
+    ".bashrc": "BASH",
+    ".cshrc": "C Shell",
+    ".dockerignore": "Docker ignore",
+    ".gitignore": "gitignore",
+    ".gvimrc": "Vim Script",
+    ".ignore": "ignore",
+    ".kshrc": "Korn Shell",
+    ".tcshrc": "Shell",
+    ".vimrc": "Vim Script",
+    ".zlogin": "Zsh",
+    ".zlogout": "Zsh",
+    ".zprofile": "Zsh",
+    ".zshenv": "Zsh",
+    ".zshrc": "Zsh",
+    "_gvimrc": "Vim Script",
+    "_vimrc": "Vim Script",
+    "copying": "License",
+    "copying3": "License",
+    "copyright": "License",
+    "dockerfile": "Dockerfile",
+    "gemfile": "Gemfile",
+    "gnumakefile": "Makefile",
+    "gvimrc": "Vim Script",
+    "licence": "License",
+    "licence-apache": "License",
+    "licence-mit": "License",
+    "license": "License",
+    "license-apache": "License",
+    "license-mit": "License",
+    "makefile": "Makefile",
+    "rake": "Rakefile",
+    "rakefile": "Rakefile",
+    "snakefile": "Snakemake",
+    "unlicence": "License",
+    "unlicense": "License",
+    "vimrc": "Vim Script",
+    "xmake.lua": "XMake",
+    "xpack.lua": "XMake",
+};
+exports.SCC_EXTENSION_LANGUAGES = {
+    "4th": ["Forth"],
+    "a68": ["Algol 68"],
+    "ab": ["Amber"],
+    "abap": ["ABAP"],
+    "abnf": ["ABNF"],
+    "ada": ["Ada"],
+    "adb": ["Ada"],
+    "ado": ["Stata"],
+    "adoc": ["AsciiDoc"],
+    "ads": ["Ada"],
+    "agda": ["Agda"],
+    "ahk": ["AutoHotKey"],
+    "aidl": ["Android Interface Definition Language"],
+    "al": ["AL"],
+    "als": ["Alloy"],
+    "apex": ["Apex"],
+    "apl": ["APL"],
+    "aplc": ["APL"],
+    "aplf": ["APL"],
+    "apln": ["APL"],
+    "applescript": ["AppleScript"],
+    "art": ["Arturo"],
+    "as": ["ActionScript"],
+    "asa": ["ASP"],
+    "asax": ["ASP.NET"],
+    "ascx": ["ASP.NET"],
+    "asm": ["Assembly"],
+    "asmx": ["ASP.NET"],
+    "asp": ["ASP"],
+    "aspx": ["ASP.NET"],
+    "astro": ["Astro"],
+    "ats": ["ATS"],
+    "automount": ["Systemd"],
+    "avdl": ["Avro"],
+    "avpr": ["Avro"],
+    "avsc": ["Avro"],
+    "awk": ["AWK"],
+    "bas": ["Basic"],
+    "bash": ["BASH"],
+    "bash_login": ["BASH"],
+    "bash_logout": ["BASH"],
+    "bash_profile": ["BASH"],
+    "bashrc": ["BASH"],
+    "bat": ["Batch"],
+    "bb": ["Bitbake"],
+    "bbappend": ["Bitbake"],
+    "bbclass": ["Bitbake"],
+    "bean": ["Bean"],
+    "beancount": ["Bean"],
+    "bf": ["Brainfuck"],
+    "bicep": ["Bicep"],
+    "bitbucket-pipelines.yml": ["Bitbucket Pipeline"],
+    "blade.php": ["Blade template"],
+    "blp": ["Blueprint"],
+    "boo": ["Boo"],
+    "bp": ["Makefile"],
+    "bru": ["Bru"],
+    "bsq": ["Bosque"],
+    "bst": ["BuildStream"],
+    "bt": ["bait"],
+    "btm": ["Batch"],
+    "build": ["Bazel"],
+    "build.bazel": ["Bazel"],
+    "bzl": ["Bazel"],
+    "c": ["C"],
+    "c++": ["C++"],
+    "c++m": ["C++"],
+    "c3": ["C3"],
+    "cabal": ["Cabal"],
+    "cairo": ["Cairo"],
+    "capnp": ["Cap'n Proto"],
+    "cassius": ["Cassius"],
+    "cbl": ["COBOL"],
+    "cc": ["C++"],
+    "ccm": ["C++"],
+    "ccp": ["COBOL"],
+    "ceylon": ["Ceylon"],
+    "cfc": ["ColdFusion CFScript"],
+    "cfm": ["ColdFusion"],
+    "ch": ["Clipper"],
+    "chpl": ["Chapel"],
+    "circom": ["Circom"],
+    "cj": ["Cangjie"],
+    "cjs": ["JavaScript"],
+    "ckt": ["Spice Netlist"],
+    "clj": ["Clojure"],
+    "cljc": ["Clojure"],
+    "cljs": ["ClojureScript"],
+    "cls": ["Visual Basic for Applications"],
+    "cmake": ["CMake"],
+    "cmakelists.txt": ["CMake"],
+    "cmd": ["Batch"],
+    "cob": ["COBOL"],
+    "cobol": ["COBOL"],
+    "coffee": ["CoffeeScript"],
+    "cogent": ["Cogent"],
+    "comp": ["GLSL"],
+    "cpp": ["C++"],
+    "cppm": ["C++"],
+    "cpy": ["COBOL"],
+    "cql": ["Cypher"],
+    "cr": ["Crystal"],
+    "creole": ["Creole"],
+    "crn": ["Alchemist"],
+    "cs": ["C#"],
+    "cs.st": ["Smalltalk"],
+    "csh": ["C Shell"],
+    "cshtml": ["Razor"],
+    "csig": ["Scons"],
+    "csproj": ["MSBuild"],
+    "css": ["CSS"],
+    "csv": ["CSV"],
+    "csx": ["C#"],
+    "cts": ["TypeScript"],
+    "cu": ["Cuda"],
+    "cuh": ["Cuda"],
+    "cxx": ["C++"],
+    "cxxm": ["C++"],
+    "cypher": ["Cypher"],
+    "d": ["D"],
+    "d.ts": ["TypeScript Typings"],
+    "d2": ["D2"],
+    "daml": ["DAML"],
+    "dart": ["Dart"],
+    "dats": ["ATS"],
+    "ddl": ["SQL"],
+    "def": ["Module-Definition"],
+    "device": ["Systemd"],
+    "dhall": ["Dhall"],
+    "diff": ["Patch"],
+    "dm": ["DM"],
+    "dml": ["SQL"],
+    "do": ["Stata"],
+    "dockerfile": ["Dockerfile"],
+    "dot": ["DOT"],
+    "dql": ["SQL"],
+    "dtd": ["Document Type Definition"],
+    "dts": ["Device Tree"],
+    "dtsi": ["Device Tree"],
+    "dyalog": ["APL"],
+    "e": ["Specman e"],
+    "e4": ["Forth"],
+    "ec": ["C"],
+    "ede": ["Emacs Dev Env"],
+    "eex": ["Elixir Template"],
+    "el": ["Emacs Lisp"],
+    "elm": ["Elm"],
+    "emit": ["EmiT"],
+    "erb": ["Ruby HTML"],
+    "erl": ["Erlang"],
+    "ets": ["ArkTs"],
+    "ex": ["Elixir"],
+    "exp": ["Expect"],
+    "exs": ["Elixir"],
+    "f": ["FORTRAN Legacy"],
+    "f03": ["Fortran Modern"],
+    "f08": ["Fortran Modern"],
+    "f77": ["FORTRAN Legacy"],
+    "f83": ["Forth"],
+    "f90": ["Fortran Modern"],
+    "f95": ["Fortran Modern"],
+    "factor": ["Factor"],
+    "fb": ["Forth"],
+    "feature": ["Gherkin Specification"],
+    "fgmj": ["W.I.S.E. Jobfile"],
+    "fidl": ["FIDL"],
+    "fish": ["Fish"],
+    "flow": ["Flow9"],
+    "fnc": ["PL/SQL"],
+    "fnl": ["Fennel"],
+    "for": ["FORTRAN Legacy"],
+    "forth": ["Forth"],
+    "fpm": ["Forth"],
+    "fr": ["Forth"],
+    "frag": ["GLSL"],
+    "frt": ["Forth"],
+    "fs": ["F#"],
+    "fsh": ["Fragment Shader File"],
+    "fsi": ["F#"],
+    "fsl": ["FSL"],
+    "fsproj": ["MSBuild"],
+    "fsscript": ["F#"],
+    "fst": ["F*"],
+    "fsx": ["F#"],
+    "ft": ["Forth"],
+    "fth": ["Forth"],
+    "ftl": ["Freemarker Template"],
+    "ftn": ["FORTRAN Legacy"],
+    "fut": ["Futhark"],
+    "fxml": ["FXML"],
+    "gd": ["GDScript"],
+    "geom": ["GLSL"],
+    "gleam": ["Gleam"],
+    "glsl": ["GLSL"],
+    "gml": ["Game Maker Language"],
+    "gn": ["GN"],
+    "gni": ["GN"],
+    "go": ["Go"],
+    "gohtml": ["Go Template"],
+    "gop": ["Go+"],
+    "gotxt": ["Go Template"],
+    "gradle": ["Gradle"],
+    "graphql": ["GraphQL"],
+    "gremlin": ["Gremlin"],
+    "groovy": ["Groovy"],
+    "grt": ["Groovy"],
+    "gtpl": ["Groovy"],
+    "gv": ["DOT"],
+    "gvimrc": ["Vim Script"],
+    "gvy": ["Groovy"],
+    "gw": ["Gwion"],
+    "h": ["C Header", "C++ Header", "Objective C"],
+    "h++": ["C++ Header"],
+    "ha": ["Hare"],
+    "haml": ["HAML"],
+    "hamlet": ["Hamlet"],
+    "handlebars": ["Handlebars"],
+    "hats": ["ATS"],
+    "hbs": ["Handlebars"],
+    "hcl": ["HCL"],
+    "heex": ["HEEx"],
+    "hex": ["HEX"],
+    "hh": ["C++ Header"],
+    "hlean": ["Lean"],
+    "hoon": ["hoon"],
+    "hpp": ["C++ Header"],
+    "hrl": ["Erlang"],
+    "hs": ["Haskell"],
+    "htm": ["HTML"],
+    "html": ["HTML"],
+    "hx": ["Haxe"],
+    "hxx": ["C++ Header"],
+    "i": ["Swig"],
+    "i3": ["Modula3"],
+    "idl": ["IDL"],
+    "idr": ["Idris"],
+    "ig": ["Modula3"],
+    "ihex": ["Intel HEX"],
+    "il": ["SKILL"],
+    "ilproj": ["MSBuild"],
+    "in": ["Autoconf"],
+    "ini": ["INI"],
+    "inl": ["C++ Header"],
+    "ino": ["C++"],
+    "ipp": ["C++ Header"],
+    "ipynb": ["Jupyter"],
+    "irunargs": ["Verilog Args File"],
+    "ixx": ["C++ Header"],
+    "j2": ["Jinja"],
+    "jade": ["Jade"],
+    "jai": ["JAI"],
+    "janet": ["Janet"],
+    "java": ["Java"],
+    "jcl": ["JCL"],
+    "jcls": ["JCL"],
+    "jenkinsfile": ["Jenkins Buildfile"],
+    "jinja": ["Jinja"],
+    "jinja2": ["Jinja"],
+    "jl": ["Julia"],
+    "jpynb": ["Jupyter"],
+    "jq": ["jq"],
+    "js": ["JavaScript"],
+    "json": ["CloudFormation (JSON)", "JSON"],
+    "json5": ["JSON5"],
+    "jsonc": ["JSONC"],
+    "jsonl": ["JSONL"],
+    "jsonnet": ["Jsonnet"],
+    "jsp": ["JavaServer Pages"],
+    "jsx": ["JSX"],
+    "julius": ["Julius"],
+    "justfile": ["Just"],
+    "k": ["K"],
+    "koto": ["Koto"],
+    "ksh": ["Korn Shell"],
+    "kt": ["Kotlin"],
+    "kts": ["Kotlin"],
+    "l": ["LEX"],
+    "lalrpop": ["LALRPOP"],
+    "lds": ["LD Script"],
+    "lean": ["Lean"],
+    "leex": ["HEEx"],
+    "less": ["LESS"],
+    "libsonnet": ["Jsonnet"],
+    "lidr": ["Idris"],
+    "link": ["Systemd"],
+    "lisp": ["Lisp"],
+    "ll": ["LLVM IR"],
+    "lol": ["LOLCODE"],
+    "lols": ["LOLCODE"],
+    "ls": ["LiveScript"],
+    "lsp": ["Lisp"],
+    "lua": ["Lua"],
+    "luau": ["Luau"],
+    "lucius": ["Lucius"],
+    "luna": ["Luna"],
+    "ly": ["Happy"],
+    "m": ["MATLAB", "Objective C"],
+    "m3": ["Modula3"],
+    "m4": ["m4"],
+    "mad": ["Madlang"],
+    "mak": ["Makefile"],
+    "makefile": ["Makefile"],
+    "mako": ["Mako"],
+    "mao": ["Mako"],
+    "markdown": ["Markdown"],
+    "master": ["ASP.NET"],
+    "maxpat": ["Max"],
+    "mbt": ["Moonbit"],
+    "mc": ["Monkey C"],
+    "md": ["Markdown"],
+    "mdx": ["MDX"],
+    "meson.build": ["Meson"],
+    "meson_options.txt": ["Meson"],
+    "metal": ["Metal"],
+    "mg": ["Modula3"],
+    "mjs": ["JavaScript"],
+    "mk": ["Makefile"],
+    "ml": ["OCaml"],
+    "mli": ["OCaml"],
+    "mlir": ["MLIR"],
+    "mm": ["Objective C++"],
+    "mog": ["Mog"],
+    "mojo": ["Mojo"],
+    "mount": ["Systemd"],
+    "move": ["Move"],
+    "mps": ["MUMPS"],
+    "mq4": ["MQL4"],
+    "mq5": ["MQL5"],
+    "mqh": ["MQL Header"],
+    "mts": ["TypeScript"],
+    "mustache": ["Mustache"],
+    "mxml": ["Macromedia eXtensible Markup Language"],
+    "mxx": ["C++"],
+    "myapp": ["MSBuild"],
+    "n": ["Nature"],
+    "nb": ["Wolfram"],
+    "ndf": ["Nial"],
+    "nim": ["Nim"],
+    "nix": ["Nix"],
+    "nu": ["Nushell"],
+    "nuspec": ["nuspec"],
+    "odin": ["Odin"],
+    "opa": ["Opalang"],
+    "org": ["Org"],
+    "oz": ["Oz"],
+    "p": ["Prolog"],
+    "pad": ["Ada"],
+    "pas": ["Pascal"],
+    "patch": ["Patch"],
+    "path": ["Systemd"],
+    "pcc": ["C++"],
+    "pck.st": ["Smalltalk"],
+    "pde": ["Processing"],
+    "pfo": ["FORTRAN Legacy"],
+    "pgc": ["C"],
+    "php": ["PHP"],
+    "pi": ["Picat"],
+    "pkb": ["PL/SQL"],
+    "pkgbuild": ["PKGBUILD"],
+    "pkl": ["Pkl"],
+    "pks": ["PL/SQL"],
+    "pl": ["Perl"],
+    "plx": ["Perl"],
+    "pm": ["Perl"],
+    "polly": ["Polly"],
+    "poml": ["POML"],
+    "pony": ["Pony"],
+    "pp": ["Puppet"],
+    "prc": ["PL/SQL"],
+    "prg": ["Clipper"],
+    "pro": ["Prolog"],
+    "properties": ["Properties File"],
+    "props": ["MSBuild"],
+    "proto": ["Protocol Buffers"],
+    "prql": ["PRQL"],
+    "ps": ["PostScript"],
+    "ps1": ["Powershell"],
+    "psl": ["PSL Assertion"],
+    "psm1": ["Powershell"],
+    "purs": ["PureScript"],
+    "pxd": ["Cython"],
+    "pxi": ["Cython"],
+    "py": ["Python"],
+    "pyi": ["Python"],
+    "pyw": ["Python"],
+    "pyx": ["Cython"],
+    "qasm": ["OpenQASM"],
+    "qcl": ["QCL"],
+    "ql": ["CodeQL"],
+    "qll": ["CodeQL"],
+    "qml": ["QML"],
+    "qs": ["Q#"],
+    "r": ["R"],
+    "raku": ["Raku"],
+    "rakudoc": ["Raku"],
+    "rakumod": ["Raku"],
+    "rakutest": ["Raku"],
+    "raml": ["RAML"],
+    "razor": ["Razor"],
+    "rb": ["Ruby"],
+    "rc": ["Windows Resource-Definition Script"],
+    "rdl": ["Report Definition Language"],
+    "rdlc": ["MSBuild"],
+    "re": ["ReasonML"],
+    "reb": ["Rebol"],
+    "reds": ["Redscript"],
+    "rei": ["ReasonML"],
+    "res": ["ReScript"],
+    "resi": ["ReScript"],
+    "resx": ["MSBuild"],
+    "rhtml": ["Ruby HTML"],
+    "rkt": ["Racket"],
+    "rml": ["RAML"],
+    "robot": ["Robot Framework"],
+    "rs": ["Rust"],
+    "rst": ["ReStructuredText"],
+    "rtf": ["Rich Text Format"],
+    "rules": ["Snakemake"],
+    "rx": ["Forth"],
+    "s": ["Assembly"],
+    "s7dcl": ["IEC61131-3"],
+    "s7i": ["Seed7"],
+    "sas": ["SAS"],
+    "sass": ["Sass"],
+    "sats": ["ATS"],
+    "sbl": ["Softbridge Basic"],
+    "sc": ["Scala"],
+    "scala": ["Scala"],
+    "scl": ["IEC61131-3", "Scallop"],
+    "scm": ["Scheme"],
+    "sconscript": ["Scons"],
+    "sconstruct": ["Scons"],
+    "scope": ["Systemd"],
+    "scss": ["Sass"],
+    "sd7": ["Seed7"],
+    "sed": ["sed"],
+    "service": ["Systemd"],
+    "settings": ["MSBuild"],
+    "sh": ["Shell"],
+    "sieve": ["Sieve"],
+    "sitemap": ["ASP.NET"],
+    "slang": ["Slang"],
+    "slice": ["Systemd"],
+    "slint": ["Slint"],
+    "sln": ["MSBuild"],
+    "smk": ["Snakemake"],
+    "sml": ["Standard ML (SML)"],
+    "sno": ["SNOBOL"],
+    "socket": ["Systemd"],
+    "sol": ["Solidity"],
+    "soy": ["Closure Template"],
+    "spdx": ["SPDX"],
+    "spl": ["SPL"],
+    "sql": ["SQL"],
+    "srt": ["SRecode Template"],
+    "ss": ["Scheme"],
+    "stan": ["Stan"],
+    "sty": ["TeX"],
+    "styl": ["Stylus"],
+    "sv": ["SystemVerilog"],
+    "svelte": ["Svelte"],
+    "svg": ["SVG"],
+    "svh": ["SystemVerilog"],
+    "swap": ["Systemd"],
+    "swift": ["Swift"],
+    "t": ["Raku"],
+    "tact": ["Tact"],
+    "target": ["Systemd"],
+    "targets": ["MSBuild"],
+    "taskpaper": ["TaskPaper"],
+    "tcl": ["TCL"],
+    "teal": ["Teal"],
+    "templ": ["Templ"],
+    "tera": ["Tera"],
+    "tesc": ["GLSL"],
+    "tese": ["GLSL"],
+    "tex": ["LaTeX", "TeX"],
+    "text": ["Plain Text"],
+    "textile": ["Textile"],
+    "tf": ["Terraform"],
+    "tf.json": ["Terraform"],
+    "tfvars": ["Terraform"],
+    "thrift": ["Thrift"],
+    "thy": ["Isabelle"],
+    "timer": ["Systemd"],
+    "tl": ["TL"],
+    "tmpl": ["Go Template"],
+    "tofu": ["OpenTofu"],
+    "toml": ["TOML"],
+    "toon": ["TOON"],
+    "tpl": ["Smarty Template"],
+    "tpp": ["C++ Header"],
+    "treetop": ["Treetop"],
+    "trg": ["PL/SQL"],
+    "trigger": ["Apex"],
+    "ts": ["Qt Translation Source", "TypeScript"],
+    "tscn": ["Godot Scene"],
+    "tsp": ["TypeSpec"],
+    "tsx": ["TypeScript"],
+    "tt": ["TemplateToolkit", "Treetop"],
+    "tt2": ["TemplateToolkit"],
+    "ttcn": ["TTCN-3"],
+    "ttcn3": ["TTCN-3"],
+    "ttcnpp": ["TTCN-3"],
+    "twig": ["Twig Template"],
+    "txt": ["Plain Text"],
+    "typ": ["Typst"],
+    "uc": ["Unreal Script"],
+    "uci": ["Unreal Script"],
+    "up": ["Up"],
+    "upkg": ["Unreal Script"],
+    "ur": ["Ur/Web"],
+    "urp": ["Ur/Web Project"],
+    "urs": ["Ur/Web"],
+    "v": ["Coq", "V", "Verilog"],
+    "vala": ["Vala"],
+    "vb": ["Visual Basic"],
+    "vbproj": ["MSBuild"],
+    "vcl": ["Varnish Configuration"],
+    "vcproj": ["MSBuild"],
+    "vcxproj": ["MSBuild"],
+    "vcxproj.filters": ["MSBuild"],
+    "vert": ["GLSL"],
+    "vg": ["Verilog"],
+    "vh": ["Verilog"],
+    "vhd": ["VHDL"],
+    "vhdl": ["VHDL"],
+    "vim": ["Vim Script"],
+    "vimrc": ["Vim Script"],
+    "vsh": ["Vertex Shader File"],
+    "vue": ["Vue"],
+    "vw": ["PL/SQL"],
+    "webidl": ["IDL"],
+    "webinfo": ["ASP.NET"],
+    "wesl": ["WebGPU Enhanced Shading Language"],
+    "wgsl": ["WebGPU Shading Language"],
+    "widl": ["IDL"],
+    "wl": ["Wolfram"],
+    "workspace": ["Bazel"],
+    "wren": ["Wren"],
+    "wsdl": ["Web Services Description Language"],
+    "wy": ["wenyan"],
+    "x": ["Alex"],
+    "xaml": ["XAML"],
+    "xcconfig": ["Xcode Config"],
+    "xht": ["XHTML"],
+    "xhtm": ["XHTML"],
+    "xhtml": ["XHTML"],
+    "xml": ["XML"],
+    "xrunargs": ["Verilog Args File"],
+    "xsd": ["XML Schema"],
+    "xsl": ["Extensible Stylesheet Language Transformations"],
+    "xslt": ["Extensible Stylesheet Language Transformations"],
+    "xtend": ["Xtend"],
+    "y": ["Happy"],
+    "yaml": ["CloudFormation (YAML)", "YAML"],
+    "yarn": ["Yarn"],
+    "yml": ["CloudFormation (YAML)", "YAML"],
+    "yyp": ["Game Maker Project"],
+    "zc": ["Zen C"],
+    "zig": ["Zig"],
+    "zlogin": ["Zsh"],
+    "zlogout": ["Zsh"],
+    "zok": ["ZoKrates"],
+    "zprofile": ["Zsh"],
+    "zsh": ["Zsh"],
+    "zshenv": ["Zsh"],
+    "zshrc": ["Zsh"],
+    "\ud83d\udd25": ["Mojo"],
+};
+exports.SCC_SHEBANG_LANGUAGES = {
+    "Rscript": "R",
+    "amber": "Amber",
+    "awk": "AWK",
+    "bash": "BASH",
+    "csh": "C Shell",
+    "dotnet": "C#",
+    "escript": "Erlang",
+    "fish": "Fish",
+    "gawk": "AWK",
+    "gop": "Go+",
+    "jsonnet": "Jsonnet",
+    "ksh": "Korn Shell",
+    "lua": "Lua",
+    "luau": "Luau",
+    "mawk": "AWK",
+    "nawk": "AWK",
+    "node": "JavaScript",
+    "nu": "Nushell",
+    "perl": "Perl",
+    "perl5": "Perl",
+    "php": "PHP",
+    "php5": "PHP",
+    "python": "Python",
+    "python2": "Python",
+    "python3": "Python",
+    "racket": "Racket",
+    "raku": "Raku",
+    "rdmd": "D",
+    "ruby": "Ruby",
+    "sbcl": "Lisp",
+    "sed": "sed",
+    "sh": "Shell",
+    "spl": "SPL",
+    "tcl": "TCL",
+    "tcsh": "C Shell",
+    "zsh": "Zsh",
+};
+function buildRule(name, raw) {
+    const flags = raw[3];
+    return {
+        name,
+        lineComments: raw[0],
+        multiLine: raw[1],
+        quotes: raw[2].map(([start, end, qf]) => ({
+            start,
+            end,
+            docString: (qf & SCC_QUOTE_DOCSTRING) !== 0,
+            ignoreEscape: (qf & SCC_QUOTE_IGNORE_ESCAPE) !== 0,
+            delimited: (qf & SCC_QUOTE_DELIMITED) !== 0
+        })),
+        nested: (flags & SCC_FLAG_NESTED) !== 0,
+        lineSplice: (flags & SCC_FLAG_LINE_SPLICE) !== 0,
+        caseInsensitive: (flags & SCC_FLAG_CASE_INSENSITIVE) !== 0,
+        commentIsWord: (flags & SCC_FLAG_COMMENT_IS_WORD) !== 0,
+        primary: (flags & SCC_FLAG_PRIMARY) !== 0,
+        escape: raw[4]
+    };
+}
+exports.SCC_LANGUAGE_RULES = {};
+for (const name of Object.keys(exports.SCC_RAW_RULES)) {
+    exports.SCC_LANGUAGE_RULES[name] = buildRule(name, exports.SCC_RAW_RULES[name]);
+}
+// 普通对象只取自有属性，避免文件名 / 扩展名为 constructor、__proto__ 等时命中 Object 原型成员
+function ownValue(map, key) {
+    return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined;
+}
+function ruleByName(name) {
+    if (!name) {
+        return null;
+    }
+    return ownValue(exports.SCC_LANGUAGE_RULES, name) || null;
+}
+// 对齐 scc DetectLanguage 的 getExtension（processor/file.go）：返回文件名最后一段扩展名；
+// 有多段扩展名时取最后两段（如 a.blade.php → blade.php、a.d.ts → d.ts）。
+// 无点（a → a）或以点开头且仅一个点（.gitignore → .gitignore）时原样返回文件名。
+function sccExtension(name) {
+    const lastDot = name.lastIndexOf('.');
+    const ext = lastDot < 0 ? '' : name.slice(lastDot);
+    if (ext === '' || lastDot === 0) {
+        return name;
+    }
+    const withoutExt = name.slice(0, name.length - ext.length);
+    const subDot = withoutExt.lastIndexOf('.');
+    const subExt = subDot < 0 ? '' : withoutExt.slice(subDot);
+    // subExt + ext 必以 '.' 开头，去掉前导点即 Go 的 strings.TrimPrefix(..., ".")
+    return (subExt + ext).slice(1);
+}
+function resolveByShebang(content) {
+    const firstLine = content.split(/\r?\n/, 1)[0] || '';
+    if (!firstLine.startsWith('#!')) {
+        return null;
+    }
+    const parts = firstLine.slice(2).trim().split(/\s+/);
+    if (parts.length === 0 || !parts[0]) {
+        return null;
+    }
+    let cmd = parts[0].split('/').pop() || '';
+    if (cmd === 'env' && parts.length > 1) {
+        cmd = parts[1].split('/').pop() || '';
+    }
+    // 与 scc DetectSheBang 一致：shebang 命令按原样大小写匹配（如 Rscript）
+    return ownValue(exports.SCC_SHEBANG_LANGUAGES, cmd) || null;
+}
+function resolveSccLanguage(filePath, languageName, content) {
+    const byName = ruleByName(languageName);
+    if (byName) {
+        return byName;
+    }
+    const base = (filePath || '').split(/[\\/]/).pop() || '';
+    const lower = base.toLowerCase();
+    const byFilename = ownValue(exports.SCC_FILENAME_LANGUAGES, lower);
+    if (byFilename) {
+        const rule = ruleByName(byFilename);
+        if (rule) {
+            return rule;
+        }
+    }
+    const dotCount = (lower.match(/\./g) || []).length;
+    if (dotCount === 0 || (lower.startsWith('.') && dotCount === 1)) {
+        if (content !== undefined) {
+            const rule = ruleByName(resolveByShebang(content));
+            if (rule) {
+                return rule;
+            }
+        }
+        return null;
+    }
+    // scc DetectLanguage 先按完整文件名查 ExtensionToLanguage（如 CMakeLists.txt、xmake.lua）
+    let candidates = ownValue(exports.SCC_EXTENSION_LANGUAGES, lower);
+    if (!candidates) {
+        const ext = sccExtension(lower);
+        candidates = ownValue(exports.SCC_EXTENSION_LANGUAGES, ext);
+        if (!candidates) {
+            candidates = ownValue(exports.SCC_EXTENSION_LANGUAGES, sccExtension(ext));
+        }
+    }
+    if (!candidates || candidates.length === 0) {
+        return null;
+    }
+    const sorted = [...candidates].sort();
+    for (const candidate of sorted) {
+        const rule = ruleByName(candidate);
+        if (rule && rule.primary) {
+            return rule;
+        }
+    }
+    return ruleByName(sorted[0]);
+}
+exports.resolveSccLanguage = resolveSccLanguage;
+
+
+/***/ }),
+
+/***/ 6053:
+/***/ ((__unused_webpack_module, exports, __nccwpck_require__) => {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.classifySccLines = void 0;
+/**
+ * Port of scc v4.1.0 generic line counter (`processor/workers.go:countLoopGeneric`) so the
+ * duplication detector can classify every source line with the exact same language rules
+ * that scc uses to compute Code/Comment/Blank counts.  Keeping this in lockstep with scc is
+ * what guarantees the duplicated-line numbers and the reported code scale come from the same
+ * definition.
+ */
+const sccLanguageRules_1 = __nccwpck_require__(4661);
+const S_BLANK = 0;
+const S_CODE = 1;
+const S_STRING = 2;
+const S_COMMENT = 3;
+const S_COMMENT_CODE = 4;
+const S_MULTICOMMENT = 5;
+const S_MULTICOMMENT_CODE = 6;
+const S_MULTICOMMENT_BLANK = 7;
+const S_DOCSTRING = 8;
+/** scc 二进制嗅探上限：只在前 10000 字节内检查 NUL 字节（与 scc countLoopGeneric 一致） */
+const BINARY_SNIFF_LIMIT = 10000;
+const T_NONE = 0;
+const T_STRING = 1;
+const T_SLCOMMENT = 2;
+const T_MLCOMMENT = 3;
+const trieCache = new Map();
+function asciiLower(b) {
+    return b >= 65 && b <= 90 ? b + 32 : b;
+}
+function asciiUpper(b) {
+    return b >= 97 && b <= 122 ? b - 32 : b;
+}
+function caseSpellings(tokens, caseInsensitive) {
+    if (!caseInsensitive) {
+        return tokens;
+    }
+    const maxLetters = 8;
+    const spellings = [];
+    for (const token of tokens) {
+        let letters = 0;
+        for (let i = 0; i < token.length; i++) {
+            const code = token.charCodeAt(i);
+            if (code !== asciiLower(code) || code !== asciiUpper(code)) {
+                letters++;
+            }
+        }
+        if (letters === 0 || letters > maxLetters) {
+            spellings.push(token);
+            continue;
+        }
+        let variants = [''];
+        for (let i = 0; i < token.length; i++) {
+            const code = token.charCodeAt(i);
+            const lower = String.fromCharCode(asciiLower(code));
+            const upper = String.fromCharCode(asciiUpper(code));
+            const next = [];
+            for (const prefix of variants) {
+                next.push(prefix + lower);
+                if (upper !== lower) {
+                    next.push(prefix + upper);
+                }
+            }
+            variants = next;
+        }
+        spellings.push(...variants);
+    }
+    return spellings;
+}
+function insertToken(root, token, type, close) {
+    const bytes = Buffer.from(token, 'utf8');
+    let node = root;
+    for (const b of bytes) {
+        if (!node.table) {
+            node.table = new Map();
+        }
+        let child = node.table.get(b);
+        if (!child) {
+            child = { type: T_NONE, close: null, table: null };
+            node.table.set(b, child);
+        }
+        node = child;
+    }
+    node.type = type;
+    if (close !== null) {
+        node.close = Buffer.from(close, 'utf8');
+    }
+}
+function buildTrie(rule) {
+    const root = { type: T_NONE, close: null, table: null };
+    const mlRoot = { type: T_NONE, close: null, table: null };
+    for (const lc of caseSpellings(rule.lineComments, rule.caseInsensitive)) {
+        insertToken(root, lc, T_SLCOMMENT, null);
+    }
+    for (const [start, end] of rule.multiLine) {
+        insertToken(root, start, T_MLCOMMENT, end);
+        insertToken(mlRoot, start, T_MLCOMMENT, end);
+    }
+    for (const quote of rule.quotes) {
+        insertToken(root, quote.start, T_STRING, quote.end);
+    }
+    const tokenFirst = new Uint8Array(256);
+    tokenFirst[10] = 1;
+    tokenFirst[0] = 1;
+    if (root.table) {
+        for (const b of root.table.keys()) {
+            tokenFirst[b] = 1;
+        }
+    }
+    const wordComments = rule.lineComments.some((token) => token.length > 1 && isIdentifierContinue(token.charCodeAt(token.length - 1)));
+    return { root, mlRoot, tokenFirst, wordComments };
+}
+function getTrie(rule) {
+    const cached = trieCache.get(rule.name);
+    if (cached) {
+        return cached;
+    }
+    const built = buildTrie(rule);
+    trieCache.set(rule.name, built);
+    return built;
+}
+function matchTrie(root, content, start) {
+    let node = root;
+    let depth = 0;
+    let prevClosedNode = null;
+    let prevClosedDepth = 0;
+    for (let i = start; i < content.length; i++) {
+        depth = i - start;
+        const c = content[i];
+        const child = node.table ? node.table.get(c) : undefined;
+        if (!child) {
+            break;
+        }
+        node = child;
+        if (node.close && node.close.length > 0) {
+            prevClosedNode = node;
+            prevClosedDepth = depth;
+        }
+    }
+    if ((!node.close || node.close.length === 0) && prevClosedNode) {
+        return { type: prevClosedNode.type, offsetJump: prevClosedDepth, close: prevClosedNode.close };
+    }
+    return { type: node.type, offsetJump: depth, close: node.close };
+}
+function isWhitespace(b) {
+    return b === 32 || b === 9 || b === 10 || b === 13;
+}
+function isIdentifierContinue(b) {
+    return (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b === 95;
+}
+function isBlankRun(b) {
+    return b === 32 || b === 9 || b === 13;
+}
+function checkForMatchSingle(content, currentByte, index, endPoint, matches) {
+    if (matches.length > 0 && currentByte === matches[0]) {
+        for (let j = 0; j < matches.length; j++) {
+            if (index + j >= endPoint || matches[j] !== content[index + j]) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+function commentWordStandsAlone(content, index, offsetJump) {
+    if (index > 0 && !isWhitespace(content[index - 1])) {
+        return false;
+    }
+    const after = index + offsetJump;
+    return after >= content.length || isWhitespace(content[after]);
+}
+function commentOpensHere(content, index, offsetJump) {
+    if (offsetJump < 2 || !isIdentifierContinue(content[index + offsetJump - 1])) {
+        return true;
+    }
+    if (index > 0 && isIdentifierContinue(content[index - 1])) {
+        return false;
+    }
+    const after = index + offsetJump;
+    return after >= content.length || !isIdentifierContinue(content[after]);
+}
+function commentTokenOpens(trie, rule, content, index, offsetJump) {
+    if (trie.wordComments && !commentOpensHere(content, index, offsetJump)) {
+        return false;
+    }
+    if (rule.commentIsWord && !commentWordStandsAlone(content, index, offsetJump)) {
+        return false;
+    }
+    return true;
+}
+function endsWithLineSplice(content, index) {
+    if (index >= content.length || content[index] !== 10) {
+        return false;
+    }
+    let i = index - 1;
+    if (i >= 0 && content[i] === 13) {
+        i--;
+    }
+    return i >= 0 && content[i] === 92;
+}
+function resetState(state) {
+    if (state === S_MULTICOMMENT || state === S_MULTICOMMENT_CODE) {
+        return S_MULTICOMMENT;
+    }
+    if (state === S_STRING) {
+        return S_STRING;
+    }
+    return S_BLANK;
+}
+function resetLineState(state, spliced, ignoreEscape) {
+    if ((state === S_COMMENT || state === S_COMMENT_CODE) && spliced) {
+        return S_COMMENT;
+    }
+    if (state === S_STRING && !spliced && !ignoreEscape) {
+        return S_BLANK;
+    }
+    return resetState(state);
+}
+function rawStringEnd(content, index, terminator) {
+    const maxRawStringDelimiter = 16;
+    let limit = index + maxRawStringDelimiter + 1;
+    if (limit > content.length) {
+        limit = content.length;
+    }
+    for (let i = index; i < limit; i++) {
+        const c = content[i];
+        if (c === 40) {
+            const bytes = [41];
+            for (let k = index; k < i; k++) {
+                bytes.push(content[k]);
+            }
+            bytes.push(terminator);
+            return { end: Uint8Array.from(bytes), bracket: i };
+        }
+        if (c === 41 || c === 92 || c === 32 || c === 9 || c === 10 || c === 13) {
+            return { end: null, bracket: -1 };
+        }
+    }
+    return { end: null, bracket: -1 };
+}
+function prepareString(rule, s, index, tokenLength, endString) {
+    let ignoreEscape = false;
+    const content = s.content;
+    for (const quote of rule.quotes) {
+        if (!quote.docString && !quote.ignoreEscape && !quote.delimited) {
+            continue;
+        }
+        const startBytes = Buffer.from(quote.start, 'utf8');
+        let isMatch = true;
+        for (let j = 0; j < startBytes.length; j++) {
+            if (content.length <= index + j || content[index + j] !== startBytes[j]) {
+                isMatch = false;
+                break;
+            }
+        }
+        if (!isMatch) {
+            continue;
+        }
+        ignoreEscape = true;
+        const afterStart = index + startBytes.length;
+        if (quote.delimited) {
+            const endBytes = Buffer.from(quote.end, 'utf8');
+            const terminator = endBytes[endBytes.length - 1];
+            const raw = rawStringEnd(content, afterStart, terminator);
+            if (raw.bracket !== -1 && raw.end) {
+                return { index: raw.bracket, ignoreEscape, endString: raw.end };
+            }
+        }
+        // startBytes 已逐字节比对通过（content.length > index + j），afterStart ≤ content.length，
+        // 因此 afterStart - 1 不会越界（与 scc workers.go prepareString 一致）。
+        return { index: afterStart - 1, ignoreEscape, endString };
+    }
+    return { index: index + Math.max(tokenLength, 1) - 1, ignoreEscape, endString };
+}
+function stringState(s, index, endString, escape) {
+    const content = s.content;
+    const endPoint = s.endPoint;
+    let currentIndex = index;
+    for (let i = index; i < endPoint; i++) {
+        currentIndex = i;
+        if (content[i] === 10) {
+            return i;
+        }
+        let isEscaped = false;
+        if (content[i - 1] === escape) {
+            let numEscapes = 0;
+            for (let j = i - 1; j > 0; j--) {
+                if (content[j] !== escape) {
+                    break;
+                }
+                numEscapes++;
+            }
+            if (numEscapes % 2 !== 0) {
+                isEscaped = true;
+            }
+        }
+        if (s.ignoreEscape || !isEscaped) {
+            if (checkForMatchSingle(content, content[i], i, endPoint, endString)) {
+                s.state = S_CODE;
+                return i + endString.length - 1;
+            }
+        }
+    }
+    return currentIndex;
+}
+function docStringState(s, index, endString) {
+    const content = s.content;
+    const endPoint = s.endPoint;
+    let currentIndex = index;
+    for (let i = index; i < endPoint; i++) {
+        currentIndex = i;
+        if (content[i] === 10) {
+            return { index: i, state: s.state };
+        }
+        if (content[i - 1] !== 92) {
+            if (checkForMatchSingle(content, content[i], i, endPoint, endString)) {
+                for (let j = i + endString.length; j <= endPoint; j++) {
+                    if (content[j] === 10) {
+                        return { index: i, state: S_COMMENT };
+                    }
+                    if (!isWhitespace(content[j])) {
+                        return { index: i, state: S_CODE };
+                    }
+                }
+                return { index: i, state: S_CODE };
+            }
+        }
+    }
+    return { index: currentIndex, state: s.state };
+}
+function commentState(s, index, trie, rule) {
+    const content = s.content;
+    const endPoint = s.endPoint;
+    let currentIndex = index;
+    for (let i = index; i < endPoint; i++) {
+        currentIndex = i;
+        if (content[i] === 10) {
+            return i;
+        }
+        const top = s.endComments[s.endComments.length - 1];
+        if (checkForMatchSingle(content, content[i], i, endPoint, top)) {
+            const offsetJump = top.length;
+            s.endComments.pop();
+            if (s.endComments.length === 0) {
+                s.state = s.state === S_MULTICOMMENT_CODE ? S_CODE : S_MULTICOMMENT_BLANK;
+            }
+            return i + offsetJump - 1;
+        }
+        if (rule.nested || s.endComments.length === 0) {
+            const m = matchTrie(trie.mlRoot, content, i);
+            if (m.type !== T_NONE) {
+                s.endComments.push(m.close || new Uint8Array());
+                return i + m.offsetJump - 1;
+            }
+        }
+    }
+    return currentIndex;
+}
+function blankState(s, index, trie, rule) {
+    const content = s.content;
+    if (!trie.tokenFirst[content[index]]) {
+        s.state = S_CODE;
+        return index;
+    }
+    const m = matchTrie(trie.root, content, index);
+    switch (m.type) {
+        case T_SLCOMMENT:
+            if (commentTokenOpens(trie, rule, content, index, m.offsetJump)) {
+                s.state = S_COMMENT;
+            }
+            else {
+                s.state = S_CODE;
+            }
+            return index;
+        case T_STRING: {
+            const prepared = prepareString(rule, s, index, m.offsetJump, m.close || new Uint8Array());
+            s.ignoreEscape = prepared.ignoreEscape;
+            s.endString = prepared.endString;
+            const endBytes = prepared.endString;
+            const isDocString = rule.quotes.some((q) => Buffer.from(q.end, 'utf8').equals(Buffer.from(endBytes)) && q.docString);
+            s.state = isDocString ? S_DOCSTRING : S_STRING;
+            return prepared.index;
+        }
+        case T_MLCOMMENT:
+            if (rule.nested || s.endComments.length === 0) {
+                s.endComments.push(m.close || new Uint8Array());
+                s.state = S_MULTICOMMENT;
+                return index + m.offsetJump - 1;
+            }
+            // 空白态下 endComments 恒为空（commentState 只在栈空时置 S_MULTICOMMENT_BLANK），
+            // 正常输入不会走到这里；与 scc blankState 的 TMlcomment 分支一致保持原状态返回
+            /* istanbul ignore next */
+            return index;
+        default:
+            s.state = S_CODE;
+            return index;
+    }
+}
+function codeState(s, index, trie, rule) {
+    const content = s.content;
+    const endPoint = s.endPoint;
+    let currentIndex = index;
+    for (let i = index; i < endPoint; i++) {
+        const curByte = content[i];
+        currentIndex = i;
+        if (curByte === 10) {
+            return i;
+        }
+        if (i < BINARY_SNIFF_LIMIT && curByte === 0) {
+            s.binary = true;
+            return i;
+        }
+        // 首字节不在 token 起始字节集合内时无需走 trie（与 scc stop table 的首字节短路等价）
+        if (!trie.tokenFirst[curByte]) {
+            continue;
+        }
+        const m = matchTrie(trie.root, content, i);
+        switch (m.type) {
+            case T_STRING: {
+                const prepared = prepareString(rule, s, i, m.offsetJump, m.close || new Uint8Array());
+                s.ignoreEscape = prepared.ignoreEscape;
+                s.endString = prepared.endString;
+                if (content[prepared.index - 1] !== rule.escape.charCodeAt(0)) {
+                    s.state = S_STRING;
+                }
+                return prepared.index;
+            }
+            case T_SLCOMMENT:
+                s.state = S_COMMENT_CODE;
+                return i;
+            case T_MLCOMMENT:
+                if (rule.nested || s.endComments.length === 0) {
+                    s.endComments.push(m.close || new Uint8Array());
+                    s.state = S_MULTICOMMENT_CODE;
+                    i += m.offsetJump - 1;
+                    return i;
+                }
+                // 代码态下 endComments 恒为空（S_CODE 仅在注释栈清空后置位），
+                // 未命中分支不会走到这里；与 scc codeState 的 TMlcomment 分支一致继续向后扫描。
+                /* istanbul ignore next */
+                break;
+            default:
+                break;
+        }
+    }
+    return currentIndex;
+}
+function classifySccLines(content, filePath, languageName) {
+    const rule = (0, sccLanguageRules_1.resolveSccLanguage)(filePath, languageName, content);
+    if (!rule) {
+        // scc 语言表与本地规则表不一致时不能静默产出空分类（否则该文件在重复行统计中全部漏检），
+        // 按扫描失败处理并给出文件名与语言名，便于定位缺失的语言规则。
+        throw new Error(`scc 行分类失败：未找到文件 ${filePath} 的语言规则（languageName=${languageName || '(未提供)'}），` +
+            'scc 的语言表与本地规则表可能不一致');
+    }
+    const bytes = Buffer.from(content, 'utf8');
+    const kinds = [];
+    let code = 0;
+    let comment = 0;
+    let blank = 0;
+    if (bytes.length === 0) {
+        return { kinds, code, comment, blank };
+    }
+    const trie = getTrie(rule);
+    const s = {
+        content: bytes,
+        endPoint: bytes.length - 1,
+        state: S_BLANK,
+        endString: new Uint8Array(),
+        endComments: [],
+        ignoreEscape: false,
+        binary: false
+    };
+    let bomSkip = 0;
+    if (bytes.length >= 3 && bytes[0] === 239 && bytes[1] === 187 && bytes[2] === 191) {
+        bomSkip = 3;
+    }
+    const total = bytes.length;
+    let index = bomSkip;
+    while (index < total) {
+        let curByte = bytes[index];
+        if (index < s.endPoint && isBlankRun(curByte)) {
+            let next = index + 1;
+            while (next < s.endPoint && isBlankRun(bytes[next])) {
+                next++;
+            }
+            index = next;
+            curByte = bytes[index];
+        }
+        if (!isWhitespace(curByte)) {
+            switch (s.state) {
+                case S_CODE:
+                    index = codeState(s, index, trie, rule);
+                    break;
+                case S_STRING:
+                    index = stringState(s, index, s.endString, rule.escape.charCodeAt(0));
+                    break;
+                case S_DOCSTRING: {
+                    const r = docStringState(s, index, s.endString);
+                    index = r.index;
+                    s.state = r.state;
+                    break;
+                }
+                case S_MULTICOMMENT:
+                case S_MULTICOMMENT_CODE:
+                    index = commentState(s, index, trie, rule);
+                    break;
+                case S_BLANK:
+                case S_MULTICOMMENT_BLANK:
+                    index = blankState(s, index, trie, rule);
+                    break;
+                default:
+                    break;
+            }
+            // 与 scc countLoopGeneric 的同位防御性检查（workers.go:1450-1455）：状态处理函数返回值受
+            // endPoint 约束，正常输入不会使 index 越过内容末尾。
+            /* istanbul ignore next */
+            if (index >= bytes.length) {
+                break;
+            }
+            if (index < BINARY_SNIFF_LIMIT && s.binary) {
+                break;
+            }
+            curByte = bytes[index];
+        }
+        if (curByte === 10 || index >= s.endPoint) {
+            let spliced = false;
+            if (rule.lineSplice) {
+                spliced = endsWithLineSplice(bytes, index);
+            }
+            switch (s.state) {
+                case S_CODE:
+                case S_STRING:
+                case S_COMMENT_CODE:
+                case S_MULTICOMMENT_CODE:
+                    code++;
+                    kinds.push('code');
+                    s.state = rule.lineSplice ? resetLineState(s.state, spliced, s.ignoreEscape) : resetState(s.state);
+                    break;
+                case S_COMMENT:
+                case S_MULTICOMMENT:
+                case S_MULTICOMMENT_BLANK:
+                    comment++;
+                    kinds.push('comment');
+                    s.state = rule.lineSplice ? resetLineState(s.state, spliced, s.ignoreEscape) : resetState(s.state);
+                    break;
+                case S_BLANK:
+                    blank++;
+                    kinds.push('blank');
+                    break;
+                case S_DOCSTRING:
+                    comment++;
+                    kinds.push('comment');
+                    break;
+                default:
+                    // 状态取值已全部枚举，default 仅作防御
+                    /* istanbul ignore next */
+                    break;
+            }
+        }
+        index++;
+    }
+    return { kinds, code, comment, blank };
+}
+exports.classifySccLines = classifySccLines;
 
 
 /***/ }),

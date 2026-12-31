@@ -13,6 +13,14 @@ jestRef.mock('child_process', () => ({
   execFileSync: jestRef.fn()
 }));
 
+// 本文件只验证 lizard 失败路径：scc 路径与函数体切片计数均用桩，避免依赖发布包下载
+jestRef.mock('../src/utils/sccBinary', () => ({
+  resolveSccBinary: () => '/fake/scc'
+}));
+jestRef.mock('../src/utils/sccCodeCounter', () => ({
+  countCodeLinesByFile: jestRef.fn(() => new Map())
+}));
+
 const childProcess = require('child_process');
 const LizardDetector = require('../src/detectors/LizardDetector');
 const { computeLizardTimeoutMs, MIN_LIZARD_TIMEOUT_MS } = require('../src/utils/scanTimeout');
@@ -25,6 +33,13 @@ function outputPathFromArgs(args: string[]): string {
     throw new Error(`unexpected lizard args: ${args.join(' ')}`);
   }
   return args[index + 1];
+}
+
+/** sloc（scc 文件集 S）：lizard 只分析其中的文件 */
+function slocResultFor(dir: string) {
+  return {
+    files: [{ filePath: 'a.py', absolutePath: path.join(dir, 'a.py'), language: 'Python', loc: 2, commentLines: 0 }]
+  };
 }
 
 beforeEach(() => {
@@ -43,7 +58,7 @@ test('lizard 子进程失败时扫描直接抛错并带出失败原因', async (
   }) as never);
   const detector = new LizardDetector({});
 
-  await expect(detector.detect([tmpDir])).rejects.toThrow(
+  await expect(detector.detect(slocResultFor(tmpDir))).rejects.toThrow(
     'lizard 扫描失败: python3: No module named lizard'
   );
 });
@@ -70,14 +85,14 @@ test('lizard 子进程失败但已写出部分 JSON 时同样抛错（部分输�
   }) as never);
   const detector = new LizardDetector({});
 
-  await expect(detector.detect([tmpDir])).rejects.toThrow('lizard 扫描失败');
+  await expect(detector.detect(slocResultFor(tmpDir))).rejects.toThrow('lizard 扫描失败');
 });
 
 test('lizard 成功退出但未产出输出文件时扫描直接抛错', async () => {
   jestRef.mocked(childProcess.execFileSync).mockImplementation((() => '') as never);
   const detector = new LizardDetector({});
 
-  await expect(detector.detect([tmpDir])).rejects.toThrow('lizard 扫描失败: lizard 未产出输出文件');
+  await expect(detector.detect(slocResultFor(tmpDir))).rejects.toThrow('lizard 扫描失败: lizard 未产出输出文件');
 });
 
 test('lizard 成功退出但输出文件为空时扫描直接抛错', async () => {
@@ -87,7 +102,7 @@ test('lizard 成功退出但输出文件为空时扫描直接抛错', async () =
   }) as never);
   const detector = new LizardDetector({});
 
-  await expect(detector.detect([tmpDir])).rejects.toThrow('lizard 扫描失败: lizard 输出为空');
+  await expect(detector.detect(slocResultFor(tmpDir))).rejects.toThrow('lizard 扫描失败: lizard 输出为空');
 });
 
 test('lizard 以参数数组在隔离 cwd 执行，并显式忽略告警退出码', () => {

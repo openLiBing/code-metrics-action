@@ -7,6 +7,8 @@
  * - 任一探测器失败时整个扫描直接失败（探测器抛错），本层不会收到失败探测器的部分结果。
  */
 
+import type { SccFileEntry } from '../detectors/SlocDetector';
+
 /** sloc 检测器的文件级明细（scc --by-file 口径） */
 export interface SlocFileDetail {
   filePath: string;
@@ -37,8 +39,6 @@ interface DuplicationFileDetail {
   filePath: string;
   duplicationRate?: number;
   duplicationLineCount?: number;
-  /** 该文件有效代码行数（scc loc 优先），供合并时兜底 scc 不识别扩展名文件的 loc */
-  totalLines?: number;
   /** 重复块上下文快照（重复块±5行整体 Base64），由 buildContextSegments 挂载 */
   snapshotData?: string | null;
   /** 与该文件内容重复的文件列表 */
@@ -70,6 +70,8 @@ export interface SlocResult {
   sourceLines?: number;
   complexity?: number;
   fileDetails?: SlocFileDetail[];
+  /** scc 唯一文件集 S（含绝对路径），仅供 lizard / duplication 消费，不进入上报指标 */
+  files?: SccFileEntry[];
 }
 
 /** lizard 检测器整体结果 */
@@ -173,8 +175,9 @@ export class MetricsCalculator {
     lizardResult: LizardResult,
     duplicationResult: DuplicationResult
   ): MergedMetrics {
-    // 合并总体指标（排除 fileDetails / identicalFileDetails / duplicationOccurrences，单独处理）
-    const { fileDetails: slocFileDetails, ...slocMetrics } = slocResult;
+    // 合并总体指标（排除 fileDetails / files / identicalFileDetails / duplicationOccurrences，单独处理）
+    // files 是 sloc 检测器产出的唯一文件集 S（含绝对路径），仅供 lizard / duplication 消费，不进入上报指标
+    const { fileDetails: slocFileDetails, files: _slocFiles, ...slocMetrics } = slocResult;
     const { fileDetails: lizardFileDetails, ...lizardMetrics } = lizardResult;
     // 显式提取 duplicationOccurrences，避免被 ...duplicationMetrics 散开混入总体指标
     const {
@@ -238,6 +241,7 @@ export class MetricsCalculator {
     }
 
     // 合并 lizard 的 fileDetails（按 filePath 匹配）
+    // 文件集以 scc 为唯一来源：lizard / duplication 的明细只会落在 scc 文件集内的文件上
     for (const detail of lizardFileDetails) {
       const existing = fileMap.get(detail.filePath);
       if (existing) {
@@ -246,19 +250,7 @@ export class MetricsCalculator {
         existing.avgCyclomaticComplexity = detail.avgCyclomaticComplexity ?? null;
         existing.functionDetails = detail.functionDetails || [];
       } else {
-        fileMap.set(detail.filePath, {
-          filePath: detail.filePath,
-          language: '',
-          loc: 0,
-          commentLines: 0,
-          functionCount: detail.functionCount || 0,
-          avgFunctionLoc: detail.avgFunctionLoc ?? null,
-          avgCyclomaticComplexity: detail.avgCyclomaticComplexity ?? null,
-          functionDetails: detail.functionDetails || [],
-          duplicationRate: 0,
-          duplicationLineCount: 0,
-          duplicatedFiles: []
-        });
+        throw new Error(`lizard 文件不在 scc 文件集中（${detail.filePath}）`);
       }
     }
 
@@ -272,23 +264,7 @@ export class MetricsCalculator {
         // 上下文片段快照（重复块±5行，整体 Base64 编码），由 buildContextSegments 生成
         existing.snapshotData = detail.snapshotData || null;
       } else {
-        // duplication 独有文件（scc 不识别其扩展名，如 .prelds）：
-        // loc 用 duplication 检测携带的 totalLines 兜底（本地"非空非注释"口径），
-        // 避免 loc=0 但 duplicationLineCount>0 的矛盾展示
-        fileMap.set(detail.filePath, {
-          filePath: detail.filePath,
-          language: '',
-          loc: detail.totalLines || 0,
-          commentLines: 0,
-          functionCount: 0,
-          avgFunctionLoc: null,
-          avgCyclomaticComplexity: null,
-          functionDetails: [],
-          duplicationRate: detail.duplicationRate || 0,
-          duplicationLineCount: detail.duplicationLineCount || 0,
-          duplicatedFiles: detail.duplicatedFiles || [],
-          snapshotData: detail.snapshotData || null
-        });
+        throw new Error(`duplication 文件不在 scc 文件集中（${detail.filePath}）`);
       }
     }
 
