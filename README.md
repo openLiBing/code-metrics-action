@@ -83,7 +83,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: code-metrics-scan
-        uses: openlibing/code-metrics-action@v1.1.2
+        uses: openlibing/code-metrics-action@v1.2.0
         with:
           # 可选：排除指定目录/文件，不传 exclude-dirs 时除内置排除目录外默认全量扫描
           # exclude-dirs: "node_modules,target,dist,.git,.github,.mvn"
@@ -122,7 +122,7 @@ jobs:
         uses: checkout
 
       - name: code-metrics-scan
-        uses: openlibing/code-metrics-action@v1.1.2
+        uses: openlibing/code-metrics-action@v1.2.0
         with:
           # 可选：排除指定目录/文件，不传 exclude-dirs 时除内置排除目录外默认全量扫描
           # exclude-dirs: "node_modules,target,dist,.git,.gitcode,.mvn,.trae,vendor"
@@ -173,7 +173,7 @@ jobs:
             repository: ${{ matrix.repository }}
             ref: ${{ matrix.ref }}
         - name: code-metrics-scan
-          uses: openlibing/code-metrics-action@v1.1.2
+          uses: openlibing/code-metrics-action@v1.2.0
           # 插件输入全缺省：gitUrl / branchName / commitId 从扫描根 git 元数据推断即目标仓
   ```
 
@@ -207,7 +207,7 @@ jobs:
             repository: ${{ matrix.repository }}
             ref: ${{ matrix.ref }}
         - name: code-metrics-scan
-          uses: openlibing/code-metrics-action@v1.1.2
+          uses: openlibing/code-metrics-action@v1.2.0
           # 插件输入全缺省：gitUrl / branchName / commitId 从扫描根 git 元数据推断即目标仓
   ```
 
@@ -253,7 +253,7 @@ jobs:
             ref: ${{ matrix.ref }}
             # path 不写 → 落工作区根 ./
         - name: code-metrics-scan
-          uses: openlibing/code-metrics-action@v1.1.2
+          uses: openlibing/code-metrics-action@v1.2.0
           # 插件输入全缺省：gitUrl / branchName / commitId 从扫描根 git 元数据推断即目标仓（与 GitCode 版一致）
   ```
 
@@ -418,8 +418,9 @@ GitCode Actions 只写上述中文概览键与下方「扫描结果链接」，�
 
 ## 依赖
 
-- **scc** — 文件集识别与代码行数统计（所有代码量指标的唯一口径，运行时按 runner 架构从插件 release 下载 `scc-linux-<arch>.tar.gz`，校验同名 `.sha256` 后解压到进程私有临时目录使用；后续升级 scc 只需新建 release，无需改代码）
-  - 版本选择：默认选择最新发布的、含所需资产与校验文件的 release（升级 scc 只需新建 release）；需要可复现时可通过环境变量 `CODE_METRICS_SCC_TAG` 指定具体 tag（如 `scc-bins-v1`），实际使用的 tag 会输出到运行日志
+- **scc** — 文件集识别与代码行数统计（所有代码量指标的唯一口径，运行时按 runner 架构从插件 release 直链下载 `scc-linux-<arch>.tar.gz`，校验同名 `.sha256` 后解压到进程私有临时目录使用）
+  - 下载地址：`https://gitcode.com/openlibing/code-metrics-action/releases/download/<tag>/scc-linux-<arch>.tar.gz`（及同名 `.sha256`），只请求 `gitcode.com` 直链下载页（跟随 302 到 `file-cdn.gitcode.com`），**不调用 `api.gitcode.com` 发行版列表等 API**，避免触发 GitCode API 限流；跟随重定向后也会复核落点域名白名单
+  - 版本选择：默认使用 release tag `scc-bins-v1`；需要切换 scc 版本时通过环境变量 `CODE_METRICS_SCC_TAG` 指定已存在的 scc 资产 release tag（仅允许字母数字开头，含字母数字、`.`、`_`、`-`，不含连续点且不超过 100 字符），实际使用的 tag 与下载地址会输出到运行日志
   - 离线或自备二进制：通过环境变量 `CODE_METRICS_SCC_PATH` 指定本地 scc 可执行文件（需 scc 4.x 及以上，以支持 `--no-config`、`--no-ignore`、`--no-scc-ignore` 参数）
 - **lizard** — 识别函数、函数起止行与圈复杂度（Python 包，运行时自动安装）；函数代码行由函数体切片交给 scc 计数
 - **重复代码与文件重复检测** — 插件内置实现，无需额外依赖
