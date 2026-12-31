@@ -58304,6 +58304,7 @@ class LizardDetector extends BaseDetector {
 // lizard 支持的语言扩展名。
 // 对 S 中 Markdown / JSON 等 lizard 不支持的格式，lizard 会把未知文件按 CLike 回退解析，
 // 可能产出伪函数；函数统计只接受这些真正支持的语言，避免污染函数数与圈复杂度。
+// 与 lizard 1.26.x 语言表对齐（python3 -c "import lizard; print(lizard.languages())"）。
 LizardDetector.LIZARD_SUPPORTED_EXTENSIONS = new Set([
     'c', 'cpp', 'cc', 'cxx', 'h', 'hpp',
     'java',
@@ -58331,7 +58332,12 @@ LizardDetector.LIZARD_SUPPORTED_EXTENSIONS = new Set([
     'pl', 'pm',
     'st',
     'r',
-    'sql', 'pks', 'pkb', 'pls', 'plb', 'pck'
+    'sql', 'pks', 'pkb', 'pls', 'plb', 'pck',
+    // lizard 1.26.x 新增语言（与 scc 4.1.0 语言表存在交集的扩展名）
+    'groovy', 'gradle', 'gvy',
+    'dart',
+    'fs', 'fsx',
+    'svelte'
 ]);
 module.exports = LizardDetector;
 

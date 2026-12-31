@@ -31,6 +31,12 @@ test('isLizardSupportedFile 只接受 lizard 真正支持的扩展名', () => {
   expect(LizardDetector.isLizardSupportedFile('a.TSX')).toBe(true);
   expect(LizardDetector.isLizardSupportedFile('a.py')).toBe(true);
   expect(LizardDetector.isLizardSupportedFile('a.f90')).toBe(true);
+  // lizard 1.26.x 新增且 scc 4.1.0 可识别的语言扩展名
+  expect(LizardDetector.isLizardSupportedFile('a.groovy')).toBe(true);
+  expect(LizardDetector.isLizardSupportedFile('a.gradle')).toBe(true);
+  expect(LizardDetector.isLizardSupportedFile('a.dart')).toBe(true);
+  expect(LizardDetector.isLizardSupportedFile('a.fs')).toBe(true);
+  expect(LizardDetector.isLizardSupportedFile('a.svelte')).toBe(true);
   expect(LizardDetector.isLizardSupportedFile('a.md')).toBe(false);
   expect(LizardDetector.isLizardSupportedFile('a.json')).toBe(false);
   expect(LizardDetector.isLizardSupportedFile('a.yaml')).toBe(false);
