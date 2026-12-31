@@ -7,22 +7,24 @@
 | 指标             | 说明                                     | 支持语言                 |
 | ---------------- | ---------------------------------------- | ------------------------ |
 | 代码规模         | 有效代码行数                             | 360+ 种（scc 驱动）      |
-| 平均函数代码行数 | 函数体有效代码行的算术平均值（scc 计数） | 27 种（lizard 识别函数） |
+| 平均函数代码行数 | 函数体有效代码行的算术平均值（scc 计数） | 29 种（lizard 识别函数） |
 | 平均圈复杂度     | 函数级圈复杂度的算术平均值               | 同上（lizard 驱动）      |
 | 代码重复率       | 重复代码行占有效代码行的百分比           | 语言无关                 |
 | 文件重复率       | 内容完全一致文件占总文件数的百分比       | 语言无关                 |
 
 > 💡 **统计口径说明**：参与统计的文件集与所有代码量均以 `scc` 为唯一来源——代码规模、函数代码行、重复率的分子与分母全部取 `scc` 的计数结果；函数的识别与起止行由 `lizard` 提供，两项重复率由内置文本比对定位。因此**能完整产出全部 5 项指标的语言**即 `scc 与 lizard` 的支持交集。`lizard` 未覆盖的语言仍可统计代码规模与两项重复率，但无法产出函数级指标。
 
-`lizard` 支持（可完整扫描 5 项指标）的 27 种语言（`scc 4.1.0` 与 `lizard 1.26.2` 支持语言的交集）：
+`lizard` 支持（可完整扫描 5 项指标）的 29 种语言（`scc 4.1.0` 与 `lizard 1.26.2` 支持语言的交集）：
 
 ```text
 C/C++  C#  Java  JavaScript/JSX  TypeScript/TSX  Python  Ruby  PHP  Go  Rust
 Kotlin  Scala  Swift  Objective-C  Lua  Perl  R  PL/SQL  Vue.js  Erlang
-Fortran  GDScript  Solidity  Structured Text  TTCN-3  Zig  Groovy
+Fortran  GDScript  Solidity  TTCN-3  Zig  Groovy  Dart  F#  Svelte
 ```
 
-> 上述 27 种语言是 `scc` 文件集中能完整产出 5 项指标的子集；文件集中的其他语言（Shell、JSON/XML/YAML、Markdown 等）仅统计代码规模与重复率。
+> 上述 29 种语言是 `scc` 文件集中能完整产出 5 项指标的子集；文件集中的其他语言（Shell、JSON/XML/YAML、Markdown 等）仅统计代码规模与重复率。
+>
+> 注：Structured Text 不在完整指标列表内——`scc 4.1.0` 不识别 `.st` 后缀（`.scl`、`.s7dcl` 虽被 `scc` 识别为 `IEC61131-3`，但不在 `lizard` 函数扫描白名单中），无法完整产出全部 5 项指标。
 
 ## 指标说明
 
