@@ -434,6 +434,26 @@ test('resolveSccBinary 在 curl 实际落点重定向到非白名单主机（含
   }
 });
 
+test('resolveSccBinary 在错误对象 status 或 code 为 404 时识别为直链缺失', () => {
+  const tmp = newTemp('scc-code-404-');
+  const execFileSpy = jestRef.spyOn(childProcess, 'execFileSync');
+  try {
+    for (const extra of [{ status: 404 }, { code: 404 }]) {
+      execFileSpy.mockReset();
+      execFileSpy.mockImplementation(() => {
+        throw Object.assign(new Error('HTTP Not Found'), extra);
+      });
+      expect(() => sccBinary.resolveSccBinary({
+        env: {}, platform: 'linux', arch: 'x64', tmpRoot: tmp
+      })).toThrow(/HTTP 404.*CODE_METRICS_SCC_TAG/);
+      assertTempClean(tmp);
+    }
+  } finally {
+    execFileSpy.mockRestore();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('resolveSccBinary 在下载校验文件或安装包失败时补充阶段与处置指引', () => {
   const tmp = newTemp('scc-stage-');
   try {
