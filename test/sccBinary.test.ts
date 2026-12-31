@@ -167,6 +167,13 @@ test('resolveSccBinary 校验 CODE_METRICS_SCC_PATH 存在、为文件且可执�
     })).toBe(executable);
     expect(fetchText).not.toHaveBeenCalled();
 
+    // 本地 scc 覆盖优先于 CODE_METRICS_SCC_TAG 校验：即使配置了非法 tag 也直接使用本地 scc、不校验也不下载
+    expect(sccBinary.resolveSccBinary({
+      env: { CODE_METRICS_SCC_PATH: executable, CODE_METRICS_SCC_TAG: '../bad tag' },
+      downloadText: fetchText, downloadFile: fetchText
+    })).toBe(executable);
+    expect(fetchText).not.toHaveBeenCalled();
+
     const notExecutable = path.join(tmp, 'scc-noexec');
     fs.writeFileSync(notExecutable, '#!/bin/sh\n');
     fs.chmodSync(notExecutable, 0o644);
@@ -304,7 +311,8 @@ test('resolveSccBinary 拒绝非法 CODE_METRICS_SCC_TAG 且不发起任何下�
     // 边界合法 tag：恰好 100 字符、数字开头带连字符
     const archive = buildArchive();
     const sha = sha256Of(archive);
-    const okTag = `1${'a'.repeat(99)}`;
+    const okTag = `1-${'a'.repeat(98)}`;
+    expect(okTag).toHaveLength(100);
     const result = sccBinary.resolveSccBinary({
       env: { CODE_METRICS_SCC_TAG: okTag }, platform: 'linux', arch: 'x64', tmpRoot: tmp,
       downloadText: () => sha,
@@ -444,6 +452,70 @@ test('resolveSccBinary 在下载校验文件或安装包失败时补充阶段与
       ...base,
       downloadText: () => { throw new Error('curl timeout'); },
       downloadFile: jestRef.fn()
+    })).toThrow('请检查 runner 网络/代理');
+    assertTempClean(tmp);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('resolveSccBinary 直链 404 提示核对 CODE_METRICS_SCC_TAG 与资产（不误导为网络问题），非 404 仍提示网络/代理', () => {
+  const tmp = newTemp('scc-404-');
+  const httpErr = (status: number) => Object.assign(
+    new Error(`Command failed: curl ...\ncurl: (22) The requested URL returned error: ${status}\n`),
+    { code: 22, status: 22, stderr: `curl: (22) The requested URL returned error: ${status}\n` }
+  );
+  try {
+    // 1) 校验文件阶段 404（tag 拼错、release 不存在或 .sha256 未上传）
+    jestRef.mocked(childProcess.execFileSync).mockImplementation(() => { throw httpErr(404); });
+    let msg = '';
+    try {
+      sccBinary.resolveSccBinary({
+        env: { CODE_METRICS_SCC_TAG: 'scc-bins-typo' }, platform: 'linux', arch: 'x64', tmpRoot: tmp
+      });
+    } catch (e: any) {
+      msg = String(e.message || e);
+    }
+    expect(msg).toContain('下载 scc 校验文件失败');
+    expect(msg).toContain('HTTP 404');
+    expect(msg).toContain('scc-bins-typo');
+    expect(msg).toContain('CODE_METRICS_SCC_TAG');
+    expect(msg).not.toContain('请检查 runner 网络/代理');
+    expect(jestRef.mocked(childProcess.execFileSync).mock.calls).toHaveLength(1);
+    expect(jestRef.mocked(childProcess.execFileSync).mock.calls[0][0]).toBe('curl');
+    expect(JSON.stringify(jestRef.mocked(childProcess.execFileSync).mock.calls[0][1])).not.toContain('api.gitcode.com');
+    assertTempClean(tmp);
+
+    // 2) 安装包阶段 404（.sha256 存在但对应架构资产未上传）→ 同样提示 HTTP 404 且清理 workDir
+    jestRef.mocked(childProcess.execFileSync).mockReset();
+    const archive = buildArchive();
+    const sha = sha256Of(archive);
+    jestRef.mocked(childProcess.execFileSync).mockImplementation((_cmd: string, args: any[]) => {
+      const url = args[args.length - 1];
+      if (url === DEFAULT_CHECKSUM_URL) {
+        fs.writeFileSync(args[args.indexOf('-o') + 1], `${sha}  ${AMD_ASSET}\n`);
+        return url;
+      }
+      throw httpErr(404);
+    });
+    msg = '';
+    try {
+      sccBinary.resolveSccBinary({ env: {}, platform: 'linux', arch: 'x64', tmpRoot: tmp });
+    } catch (e: any) {
+      msg = String(e.message || e);
+    }
+    expect(msg).toContain('下载 scc 安装包失败');
+    expect(msg).toContain('HTTP 404');
+    expect(msg).toContain(AMD_ASSET);
+    expect(msg).not.toContain('请检查 runner 网络/代理');
+    expect(jestRef.mocked(childProcess.execFileSync).mock.calls).toHaveLength(2);
+    assertTempClean(tmp);
+
+    // 3) 非 404 的 HTTP 失败（如 403）仍走网络/代理提示分支
+    jestRef.mocked(childProcess.execFileSync).mockReset();
+    jestRef.mocked(childProcess.execFileSync).mockImplementation(() => { throw httpErr(403); });
+    expect(() => sccBinary.resolveSccBinary({
+      env: {}, platform: 'linux', arch: 'x64', tmpRoot: tmp
     })).toThrow('请检查 runner 网络/代理');
     assertTempClean(tmp);
   } finally {

@@ -217,10 +217,43 @@ function runCurl(args: string[], options: any): any {
   }
 }
 
-// 把 curl 的原始错误包装成带阶段与处置指引的错误，避免只看到底层报错
+// curl 失败摘要补充 stderr 最后一行（curl -sS 的 HTTP 状态错误如 "curl: (22) ... returned error: 404" 位于 stderr）
+function curlErrorSummary(error: unknown): string {
+  const base = summarizeError(error);
+  const rawStderr = error && typeof error === 'object'
+    ? (error as { stderr?: unknown }).stderr
+    : undefined;
+  const stderrText = rawStderr
+    ? String(Buffer.isBuffer(rawStderr) ? rawStderr.toString('utf8') : rawStderr).trim()
+    : '';
+  const stderrLines = stderrText.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const lastLine = stderrLines.length > 0 ? stderrLines[stderrLines.length - 1] : '';
+  return lastLine && !base.includes(lastLine) ? `${base} ${lastLine}` : base;
+}
+
+// 识别 HTTP 404（curl --fail 对 404 退出码为 22，错误文本含 404 状态），用于区分 tag/资产缺失与网络故障
+function isHttpNotFoundError(error: unknown): boolean {
+  const err = (error && typeof error === 'object') ? (error as { status?: unknown; code?: unknown }) : {};
+  if (err.status === 404 || err.code === 404) {
+    return true;
+  }
+  const summary = curlErrorSummary(error);
+  // 同时兼容非英文 locale 下 curl (22) 错误行（形如 "curl: (22) ... 404"），\b 边界排除 4040 等误命中
+  return /returned error:\s*404\b/i.test(summary)
+    || /\bHTTP\/\d(?:\.\d)?\s+404\b/.test(summary)
+    || /\bstatus(?:\s*code)?\s*[:=]?\s*404\b/i.test(summary)
+    || /\b22\b[^\r\n]*\b404\b/.test(summary);
+}
+
+// 把 curl 的原始错误包装成带阶段与处置指引的错误：404 引导核对 tag/资产，其余引导检查网络/代理
 function downloadStageError(stage: string, url: string, error: unknown): Error {
+  if (isHttpNotFoundError(error)) {
+    return new Error(
+      `${stage}失败（${url}）：scc 发布包或对应架构资产不存在（HTTP 404），请核对 CODE_METRICS_SCC_TAG 是否拼写正确、该 release 资产是否已上传，或设置 CODE_METRICS_SCC_PATH 使用本地 scc（原始错误：${curlErrorSummary(error)}）`
+    );
+  }
   return new Error(
-    `${stage}失败（${url}）: ${summarizeError(error)}；请检查 runner 网络/代理，或设置 CODE_METRICS_SCC_PATH 使用本地 scc`
+    `${stage}失败（${url}）: ${curlErrorSummary(error)}；请检查 runner 网络/代理，或设置 CODE_METRICS_SCC_PATH 使用本地 scc`
   );
 }
 
