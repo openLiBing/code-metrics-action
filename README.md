@@ -52,7 +52,7 @@ Fortran  GDScript  Solidity  Structured Text  TTCN-3  Zig  Groovy
 
 插件支持在 GitHub Actions 中运行，采用 **OIDC 免密认证**：插件向 GitHub Actions 申请 OIDC ID Token，再换取华为云临时凭证，仓库中无需配置任何长期密钥。
 
-引用方式：
+引用方式（示例中的 `@v1.2.0` 待 `v1.2.0` tag 发布后生效）：
 
 ```yaml
 name: code-metrics-scan
