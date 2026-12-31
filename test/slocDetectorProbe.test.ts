@@ -1,5 +1,5 @@
 /**
- * scc 路径配置与环境变量覆盖、以及语言条目缺少 Files 字段的失败路径单测。
+ * scc 路径配置与语言条目缺少 Files 字段的失败路径单测。
  */
 const { test, expect, jest: jestRef, afterEach } = require('@jest/globals');
 const fs = require('fs');
@@ -16,10 +16,12 @@ jestRef.mock('../src/utils/sccBinary', () => ({
 }));
 
 const childProcess = require('child_process');
+const sccBinary = require('../src/utils/sccBinary');
 const SlocDetector = require('../src/detectors/SlocDetector');
 
 afterEach(() => {
   jestRef.restoreAllMocks();
+  jestRef.mocked(sccBinary.resolveSccBinary).mockReset();
   jestRef.mocked(childProcess.execFileSync).mockReset();
 });
 

@@ -4,7 +4,7 @@ const DuplicationDetector = require('./detectors/DuplicationDetector');
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
 import { MetricsCalculator } from './calculators/MetricsCalculator';
 // 纯类型导入：仅编译期使用，tsc / ncc 产物中都会被完全擦除
-import type { ReportMetrics, SlocResult } from './calculators/MetricsCalculator';
+import type { ReportMetrics } from './calculators/MetricsCalculator';
 import { summarizeError, redactAbsolutePaths } from './utils/errorSummary';
 const CoderepoUploader = require('./uploaders/CoderepoUploader');
 const ConfigLoader = require('./config/loader');
@@ -76,16 +76,9 @@ class MetricsScanner {
       allowedExtensions: allowedExtensions
     });
 
-    this.lizardDetector = new LizardDetector({
-      excludeDirs: config.excludeDirs,
-      allowedExtensions: allowedExtensions,
-      lizardPath: config.detectors?.lizard?.path || 'lizard',
-      workingDir: this.workingDir
-    });
+    this.lizardDetector = new LizardDetector();
 
     this.duplicationDetector = new DuplicationDetector({
-      excludeDirs: config.excludeDirs,
-      allowedExtensions: allowedExtensions,
       // 与华为云 cmetrics 官方定义对齐："连续超过 10 行代码块在其他地方重复记为一次重复"
       // - minLines=10：连续代码块至少 10 行才算一次重复
       minLines: config.detectors?.duplication?.minLines || 10
@@ -113,7 +106,7 @@ class MetricsScanner {
       path.isAbsolute(src) ? src : path.resolve(this.workingDir, src)
     );
 
-    let slocResult: SlocResult = {};
+    let slocResult: any = {};
     let lizardResult = {};
     let duplicationResult = {};
     const status = 0;
@@ -121,25 +114,41 @@ class MetricsScanner {
     try {
       // 数据扫描视为一个整体：任一指标探测器失败（抛错）都直接终止整个插件执行，
       // 不再继续扫描后上报部分结果，也不吞掉失败原因
-      if (this.config.detectors?.sloc?.enabled !== false) {
-        this.logger.info('Running scc detector (code size)...');
-        slocResult = await this.slocDetector.detect(resolvedSources);
+      // scc 是唯一文件集与代码量来源：关闭 sloc 后 lizard / duplication 没有同口径数据可用，
+      // codeScale / 总代码重复率 / 总文件重复率等必填指标也必然缺失，直接给出明确错误
+      if (this.config.detectors?.sloc?.enabled === false) {
+        throw new Error(
+          'sloc 探测器不可关闭：scc 是 lizard / duplication 文件集与代码量的唯一来源，' +
+          '请移除 config.detectors.sloc.enabled=false（或设为 true）'
+        );
       }
+      this.logger.info('Running scc detector (code size)...');
+      slocResult = await this.slocDetector.detect(resolvedSources);
 
-      if (this.config.detectors?.lizard?.enabled !== false) {
+      // 实际执行的探测器状态
+      const lizardRan = this.config.detectors?.lizard?.enabled !== false;
+      const duplicationRan = this.config.detectors?.duplication?.enabled !== false;
+
+      if (lizardRan) {
         this.logger.info('Running lizard detector (function complexity)...');
-        // 把 scc 已统计的仓库规模传给 lizard，用于按规模动态计算扫描超时
-        const slocFileDetails = Array.isArray(slocResult.fileDetails) ? slocResult.fileDetails : [];
-        lizardResult = await this.lizardDetector.detect(resolvedSources, {
-          fileCount: slocFileDetails.length,
+        // 传入 slocResult：lizard 只分析 scc 文件集中的文件，函数代码行也由 scc 计数；
+        // 同时传入 scc 统计的仓库规模，用于动态计算 lizard 超时
+        lizardResult = await this.lizardDetector.detect(slocResult, {
+          fileCount: Array.isArray(slocResult.fileDetails) ? slocResult.fileDetails.length : 0,
           codeLines: slocResult.codeScale
         });
+      } else {
+        // 未执行 lizard 时提供空结果（函数均值 null），保证指标契约完整且 detectionInfo 反映未执行
+        lizardResult = this.lizardDetector.getEmptyResult();
       }
 
-      if (this.config.detectors?.duplication?.enabled !== false) {
+      if (duplicationRan) {
         this.logger.info('Running duplication detector (code duplication)...');
-        // 传入 slocResult：既提供 codeScale（总重复率分母），也提供每个文件的 scc loc（文件重复率分母）
-        duplicationResult = await this.duplicationDetector.detect(resolvedSources, slocResult);
+        // 传入 slocResult：既提供文件集与 codeScale（总重复率分母），也提供每个文件的 scc loc（文件重复率分母）
+        duplicationResult = await this.duplicationDetector.detect(slocResult);
+      } else {
+        // 未执行 duplication 时复用探测器的空结果契约，避免字段漂移
+        duplicationResult = this.duplicationDetector.getEmptyResult();
       }
 
       const mergedMetrics = MetricsCalculator.mergeResults(slocResult, lizardResult, duplicationResult);
@@ -162,9 +171,9 @@ class MetricsScanner {
           durationMs: durationMs,
           sources: resolvedSources,
           tools: {
-            sloc: this.config.detectors?.sloc?.enabled !== false,
-            lizard: this.config.detectors?.lizard?.enabled !== false,
-            duplication: this.config.detectors?.duplication?.enabled !== false
+            sloc: true,
+            lizard: lizardRan,
+            duplication: duplicationRan
           }
         }
       };

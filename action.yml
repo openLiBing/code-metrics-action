@@ -1,6 +1,6 @@
 name: "openlibing-code-metrics-action"
 author: "openLiBing"
-version: 1.1.1
+version: 1.1.2
 description: "代码度量扫描插件 - 检测代码规模、平均函数代码行数、平均圈复杂度、代码重复率和文件重复率"
 inputs:
   min-lines:
@@ -28,7 +28,7 @@ inputs:
       validation:
         required_message: ""
   allowed-extensions:
-    description: "允许的文件扩展名，逗号分隔"
+    description: "允许的文件扩展名列表，逗号分隔；透传 scc --include-ext 由 scc 过滤候选文件，留空时以 scc 文件集为准"
     required: false
     default: ""
     layout:

@@ -3,66 +3,65 @@ const path = require('path');
 const crypto = require('crypto');
 const BaseDetector = require('./BaseDetector');
 // 纯逻辑层模块以 ES import 引入，获得跨模块类型契约（strict 下不再退化为 any）
-import { FileCollector } from '../utils/fileCollector';
-import { summarizeError } from '../utils/errorSummary';
-import { SCC_COMMON_ARGS } from '../utils/sccArgs';
+import { countCodeLinesByFile } from '../utils/sccCodeCounter';
+import type { LineSegmentEntry } from '../utils/sccCodeCounter';
 import { resolveSccBinary } from '../utils/sccBinary';
+import { summarizeError } from '../utils/errorSummary';
+import { classifySccLines } from '../utils/sccLineClassifier';
+
+/** 逐文件原始字节 MD5 的分块读缓冲大小 */
+const HASH_CHUNK_SIZE = 1024 * 1024;
 
 class DuplicationDetector extends BaseDetector {
   minLines: number;
-  allowedExtensions: string[];
 
   constructor(config: any = {}) {
     super(config);
     // 与华为云 cmetrics 官方定义对齐："非空非注释行连续 10 行相同的代码片段是重复代码"
     // - minLines=10：连续源代码行至少 10 行才算一次重复
     this.minLines = config.minLines || 10;
-    this.allowedExtensions = config.allowedExtensions || [];
   }
 
-  async detect(source: any, slocResult: any = null) {
-    // 支持单个路径或多个路径
-    const sources = Array.isArray(source) ? source : [source];
-    const excludeDirs = this.config.excludeDirs || [];
-
-    // 相对路径基准：优先用 git 仓库根目录，确保返回的是仓库根的相对全路径
-    // （source-dir 可能是子目录，用 sources 做基准会把子目录前缀也剥掉，只剩文件名）
-    const gitRoot = this.findGitRoot(sources[0]);
-    const pathBase = gitRoot ? [gitRoot] : sources;
-
-    // scc 的总体代码行数（codeScale），作为总重复率的分母
-    const codeScale = slocResult ? slocResult.codeScale : null;
-
-    // scc 每个文件的 loc 作为该文件重复率的权威分母，保证与上报的 loc 完全一致
-    const locByRel = new Map();
-    if (slocResult && Array.isArray(slocResult.fileDetails)) {
-      for (const d of slocResult.fileDetails) {
-        if (d && d.filePath) locByRel.set(d.filePath, Number(d.loc) || 0);
+  async detect(slocResult: any = null) {
+    // 文件集 S：只分析 scc 文件集中的文件，绝对路径 → 上报相对路径 / scc loc 均取自 sloc
+    const sccFiles = (slocResult && Array.isArray(slocResult.files)) ? slocResult.files : [];
+    // key 统一为 '/' 分隔符：行级检测等内部 Map 的 key 均已归一化，Windows 下需一致才能反查
+    const relByAbsolute = new Map<string, string>();
+    const locByRel = new Map<string, number>();
+    const languageByAbsolute = new Map<string, string>();
+    const uniqueFiles: string[] = [];
+    for (const file of sccFiles) {
+      const absolutePath = String(file.absolutePath);
+      if (!relByAbsolute.has(absolutePath.replace(/\\/g, '/'))) {
+        uniqueFiles.push(absolutePath);
       }
+      relByAbsolute.set(absolutePath.replace(/\\/g, '/'), file.filePath);
+      locByRel.set(file.filePath, Number(file.loc) || 0);
+      languageByAbsolute.set(absolutePath.replace(/\\/g, '/'), String(file.language || ''));
     }
 
-    // 收集所有文件
-    const allFiles: any[] = [];
-    for (const src of sources) {
-      const files = FileCollector.collectFiles(src, excludeDirs, this.allowedExtensions);
-      allFiles.push(...files);
+    // scc 的总体代码行数（codeScale），作为总重复率的分母（scc 唯一来源，缺失即失败）
+    const codeScale = slocResult ? slocResult.codeScale : null;
+    if (typeof codeScale !== 'number' || Number.isNaN(codeScale)) {
+      throw new Error('duplication 缺少 scc 代码规模（codeScale），无法计算总重复率');
     }
-    const uniqueFiles = [...new Set(allFiles)];
 
     if (uniqueFiles.length === 0) {
       return this.getEmptyResult();
     }
 
+    // 绝对路径 → 上报相对路径（与 sloc 的 fileDetails 完全一致；查不到即路径不一致，按失败处理）
+    const toRel = (absolutePath: string): string =>
+      DuplicationDetector.toSccRelativePath(relByAbsolute, absolutePath);
+
     // scc 口径有效行 < minLines 的文件不参与重复检测（第二道防线）：
     // 即使插件注释规则与 scc 口径出现不一致（如历史 bug：CMakeLists.txt 的 #[[ ]]
     // 注释体被当有效行），纯注释撑起的 10 行窗口也会在文件级被拦截，
     // 与 cmetrics "≥10 个有效代码行才算重复"的定义对齐。
-    // 仅当 slocResult 中确有该文件的 loc 记录时过滤（路径不匹配/scc 不识别的文件保守放行）。
     let locFiltered = 0;
-    const effectiveFiles: any[] = [];
+    const effectiveFiles: string[] = [];
     for (const file of uniqueFiles) {
-      const rel = this.toRelativePath(file, pathBase);
-      const loc = locByRel.get(rel);
+      const loc = locByRel.get(toRel(file));
       if (loc !== undefined && loc < this.minLines) {
         locFiltered++;
         continue;
@@ -73,10 +72,11 @@ class DuplicationDetector extends BaseDetector {
       console.log(`[duplication] Skipped ${locFiltered} files with scc loc < ${this.minLines}`);
     }
 
-    const fileContents = new Map();
-    const fileSourceLineMaps = new Map();
-    const analyzableFiles: any[] = [];
-    let totalSourceLines = 0;
+    const fileContents = new Map<string, string>();
+    const fileSourceLineMaps = new Map<string, any>();
+    const analyzableFiles: string[] = [];
+    // 可分析文件读取时顺带计算原始字节 MD5，避免指纹阶段二次整文件读取
+    const fileFingerprints = new Map<string, string>();
     let binarySkipped = 0;
     for (const file of effectiveFiles) {
       try {
@@ -87,12 +87,14 @@ class DuplicationDetector extends BaseDetector {
           binarySkipped++;
           continue;
         }
-        const content = fs.readFileSync(file, 'utf8');
+        const buffer = fs.readFileSync(file);
+        const content = buffer.toString('utf8');
         fileContents.set(file, content);
-        const sourceLineMap = this.buildSourceLineMap(content, file);
+        fileFingerprints.set(file, crypto.createHash('md5').update(buffer).digest('hex'));
+        const sourceLineMap = this.buildSourceLineMap(
+            content, file, languageByAbsolute.get(file.replace(/\\/g, '/')));
         fileSourceLineMaps.set(file, sourceLineMap);
         analyzableFiles.push(file);
-        totalSourceLines += sourceLineMap.sourceCount;
       } catch (error: any) {
         // 读取文件失败不再跳过：重复率统计缺少任一文件即视为本次扫描失败
         throw new Error(`duplication 读取文件失败（${path.basename(file)}）: ${summarizeError(error)}`);
@@ -102,40 +104,58 @@ class DuplicationDetector extends BaseDetector {
       console.log(`[duplication] Skipped ${binarySkipped} binary files (NUL byte sniffing)`);
     }
 
+    // 完全一致文件计数（用于总文件重复率），分子与分母必须同属 scc 文件集 S：
+    // 行级检测会跳过二进制与 loc < minLines 的文件，这里为 S 全集统一计算原始字节指纹。
+    // 原始字节口径也用于重复块等价类判定，避免「trim 后内容相同」与「原始字节相同」不一致。
+    // scc Code=0 的空文件 / 纯注释文件不参与分子（空占位文件会虚高文件重复率），分母仍为 |S|。
+    for (const file of uniqueFiles) {
+      if (fileFingerprints.has(file)) {
+        continue;
+      }
+      if ((locByRel.get(toRel(file)) || 0) === 0) {
+        continue;
+      }
+      try {
+        fileFingerprints.set(file, DuplicationDetector.hashFileChunked(file));
+      } catch (error: any) {
+        throw new Error(`duplication 读取文件失败（${path.basename(file)}）: ${summarizeError(error)}`);
+      }
+    }
+
     // 行级跨文件匹配（与 cmetrics 官方定义对齐："非空非注释行连续 10 行相同"）；
     // 仅传入已构建源代码行映射的可分析文件，二进制等被跳过文件不参与行级匹配
     const lineResult = this.detectWithLineLevel(analyzableFiles, fileSourceLineMaps);
     // 用 scc 对每个文件的重复行重新计数（分子分母同工具同口径，保证与 loc 完全一致）
     const sccDupByRel = this.countDuplicatedLinesWithScc(
-        lineResult.fileDuplicatedLines, fileContents, pathBase);
+        lineResult.fileDuplicatedLines, fileContents, toRel);
     // 使用 let 声明：buildContextSegments 会返回带 snapshotData 的新 fileDetails
     let fileDetails = this.calculateFileDetailsFromLines(
-        lineResult.fileDuplicatedLines, fileSourceLineMaps, pathBase, locByRel, sccDupByRel);
+        lineResult.fileDuplicatedLines, fileSourceLineMaps, toRel, locByRel, sccDupByRel);
     // 从共享滑动窗口构建重复块出现位置（窗口级 union-find 分组，自动去重）
     const duplicationOccurrences = this.buildDuplicationOccurrences(
-        lineResult.fileSourceLines, fileContents, pathBase, lineResult.sharedHashWindows);
+        lineResult.fileSourceLines, fileContents, toRel, lineResult.sharedHashWindows, fileFingerprints);
 
     // 为有重复的文件构建上下文片段快照（重复块±5行），挂到 fileDetail.snapshotData
-    fileDetails = this.buildContextSegments(fileDetails, duplicationOccurrences, fileContents, pathBase);
+    fileDetails = this.buildContextSegments(fileDetails, duplicationOccurrences, fileContents, toRel);
 
-    const duplicatedLines = fileDetails.reduce((sum: any, d: any) => sum + d.duplicationLineCount, 0);
+    const duplicatedLines = fileDetails.reduce((sum: number, d: any) => sum + d.duplicationLineCount, 0);
 
-    // 分母：优先用传入的 codeScale（与 cmetrics 和华为云保持一致）
-    // 如果没有 codeScale，则用本地统计的源代码行总数
-    const denominator = codeScale || totalSourceLines;
+    // 分母：scc 代码规模（与 cmetrics 和华为云保持一致，scc 唯一来源）
+    const denominator = codeScale;
 
     const duplicationRate = denominator > 0
       ? parseFloat(((duplicatedLines / denominator) * 100).toFixed(2))
       : 0;
 
-    // 完全一致文件计数（用于总文件重复率）
-    const identicalFileCount = this.calculateFileDuplication(fileContents);
+    // 完全一致文件计数（用于总文件重复率），分子与分母必须同属 scc 文件集 S：
+    // 指纹已在行级检测前统一按原始字节计算。
+    const identicalFileCount = this.calculateFileDuplication(fileFingerprints);
     const fileDuplicationRate = uniqueFiles.length > 0
       ? parseFloat(((identicalFileCount / uniqueFiles.length) * 100).toFixed(2))
       : 0;
 
     // 计算完全一致文件的详情（用于总文件重复率下钻）
-    const identicalFileDetails = this.calculateIdenticalFileDetails(fileContents, pathBase);
+    const identicalFileDetails = this.calculateIdenticalFileDetails(fileFingerprints, toRel);
 
     return {
       totalCodeDuplicationRate: duplicationRate,
@@ -235,7 +255,7 @@ class DuplicationDetector extends BaseDetector {
    * - 过滤为源代码行（剔除空行/注释行）
    * - 只含有重复的文件入 fileDetails（无重复文件由 sloc 基础记录覆盖）
    */
-  calculateFileDetailsFromLines(fileDuplicatedLines: any, fileSourceLineMaps: any, sources: any, locByRel: any, sccDupByRel: any) {
+  calculateFileDetailsFromLines(fileDuplicatedLines: any, fileSourceLineMaps: any, toRel: any, locByRel: any, sccDupByRel: any) {
     const fileDetails: any[] = [];
     for (const [file, duplicatedLineSet] of fileDuplicatedLines) {
       // 兼容路径分隔符：detectWithLineLevel 内部统一用 '/'，fileSourceLineMaps 的 key 是原始路径
@@ -245,27 +265,25 @@ class DuplicationDetector extends BaseDetector {
         throw new Error(`duplication 缺少文件源代码行映射（${path.basename(file)}）`);
       }
 
-      // 分母：优先用 scc 每个文件的 loc（与上报的 loc 完全一致），否则回退到本地分类统计
-      const filePath = this.toRelativePath(file, sources);
-      const sccLoc = locByRel ? locByRel.get(filePath) : undefined;
-      const totalFileSourceLines = (sccLoc !== undefined && sccLoc > 0) ? sccLoc : sourceLineMap.sourceCount;
+      // 分母：scc 每个文件的 loc（与上报的 loc 完全一致），scc 唯一来源，缺失即失败
+      const filePath = toRel(file);
+      const sccLoc = locByRel.get(filePath);
+      if (sccLoc === undefined) {
+        throw new Error(`duplication 缺少文件的 scc 代码行数（${path.basename(file)}）`);
+      }
+      const totalFileSourceLines = sccLoc;
 
-      // 重复行数：优先用 scc 的重数结果（与分母同工具同口径，保证重复率明细中的
+      // 重复行数：scc 的重数结果（与分母同工具同口径，保证重复率明细中的
       // 有效代码行与代码规模文件级明细一致，杜绝 >100%）；整张统计缺失按扫描失败处理，
-      // 单文件缺少 scc 条目（scc 不识别的扩展名，如 .prelds）时回退行级匹配计数，
-      // 与分母回退本地 sourceCount 的口径保持一致，避免重复块存在而文件级重复行记 0。
+      // 单文件缺少条目同样按失败处理（文件集来自 scc，不应出现 scc 无结果的情况）
       if (!sccDupByRel) {
         throw new Error('duplication 缺少 scc 重复行统计结果');
       }
-      let duplicatedSourceLines: number;
-      if (sccDupByRel.has(filePath)) {
-        duplicatedSourceLines = sccDupByRel.get(filePath);
-      } else {
-        console.warn(`[duplication] scc 未返回该文件的重复行统计，回退行级匹配计数：${filePath}`);
-        duplicatedSourceLines = duplicatedLineSet.size;
+      if (!sccDupByRel.has(filePath)) {
+        throw new Error(`duplication scc 未返回该文件的重复行统计（${path.basename(file)}）`);
       }
       // 块注释边界等极端情况下抽取行重数可能略超全集，按分母封顶
-      duplicatedSourceLines = Math.min(duplicatedSourceLines, totalFileSourceLines);
+      const duplicatedSourceLines = Math.min(sccDupByRel.get(filePath), totalFileSourceLines);
       if (duplicatedSourceLines === 0) continue;  // 全是注释/空行：不入 fileDetails
 
       const duplicationRate = totalFileSourceLines > 0
@@ -275,11 +293,7 @@ class DuplicationDetector extends BaseDetector {
       fileDetails.push({
         filePath: filePath,
         duplicationRate,
-        duplicationLineCount: duplicatedSourceLines,
-        // 该文件的有效代码行数（scc loc 优先，无则本地分类统计）。
-        // scc 不识别的扩展名（如 .prelds）不会出现在 sloc fileDetails 中，
-        // 合并时用该值兜底 loc，避免 loc=0 但 duplicationLineCount>0 的矛盾展示
-        totalLines: totalFileSourceLines
+        duplicationLineCount: duplicatedSourceLines
       });
     }
     return fileDetails;
@@ -294,71 +308,60 @@ class DuplicationDetector extends BaseDetector {
    *
    * @param {Map<string, Set<number>>} fileDuplicatedLines 文件 → 重复物理行号集合
    * @param {Map<string, string>} fileContents 文件 → 内容
-   * @param {string[]} sources 源目录（用于相对路径对齐）
+   * @param {Function} toRel 绝对路径 → 上报相对路径（scc 文件集 S 的映射）
    * @returns {Map<string, number>} 相对路径 → 重复有效行数（scc 口径）
    */
-  countDuplicatedLinesWithScc(fileDuplicatedLines: any, fileContents: any, sources: any) {
+  countDuplicatedLinesWithScc(
+    fileDuplicatedLines: Map<string, Set<number>>,
+    fileContents: Map<string, string>,
+    toRel: (absolutePath: string) => string
+  ): Map<string, number> {
     if (!fileDuplicatedLines || fileDuplicatedLines.size === 0) {
       return new Map();
     }
-    const os = require('os');
-    const { execFileSync } = require('child_process');
     const sccPath = DuplicationDetector.getSccBinPath();
-    // 临时镜像目录：mkdtemp 防并发冲突，finally 统一清理
-    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dup-scc-'));
-    try {
-      for (const [file, lineSet] of fileDuplicatedLines) {
-        // 兼容路径分隔符：fileDuplicatedLines 的 key 是归一化为 '/' 的路径，
-        // Windows 下 fileContents 的 key 为原始反斜杠路径，需双向回退查找
-        const content = fileContents.get(file)
-          || fileContents.get(file.replace(/\//g, '\\'))
-          || fileContents.get(file.replace(/\\/g, '/'));
-        if (!content) {
-          throw new Error(`duplication 缺少文件内容（${path.basename(file)}）`);
-        }
-        const lines = content.replace(/\r\n|\r/g, '\n').split('\n');
-        // 按物理行号升序抽取重复行内容，保持原相对路径与扩展名写入镜像
-        const dupTexts = [...lineSet].sort((a: any, b: any) => a - b)
-          .filter((n: any) => lines[n - 1] !== undefined)
-          .map((n: any) => lines[n - 1]);
-        if (dupTexts.length === 0) continue;
-        const relPath = this.toRelativePath(file, sources);
-        const dest = path.join(tmpRoot, ...relPath.split('/'));
-        fs.mkdirSync(path.dirname(dest), { recursive: true });
-        fs.writeFileSync(dest, dupTexts.join('\n') + '\n', 'utf8');
+    const entries: LineSegmentEntry[] = [];
+    for (const [file, lineSet] of fileDuplicatedLines) {
+      // 兼容路径分隔符：fileDuplicatedLines 的 key 是归一化为 '/' 的路径，
+      // Windows 下 fileContents 的 key 为原始反斜杠路径，需双向回退查找
+      const content = fileContents.get(file)
+        || fileContents.get(file.replace(/\//g, '\\'))
+        || fileContents.get(file.replace(/\\/g, '/'));
+      if (!content) {
+        throw new Error(`duplication 缺少文件内容（${path.basename(file)}）`);
       }
-      // 公共参数（--no-gitignore / --no-config 等）集中在 utils/sccArgs.ts，与代码规模统计共用
-      const output = execFileSync(sccPath, [...SCC_COMMON_ARGS, tmpRoot], {
-        encoding: 'utf8',
-        maxBuffer: 100 * 1024 * 1024,
-        timeout: 300000,
-        stdio: ['pipe', 'pipe', 'pipe']
-      });
-      const sccResult = JSON.parse(output.trim());
-      const dupByRel = new Map();
-      for (const lang of sccResult) {
-        for (const f of (lang.Files || [])) {
-          const name = f.Location || f.Name || '';
-          if (!name) continue;
-          const rel = path.relative(tmpRoot, name).replace(/\\/g, '/');
-          dupByRel.set(rel, f.Code || 0);
-        }
-      }
-      console.log(`[duplication] scc recount done for ${dupByRel.size} duplicated files`);
-      return dupByRel;
-    } catch (error: any) {
-      if (error && /^duplication /.test(error.message || '')) {
-        throw error;
-      }
-      throw new Error(`duplication 的 scc 重复行统计失败: ${summarizeError(error)}`);
-    } finally {
-      try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch (e: any) { /* 忽略清理异常 */ }
+      const lines = content.replace(/\r\n|\r/g, '\n').split('\n');
+      const shebang = lines[0]?.startsWith('#!') ? lines[0] : undefined;
+      // 按物理行号升序抽取重复行内容，保持原相对路径与扩展名写入镜像
+      const dupTexts = [...lineSet].sort((a: number, b: number) => a - b)
+        .filter((n: number) => lines[n - 1] !== undefined)
+        .map((n: number) => lines[n - 1]);
+      if (dupTexts.length === 0) continue;
+      entries.push({ path: toRel(file), lines: dupTexts, shebang });
     }
+    return countCodeLinesByFile(sccPath, entries, 'duplication 的 scc 重复行统计失败');
+  }
+
+  /**
+   * 绝对路径 → 上报相对路径：只在 scc 文件集 S 的映射（key 已归一化为 '/'）中查找。
+   * 查不到说明内部路径与 scc 文件集不一致，按失败处理，不再用 path.relative 自行推导。
+   *
+   * @param {Map<string, string>} relByAbsolute scc 文件集映射（'/' 归一化绝对路径 → 上报相对路径）
+   * @param {string} absolutePath 待转换的绝对路径（任意分隔符）
+   * @returns {string} 与 sloc 的 fileDetails 一致的上报相对路径
+   */
+  static toSccRelativePath(relByAbsolute: any, absolutePath: any) {
+    const rel = relByAbsolute.get(String(absolutePath).replace(/\\/g, '/'));
+    if (rel === undefined) {
+      throw new Error(`duplication 文件不在 scc 文件集中（${path.basename(absolutePath)}）`);
+    }
+    return rel;
   }
 
   /**
    * 获取 scc 二进制路径：通过 utils/sccBinary 按 runner 架构从 release 发行版
    * （scc-bins-*）下载、校验、解压；保证重复率分子分母使用同一个 scc。
+   * 保留静态方法形态作为测试 spy 入口。
    *
    * @returns {string} scc 可执行路径；获取失败抛出 Error（按扫描失败处理）
    */
@@ -370,149 +373,26 @@ class DuplicationDetector extends BaseDetector {
     }
   }
 
-  // 语言 → 注释/多行字符串规则（与 scc 的"有效代码行"语义对齐）
-  // hashIsCode=true：C/C++ 预处理指令（#include/#define 等）计入代码行（scc 计入）
-  // mlStrings：Python 三引号 docstring 按注释处理（scc 不计入代码行）
-  // blockComments：多组块注释标记（如 CMake 的 #[[ ]]），进入后直到对应结束标记出现
-  static getLanguageConfig(ext: any, fileName: any) {
-    const e = (ext || '').toLowerCase();
-    // CMake 按文件名/扩展名识别（与 scc 一致）：CMakeLists.txt / *.cmake。
-    // 支持行注释 # 与方括号块注释 #[[ ]]（#[==[ 变体罕见，暂不支持）。
-    // 此前 CMakeLists.txt 按 .txt 走 default 规则，#[[ ]] 注释体被当成有效代码行，
-    // 导致纯 license 注释撑起 10 行窗口被判重复块（scc 口径 loc=2 的矛盾现象）。
-    const base = (fileName || '').toLowerCase();
-    if (base === 'cmakelists.txt' || e === '.cmake') {
-      return { lineComments: ['#'], blockStart: null, blockEnd: null,
-        blockComments: [['#[[', ']]']], mlStrings: [], hashIsCode: false };
-    }
-    switch (e) {
-      case '.c': case '.cpp': case '.cc': case '.cxx': case '.h': case '.hpp': case '.cuh':
-        return { lineComments: ['//'], blockStart: '/*', blockEnd: '*/', mlStrings: [], hashIsCode: true };
-      case '.java': case '.js': case '.mjs': case '.cjs': case '.ts': case '.go': case '.cs':
-      case '.scala': case '.kt': case '.kts': case '.swift': case '.rs':
-        return { lineComments: ['//'], blockStart: '/*', blockEnd: '*/', mlStrings: [], hashIsCode: false };
-      case '.php':
-        return { lineComments: ['//', '#'], blockStart: '/*', blockEnd: '*/', mlStrings: [], hashIsCode: false };
-      case '.py':
-        return { lineComments: ['#'], blockStart: null, blockEnd: null, mlStrings: ['"""', "'''"], hashIsCode: false };
-      case '.rb':
-        // Ruby 块注释：=begin ... =end（必须位于行首），行注释为 #
-        return { lineComments: ['#'], blockStart: '=begin', blockEnd: '=end', mlStrings: [], hashIsCode: false };
-      default:
-        // 未知语言：保守兜底，覆盖 C 风格与 # 注释
-        return { lineComments: ['//', '#'], blockStart: '/*', blockEnd: '*/', mlStrings: [], hashIsCode: false };
-    }
-  }
-
-  static startsWithAny(text: any, markers: any) {
-    for (const m of markers) {
-      if (text.startsWith(m)) return true;
-    }
-    return false;
-  }
-
-  // 判断一行是否以某个多行字符串标记开始；若同一行内已闭合则返回 null（不进入状态）
-  static openMlString(text: any, markers: any) {
-    for (const m of markers) {
-      if (text.startsWith(m)) {
-        return text.slice(m.length).includes(m) ? null : m;
-      }
-    }
-    return null;
-  }
-
-  // 判断一行中（非行首）是否出现三引号字符串标记。
-  // 与 scc 语义对齐：行首的三引号是 docstring（注释），行中的三引号是字符串字面量（计入代码行）。
-  // 返回 { marker, open }：open=true 表示该行打开了未在同行闭合的多行字符串；open=false 表示同行已闭合。
-  static findMidLineMlString(line: any, markers: any) {
-    for (const m of markers) {
-      const idx = line.indexOf(m);
-      // 只处理出现在行中的标记；行首由调用方走 docstring 分支
-      if (idx > 0) {
-        const after = line.slice(idx + m.length);
-        return { marker: m, open: !after.includes(m) };
-      }
-    }
-    return null;
-  }
-
-  // 逐文件构建"有效代码行"分析：与 scc 口径完全一致
-  // - 剔除空行、行注释、块注释、行首三引号 docstring（注释）
-  // - 行中三引号多行字符串（如 x = '''...'''）整块计入代码行（含内部空白行）
-  // - C/C++ 预处理指令（#include/#define 等）计入代码行
-  // 返回 { lineMap: 行号→是否有效代码行, sourceCount, sourceLines: [{lineNum,text}] }
-  buildSourceLineMap(content: any, filePath: any) {
+  // 逐文件构建"有效代码行"分析：语言规则来自 scc v4.1.0 languages.json，
+  // 分类状态机逐字节移植 scc countLoopGeneric，保证与 scc 的 Code 行集合一致
+  // 返回 { sourceLines: [{lineNum,text}] }（scc 分类出的代码行）
+  buildSourceLineMap(content: any, filePath: any, languageName?: any) {
     const lines = content.split('\n');
-    const lang = DuplicationDetector.getLanguageConfig(
-        filePath ? path.extname(filePath) : '',
-        filePath ? path.basename(filePath) : '');
-    const lineMap = new Map();
+    const classification = classifySccLines(
+        String(content), filePath ? String(filePath) : '',
+        languageName === undefined || languageName === null ? undefined : String(languageName));
     const sourceLines: any[] = [];
-    let sourceCount = 0;
-    let inBlock = null;       // 块注释结束标记（null=不在块注释中；支持多组标记，如 CMake #[[ ]]）
-    let inDocstring = null;   // 行首三引号 docstring（注释）的结束标记
-    let inMlStringCode = null; // 行中三引号多行字符串（代码）的结束标记
-
     for (let i = 0; i < lines.length; i++) {
-      const trimmed = lines[i].trim();
-      let isCode = false;
-
-      if (inBlock !== null) {
-        // 块注释中：查找当前组的结束标记
-        if (trimmed.includes(inBlock)) inBlock = null;
-      } else if (inDocstring) {
-        // docstring（注释）中：查找结束标记
-        if (trimmed.includes(inDocstring)) inDocstring = null;
-      } else if (inMlStringCode) {
-        // 行中多行字符串中：整块计入代码行（含空白行），查找结束标记
-        isCode = true;
-        if (trimmed.includes(inMlStringCode)) inMlStringCode = null;
-      } else if (trimmed.length === 0) {
-        // 空行
-      } else if (lang.mlStrings.length > 0 && DuplicationDetector.startsWithAny(trimmed, lang.mlStrings)) {
-        // 行首三引号 → docstring，视为注释不计入代码行；未闭合则进入状态
-        const marker = DuplicationDetector.openMlString(trimmed, lang.mlStrings);
-        if (marker !== null) inDocstring = marker;
-      } else if (lang.blockComments
-          && DuplicationDetector.startsWithAny(trimmed, lang.blockComments.map((p: any) => p[0]))) {
-        // 多组块注释开始行（如 CMake #[[ ]]）：进入后直到对应结束标记出现
-        for (const [bs, be] of lang.blockComments) {
-          if (trimmed.startsWith(bs)) {
-            if (!trimmed.slice(bs.length).includes(be)) inBlock = be;
-            break;
-          }
-        }
-      } else if (lang.blockStart && trimmed.startsWith(lang.blockStart)) {
-        // 块注释开始行
-        if (!trimmed.includes(lang.blockEnd)) inBlock = lang.blockEnd;
-      } else if (DuplicationDetector.startsWithAny(trimmed, lang.lineComments)) {
-        // 纯行注释
-      } else if (lang.hashIsCode && trimmed.startsWith('#')) {
-        // C/C++ 预处理指令：计入代码行
-        isCode = true;
-      } else {
-        // 普通代码行；若行中出现三引号且未同行闭合，则进入"行中多行字符串"状态（仍计入代码行）
-        isCode = true;
-        if (lang.mlStrings.length > 0) {
-          const mm = DuplicationDetector.findMidLineMlString(trimmed, lang.mlStrings);
-          if (mm && mm.open) inMlStringCode = mm.marker;
-        }
-      }
-
-      lineMap.set(i + 1, isCode);
-      if (isCode) {
-        sourceCount++;
-        sourceLines.push({ lineNum: i + 1, text: trimmed });
+      if (classification.kinds[i] === 'code') {
+        sourceLines.push({ lineNum: i + 1, text: lines[i].trim() });
       }
     }
-    return { lineMap, sourceCount, sourceLines };
+    return { sourceLines };
   }
 
-  calculateFileDuplication(fileContents: any) {
+  calculateFileDuplication(fileFingerprints: any) {
     const hashCount = new Map();
-    for (const content of fileContents.values()) {
-      const normalized = content.trim();
-      const hash = crypto.createHash('md5').update(normalized).digest('hex');
+    for (const hash of fileFingerprints.values()) {
       if (!hashCount.has(hash)) hashCount.set(hash, 0);
       hashCount.set(hash, hashCount.get(hash) + 1);
     }
@@ -524,22 +404,28 @@ class DuplicationDetector extends BaseDetector {
     return identicalFileCount;
   }
 
-  // 将绝对路径转为相对路径
-  // 修复前缀匹配问题：/repo 会误匹配 /repo-other/test.py，需确保 src 是路径分隔符边界
-  toRelativePath(absolutePath: any, sources: any) {
-    if (!sources || sources.length === 0) {
-      return absolutePath.replace(/\\/g, '/');
-    }
-    const normalizedPath = absolutePath.replace(/\\/g, '/');
-    for (const src of sources) {
-      const normalizedSrc = src.replace(/\\/g, '/').replace(/\/+$/, ''); // 去掉尾部斜杠
-      // 精确前缀匹配：src 后必须跟 / 或恰好等于完整路径
-      if (normalizedPath === normalizedSrc
-          || normalizedPath.startsWith(normalizedSrc + '/')) {
-        return path.relative(src, absolutePath).replace(/\\/g, '/');
+  /**
+   * 分块计算文件原始字节 MD5，避免二进制或大文件整文件读入内存。
+   *
+   * @param {string} file 文件绝对路径
+   * @returns {string} 原始字节 MD5
+   */
+  static hashFileChunked(file: any): string {
+    const hash = crypto.createHash('md5');
+    const fd = fs.openSync(file, 'r');
+    try {
+      // 按文件实际大小分配读缓冲（上限 1 MiB）：小文件不固定占用整块 1 MiB，大文件仍分块流式读取
+      const fileSize = Number(fs.fstatSync(fd).size);
+      const buffer = Buffer.allocUnsafe(Math.min(HASH_CHUNK_SIZE, Math.max(1, fileSize)));
+      let bytesRead = fs.readSync(fd, buffer, 0, buffer.length, null);
+      while (bytesRead > 0) {
+        hash.update(buffer.subarray(0, bytesRead));
+        bytesRead = fs.readSync(fd, buffer, 0, buffer.length, null);
       }
+    } finally {
+      fs.closeSync(fd);
     }
-    return absolutePath.replace(/\\/g, '/');
+    return hash.digest('hex');
   }
 
   /**
@@ -568,34 +454,14 @@ class DuplicationDetector extends BaseDetector {
     }
   }
 
-  /**
-   * 从起始目录向上查找 git 仓库根目录（包含 .git 的目录）
-   * .git 既可能是目录（普通仓库）也可能是文件（worktree/submodule）
-   * @param {string} startDir 起始目录
-   * @returns {string|null} 仓库根目录绝对路径，找不到返回 null
-   */
-  findGitRoot(startDir: any) {
-    let cur = path.resolve(startDir);
-    const root = path.parse(cur).root;
-    for (let i = 0; i < 8 && cur && cur !== root; i++) {
-      if (fs.existsSync(path.join(cur, '.git'))) return cur;
-      const parent = path.dirname(cur);
-      if (parent === cur) break;
-      cur = parent;
-    }
-    return null;
-  }
-
   // 计算完全一致文件的详情（用于总文件重复率下钻）
   // 只在文件内容完全一致（MD5相同）时才认为是重复文件
   // 对于一组重复文件 A、B、C，只生成一条记录，duplicatedFiles 包含组内所有文件（含原始文件）
   // 前端将同一组的所有文件展示在一起，无需区分"原始文件"和"重复副本"
-  calculateIdenticalFileDetails(fileContents: any, sources: any) {
-    // 按内容哈希分组
+  calculateIdenticalFileDetails(fileFingerprints: any, toRel: any) {
+    // 按原始字节指纹分组（与 calculateFileDuplication 同一口径）
     const hashGroups = new Map();
-    for (const [file, content] of fileContents) {
-      const normalized = content.trim();
-      const hash = crypto.createHash('md5').update(normalized).digest('hex');
+    for (const [file, hash] of fileFingerprints) {
       if (!hashGroups.has(hash)) {
         hashGroups.set(hash, []);
       }
@@ -609,7 +475,7 @@ class DuplicationDetector extends BaseDetector {
 
       // 每组只生成一条记录，duplicatedFiles 包含组内所有文件（含原始文件）
       // 前端展示时将同一组的所有文件列在一起，不再双向展示
-      const duplicatedFiles = files.map((f: any) => this.toRelativePath(f, sources));
+      const duplicatedFiles = files.map((f: any) => toRel(f));
 
       details.push({
         duplicatedFiles: duplicatedFiles
@@ -622,41 +488,42 @@ class DuplicationDetector extends BaseDetector {
   /**
    * 从行级检测的共享滑动窗口构建重复块出现位置列表（主路径）
    *
-   * 分组策略（基于「精确文件集合分桶」+「完全一致文件去重」+「跨组去重」）：
-   * - 每个共享 hash（10 行连续窗口内容）都有一个「出现文件集合」F(hash)，即共同出现该内容的所有文件
-   * - 内容完全一致的文件（trim 后 MD5 相同）视为同一「等价类」，每个等价类选一个代表；
-   *   每个窗口的「代表集合」F' = { rep(f) | f ∈ F(hash) }
-   * - 按 F' 精确分桶：同一 F' 的窗口归入同一「重复关系」，不再做超集匹配
-   *   ——这保证同一代码块只属于一个精确文件集合组，不会被多个子集组重复包含
-   * - 同一 F' 桶内 |F'| ≥ 2 才算重复关系；桶内按代表合并连续索引为出现区间，每个区间一条 occurrence
-   * - 完全一致文件组单独输出：同一等价类 ≥2 个文件时整块成一组
-   * - 跨组去重保险：最终对同一 (file, startLine, endLine) 出现在多个组的情形，
-   *   只保留行覆盖最大的那个组，从其余组删除该 occurrence（不足 2 条的组整组丢弃）
-   *
-   * 最终分组示例（all_dup_cfile.cpp=A, test-codeql-cpp.cpp=T 完全一致，dup_cfile.cpp=D 为 A 的子集）：
-   * - 完全一致组：{A, T}（整块 1-46 行）
-   * - 部分重复组：{A, D}（L14-46 共同部分），T 因与 A 完全一致被折叠为 A，不再单独出现
-   * - apig 三文件完全共同代码 L4-16：F'={anti, codecheck, sca} 精确成一组，
-   *   不会在 {anti,codecheck}、{codecheck,sca} 等子集组重复出现
+   * 分组策略（代表文件 + 对角线 run 扩展 + union-find 连通分量）：
+   * - 内容完全一致的文件（原始字节 MD5 相同）视为同一「等价类」，每个等价类选一个代表；
+   *   只纳入参与行级检测的文件，被跳过的 S 文件不参与行级重复块分组
+   * - 每个代表文件计算 10 行窗口哈希数组；两两代表文件枚举最大连续相同 run，
+   *   每个 run 在「文件 + 索引区间」节点上做 union，多文件共享同一段内容的出现位置合并成一组
+   * - A-B(1-45) 与 A-B-C(14-45) 作为两条独立关系同时保留，互不截断
+   * - 同文件内自重复按「对角线 run 扩展」合并长重复，并用连续性剪枝避免组合爆炸
    *
    * 重复代码行数/重复率仍由行级检测（fileDuplicatedLines）取并集计算，与分组无关，不受影响。
    *
    * @param {Map} fileSourceLines file → [{lineNum, text}]（key 为 '/' 归一化路径）
    * @param {Map} fileContents file(原始路径) → 内容
-   * @param {string[]} sources 源目录列表
+   * @param {Function} toRel 绝对路径 → 上报相对路径（scc 文件集 S 的映射）
    * @param {Map} sharedHashWindows hash → [{file, startIdx, endIdx}]（仅跨 2+ 窗口的共享 hash）
+   * @param {Map} fileFingerprints 文件(原始路径) → 原始字节 MD5（与总文件重复率同口径）
    * @returns {Array} duplicationOccurrences 列表
    */
-  buildDuplicationOccurrences(fileSourceLines: any, fileContents: any, sources: any, sharedHashWindows: any) {
+  buildDuplicationOccurrences(
+    fileSourceLines: any,
+    fileContents: any,
+    toRel: any,
+    sharedHashWindows: any,
+    fileFingerprints: any
+  ) {
     if (!sharedHashWindows || sharedHashWindows.size === 0) return [];
 
-    // 1) 计算「完全一致文件」的等价类：内容(trim 后)哈希相同的文件归为一类
+    // 1) 计算「完全一致文件」的等价类：原始字节 MD5 相同的文件归为一类
     //    （如 all_dup_cfile.cpp 与 test-codeql-cpp.cpp 完全相同）
+    //    只把参与行级检测的文件（可分析文件）纳入重复块分组；被 loc < minLines 或二进制
+    //    过滤掉的 S 文件仍计入总文件重复率，但不参与行级重复块分组。
     const contentHashToFiles = new Map(); // hash -> [归一化路径]
     const fileToRep = new Map();          // 归一化路径 -> 该类代表
-    for (const [file, content] of fileContents) {
+    for (const [file, hash] of fileFingerprints) {
       const norm = file.replace(/\\/g, '/');
-      const hash = crypto.createHash('md5').update(content.trim()).digest('hex');
+      const participates = fileSourceLines.has(norm) || fileContents.has(file);
+      if (!participates) continue;
       if (!contentHashToFiles.has(hash)) contentHashToFiles.set(hash, []);
       contentHashToFiles.get(hash).push(norm);
     }
@@ -831,7 +698,7 @@ class DuplicationDetector extends BaseDetector {
         });
       }
       if (fileOccs.length < 2) continue; // 少于 2 个出现位置不算重复
-      this.pushGroup(occurrences, fileOccs, sources, fileContents);
+      this.pushGroup(occurrences, fileOccs, toRel, fileContents);
     }
 
     // 4) 处理「完全一致文件」组：同一内容哈希的 ≥2 个文件单独成一组，
@@ -853,7 +720,7 @@ class DuplicationDetector extends BaseDetector {
         });
       }
       if (fileOccs.length < 2) continue;
-      this.pushGroup(occurrences, fileOccs, sources, fileContents);
+      this.pushGroup(occurrences, fileOccs, toRel, fileContents);
     }
 
     // 5) 跨组去重保险：同一 (file, startLine, endLine) 若出现在多个组，
@@ -925,11 +792,11 @@ class DuplicationDetector extends BaseDetector {
   }
 
   // 把一组出现位置(重复块)统一排序、生成 groupId 并写入 occurrences
-  pushGroup(occurrences: any, fileOccs: any, sources: any, fileContents: any) {
+  pushGroup(occurrences: any, fileOccs: any, toRel: any, fileContents: any) {
     // 按 (filePath, startLine) 排序，occurrenceIndex 从 0 递增
     fileOccs.sort((a: any, b: any) => {
-      const relA = this.toRelativePath(a.file, sources);
-      const relB = this.toRelativePath(b.file, sources);
+      const relA = toRel(a.file);
+      const relB = toRel(b.file);
       if (relA !== relB) return relA.localeCompare(relB);
       return a.startLine - b.startLine;
     });
@@ -939,7 +806,7 @@ class DuplicationDetector extends BaseDetector {
     // 因此不能再用「单一内容哈希」作为组 ID，否则不同关系可能因首块内容相同而碰撞。
     const groupId = crypto.createHash('sha256')
       .update(fileOccs
-          .map((o: any) => `${this.toRelativePath(o.file, sources)}:${o.startLine}-${o.endLine}`)
+          .map((o: any) => `${toRel(o.file)}:${o.startLine}-${o.endLine}`)
           .sort()
           .join('\u0001'))
       .digest('hex');
@@ -950,7 +817,7 @@ class DuplicationDetector extends BaseDetector {
         groupId: groupId,
         contentHash: groupId,
         occurrenceIndex: i,
-        filePath: this.toRelativePath(occ.file, sources),
+        filePath: toRel(occ.file),
         startLine: occ.startLine,
         endLine: occ.endLine,
         content: content
@@ -1030,11 +897,11 @@ class DuplicationDetector extends BaseDetector {
    * @param {Array} fileDetails 文件明细列表
    * @param {Array} duplicationOccurrences 重复块出现位置列表
    * @param {Map} fileContents file(原始路径) → 内容
-   * @param {string[]} sources 源目录列表
+   * @param {Function} toRel 绝对路径 → 上报相对路径（scc 文件集 S 的映射）
    * @param {number} contextLines 上下文行数，默认 5
    * @returns {Array} 更新后的 fileDetails（每个有重复的 fileDetail 增加 snapshotData 字段）
    */
-  buildContextSegments(fileDetails: any, duplicationOccurrences: any, fileContents: any, sources: any, contextLines: any = 5) {
+  buildContextSegments(fileDetails: any, duplicationOccurrences: any, fileContents: any, toRel: any, contextLines: any = 5) {
     if (!duplicationOccurrences || duplicationOccurrences.length === 0) {
       return fileDetails;
     }
@@ -1049,7 +916,7 @@ class DuplicationDetector extends BaseDetector {
     // 构建 relativePath → content 的映射，便于按 fileDetail.filePath 查找
     const relativeToContent = new Map();
     for (const [absPath, content] of fileContents) {
-      relativeToContent.set(this.toRelativePath(absPath, sources), content);
+      relativeToContent.set(toRel(absPath), content);
     }
 
     for (const fileDetail of fileDetails) {
