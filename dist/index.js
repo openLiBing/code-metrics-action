@@ -61826,7 +61826,8 @@ exports.resolveSccBinary = exports.extractSccFromTarGz = exports.parseSha256 = e
 /**
  * 运行时按 runner 架构从指定 tag（默认 scc-bins-v1）的插件 release 直链下载 scc 二进制发行版。
  * 资产约定：scc-linux-<arch>.tar.gz + 同名 .sha256；不调用 GitCode 发行版 API，
- * 升级 scc 时新建含上述资产的 release 并通过 CODE_METRICS_SCC_TAG 指定 tag，无需改代码。
+ * 默认使用 tag scc-bins-v1；使用方切换版本可通过 CODE_METRICS_SCC_TAG 指定目标 release tag（无需改代码），
+ * 插件默认版本升级则更新 DEFAULT_SCC_RELEASE_TAG 或原地更新该 tag 下的 scc 资产。
  * 下载、校验、解压均在进程私有临时目录完成，失败清理，避免共享目录预置与并发竞态。
  */
 const crypto = __importStar(__nccwpck_require__(6982));
@@ -62017,31 +62018,41 @@ function runCurl(args, options) {
         throw error;
     }
 }
-// curl 失败摘要补充 stderr 最后一行（curl -sS 的 HTTP 状态错误如 "curl: (22) ... returned error: 404" 位于 stderr）
-function curlErrorSummary(error) {
-    const base = (0, errorSummary_1.summarizeError)(error);
+// 读取子进程错误的 stderr（execFileSync 可能单独挂在 error.stderr 上，而 summarizeError 只读 message）
+function decodeStderr(error) {
     const rawStderr = error && typeof error === 'object'
         ? error.stderr
         : undefined;
-    const stderrText = rawStderr
-        ? String(Buffer.isBuffer(rawStderr) ? rawStderr.toString('utf8') : rawStderr).trim()
-        : '';
-    const stderrLines = stderrText.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-    const lastLine = stderrLines.length > 0 ? stderrLines[stderrLines.length - 1] : '';
-    return lastLine && !base.includes(lastLine) ? `${base} ${lastLine}` : base;
+    if (rawStderr === undefined || rawStderr === null || rawStderr === '') {
+        return '';
+    }
+    return Buffer.isBuffer(rawStderr) ? rawStderr.toString('utf8') : String(rawStderr);
 }
-// 识别 HTTP 404（curl --fail 对 404 退出码为 22，错误文本含 404 状态），用于区分 tag/资产缺失与网络故障
+// 把 message 与 stderr 并入 summarizeError 统一管线：过滤 Command failed 回显行、提取错误关键行并去重，再做凭证清洗/路径脱敏/500 字符截断。
+// 不把 error.code 拼到首行开头，避免与 stderr 行只差退出码前缀而绕过去重
+function curlErrorSummary(error) {
+    const msg = error && typeof error === 'object' && typeof error.message === 'string'
+        ? error.message
+        : (0, errorSummary_1.errorText)(error);
+    return (0, errorSummary_1.summarizeError)(`${msg}\n${decodeStderr(error)}`);
+}
+// 识别 HTTP 404（curl --fail 对 404 退出码为 22，错误文本含 404 状态），用于区分 tag/资产缺失与网络故障。
+// 子进程 error.code 是退出码或 ENOENT 等系统码而非 HTTP 状态，不作为 404 依据；
+// 非英文 locale 只匹配 curl 自身 "curl: (22)" 错误行，避免命令回显 URL 含 404 词元或时间戳误命中。
 function isHttpNotFoundError(error) {
     const err = (error && typeof error === 'object') ? error : {};
-    if (err.status === 404 || err.code === 404) {
+    if (err.status === 404) {
         return true;
     }
     const summary = curlErrorSummary(error);
-    // 同时兼容非英文 locale 下 curl (22) 错误行（形如 "curl: (22) ... 404"），\b 边界排除 4040 等误命中
-    return /returned error:\s*404\b/i.test(summary)
+    if (/returned error:\s*404\b/i.test(summary)
         || /\bHTTP\/\d(?:\.\d)?\s+404\b/.test(summary)
-        || /\bstatus(?:\s*code)?\s*[:=]?\s*404\b/i.test(summary)
-        || /\b22\b[^\r\n]*\b404\b/.test(summary);
+        || /\bstatus(?:\s*code)?\s*[:=]?\s*404\b/i.test(summary)) {
+        return true;
+    }
+    return decodeStderr(error)
+        .split(/\r?\n/)
+        .some((line) => /^\s*curl:\s*\(22\)[^\r\n]*\b404\b/.test(line));
 }
 // 把 curl 的原始错误包装成带阶段与处置指引的错误：404 引导核对 tag/资产，其余引导检查网络/代理
 function downloadStageError(stage, url, error) {

@@ -434,22 +434,99 @@ test('resolveSccBinary 在 curl 实际落点重定向到非白名单主机（含
   }
 });
 
-test('resolveSccBinary 在错误对象 status 或 code 为 404 时识别为直链缺失', () => {
+test('resolveSccBinary 在错误对象 status 为 404 时识别为直链缺失，但不凭子进程退出码 code=404 误判', () => {
   const tmp = newTemp('scc-code-404-');
-  const execFileSpy = jestRef.spyOn(childProcess, 'execFileSync');
   try {
-    for (const extra of [{ status: 404 }, { code: 404 }]) {
-      execFileSpy.mockReset();
-      execFileSpy.mockImplementation(() => {
-        throw Object.assign(new Error('HTTP Not Found'), extra);
+    const base = { env: {}, platform: 'linux', arch: 'x64', tmpRoot: tmp };
+    expect(() => sccBinary.resolveSccBinary({
+      ...base,
+      downloadText: () => { throw Object.assign(new Error('HTTP Not Found'), { status: 404 }); }
+    })).toThrow(/HTTP 404.*CODE_METRICS_SCC_TAG/);
+    assertTempClean(tmp);
+
+    expect(() => sccBinary.resolveSccBinary({
+      ...base,
+      downloadText: () => { throw Object.assign(new Error('child process failed'), { code: 404 }); }
+    })).toThrow('请检查 runner 网络/代理');
+    expect(() => sccBinary.resolveSccBinary({
+      ...base,
+      downloadText: () => { throw Object.assign(new Error('child process failed'), { code: 404 }); }
+    })).not.toThrow(/HTTP 404/);
+    assertTempClean(tmp);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('resolveSccBinary 404 识别与摘要：stderr 补充/Buffer/去重/HTTP 状态行/locale 兜底/脱敏截断与防误判', () => {
+  const tmp = newTemp('scc-404-branches-');
+  const runWith = (err: unknown, tag?: string): string => {
+    try {
+      sccBinary.resolveSccBinary({
+        env: tag ? { CODE_METRICS_SCC_TAG: tag } : {},
+        platform: 'linux',
+        arch: 'x64',
+        tmpRoot: tmp,
+        downloadText: () => { throw err; }
       });
-      expect(() => sccBinary.resolveSccBinary({
-        env: {}, platform: 'linux', arch: 'x64', tmpRoot: tmp
-      })).toThrow(/HTTP 404.*CODE_METRICS_SCC_TAG/);
+      throw new Error('expected resolveSccBinary to fail');
+    } catch (e: any) {
+      return String(e && e.message ? e.message : e);
+    } finally {
       assertTempClean(tmp);
     }
+  };
+  try {
+    // 1) message 只有噪音命令回显，404 原因只在 stderr：经 summarizeError 提取 stderr 关键行并去重，丢弃命令回显行
+    const stderrOnly = runWith(Object.assign(
+      new Error('Command failed: curl -sS https://gitcode.com/openlibing/code-metrics-action/releases/download/scc-bins-v1/x.sha256'),
+      {
+        code: 22,
+        stderr: 'curl: (22) The requested URL returned error: 404\n'
+      }
+    ));
+    expect(stderrOnly).toContain('HTTP 404');
+    expect(stderrOnly).toContain('curl: (22) The requested URL returned error: 404');
+    expect(stderrOnly).not.toContain('Command failed');
+
+    // 2) Buffer stderr 且与 message 行重复：命中 HTTP/1.1 404 正则，摘要去重后只出现一次；附带无 stderr 对象路径
+    const dupBuf = runWith(Object.assign(new Error('curl: (22) HTTP/1.1 404 Not Found'), {
+      code: 22,
+      stderr: Buffer.from('curl: (22) HTTP/1.1 404 Not Found\n')
+    }));
+    expect(dupBuf).toContain('HTTP 404');
+    expect(dupBuf.split('HTTP/1.1 404 Not Found').length - 1).toBe(1);
+    const plainNoStderr = runWith(new Error('HTTP/2 404'));
+    expect(plainNoStderr).toContain('HTTP 404');
+
+    // 3) status / status code 文本写法与空字符串 stderr
+    expect(runWith(Object.assign(new Error('remote responded status code=404'), { stderr: '' }))).toContain('HTTP 404');
+
+    // 4) 非英文 locale：不含英文 returned error / HTTP / status，回退按 stderr 中 "curl: (22)" 行识别
+    const locale404 = runWith(Object.assign(new Error('Command failed: curl ...'), {
+      code: 22,
+      stderr: 'curl: (22) Demande URL a echoue, code retour 404 introuvable\n'
+    }));
+    expect(locale404).toContain('HTTP 404');
+
+    // 5) URL 路径含 404 词元但真实状态为 500，或仅时间戳含 .404 与数字 22：均不得误判为 404
+    const tagWith404 = runWith(Object.assign(
+      new Error('Command failed: curl https://gitcode.com/openlibing/code-metrics-action/releases/download/scc-404/a.tar.gz.sha256'),
+      { code: 22, stderr: 'curl: (22) The requested URL returned error: 500\n' }
+    ), 'scc-404');
+    expect(tagWith404).not.toContain('HTTP 404');
+    expect(tagWith404).toContain('请检查 runner 网络/代理');
+    expect(tagWith404).toContain('returned error: 500');
+    const timestamp404 = runWith(new Error('2026-12-31 19:22:40.404 exit 22 failed'));
+    expect(timestamp404).not.toContain('HTTP 404');
+    expect(timestamp404).toContain('请检查 runner 网络/代理');
+
+    // 6) 超长 stderr（2000 字符）经 summarizeError 截断到 500 以内，且内嵌凭证被 sanitize 剥离
+    const noisy = runWith(new Error(`fetch failed https://user:pwd123` + `@gitcode.com/x ${'z'.repeat(2000)}`));
+    expect(noisy).not.toContain('pwd123');
+    expect(noisy).not.toContain('z'.repeat(600));
+    expect(noisy.length).toBeLessThan(800);
   } finally {
-    execFileSpy.mockRestore();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
